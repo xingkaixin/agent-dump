@@ -149,7 +149,7 @@ const jsonLd = {
 <html lang={t.htmlLang} dir={t.dir}>
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     {[sansCore, mono300, mono400, mono500, mono600].map((href) => (
       <link
         rel="preload"
@@ -159,7 +159,12 @@ const jsonLd = {
         crossorigin="anonymous"
       />
     ))}
-    <meta name="theme-color" content="#fcfdfc" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#fcfdfc" />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0c100f" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="Agent Dump" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
     <meta name="description" content={description} />
     <meta name="author" content={site.author.name} />
     <meta name="robots" content={noindex ? "noindex, follow" : "index, follow, max-image-preview:large"} />
@@ -168,8 +173,9 @@ const jsonLd = {
     {!noindex && alternates.map((alt) => (
       <link rel="alternate" hreflang={alt.hreflang} href={alt.href} />
     ))}
+    <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="icon" type="image/png" href={site.logo} />
-    <link rel="apple-touch-icon" href={site.logo} />
+    <link rel="apple-touch-icon" sizes="180x180" href="/assets/apple-touch-icon.png" />
 
     <!-- Open Graph -->
     <meta property="og:type" content={page?.article ? "article" : "website"} />
@@ -212,22 +218,27 @@ const jsonLd = {
         var root = document.documentElement;
         root.classList.add("js");
         var theme = "light";
+        var hasStored = false;
         try {
           var stored = localStorage.getItem("agent-dump-theme");
-          theme =
-            stored === "light" || stored === "dark"
-              ? stored
-              : window.matchMedia("(prefers-color-scheme: dark)").matches
-                ? "dark"
-                : "light";
+          hasStored = stored === "light" || stored === "dark";
+          theme = hasStored
+            ? stored
+            : window.matchMedia("(prefers-color-scheme: dark)").matches
+              ? "dark"
+              : "light";
         } catch (e) {}
         root.setAttribute("data-theme", theme);
-        var meta = document.querySelector('meta[name="theme-color"]');
-        if (meta)
-          meta.setAttribute(
-            "content",
-            theme === "dark" ? "#0c100f" : "#fcfdfc",
-          );
+        if (hasStored) {
+          var color = theme === "dark" ? "#0c100f" : "#fcfdfc";
+          document
+            .querySelectorAll('meta[name="theme-color"]')
+            .forEach(function (meta) {
+              meta.setAttribute("content", color);
+            });
+        }
+        // iOS Safari activates :active styles on touch only when a touchstart listener exists.
+        document.addEventListener("touchstart", function () {}, { passive: true });
       })();
     </script>
   </head>
