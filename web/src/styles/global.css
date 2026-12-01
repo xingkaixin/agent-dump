@@ -69,6 +69,7 @@ a {
   --dot: rgb(23 26 25 / 0.09);
   --hdr: rgb(252 253 252 / 0.84);
   --bar: rgb(252 253 252 / 0.92);
+  --hero-top: #eef6f0;
   --band: #0f1412;
   --sh-card: 0 1px 2px 0 rgb(0 0 0 / 0.06), 0 0 1px 0 rgb(0 0 0 / 0.03);
   --sh-sm: 0 2px 4px 0 rgb(0 0 0 / 0.05), 0 1px 2px -1px rgb(0 0 0 / 0.05);
@@ -117,6 +118,7 @@ a {
   --dot: rgb(232 238 235 / 0.06);
   --hdr: rgb(12 16 15 / 0.84);
   --bar: rgb(12 16 15 / 0.92);
+  --hero-top: #15211b;
   --band: #070a09;
   --sh-card: 0 1px 2px 0 rgb(0 0 0 / 0.4);
   --sh-sm: 0 2px 4px 0 rgb(0 0 0 / 0.3);
@@ -128,8 +130,10 @@ a {
 
 html {
   scroll-behavior: smooth;
-  scroll-padding-top: 84px;
+  scroll-padding-top: calc(84px + env(safe-area-inset-top, 0px));
   -webkit-text-size-adjust: 100%;
+  -webkit-tap-highlight-color: transparent;
+  overflow-x: clip;
 }
 body {
   margin: 0;
@@ -152,10 +156,25 @@ kbd,
 pre {
   font-family: var(--mono);
 }
+a,
+button,
+summary,
+[role="button"] {
+  touch-action: manipulation;
+}
 button,
 summary {
   cursor: pointer;
-  -webkit-tap-highlight-color: transparent;
+}
+button,
+summary,
+[role="button"],
+.btn,
+.seg a,
+.ibtn {
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
 }
 summary {
   list-style: none;
@@ -205,7 +224,8 @@ mark {
   width: 100%;
   max-width: 1200px;
   margin: 0 auto;
-  padding-inline: clamp(16px, 4vw, 40px);
+  padding-left: max(clamp(16px, 4vw, 40px), env(safe-area-inset-left, 0px));
+  padding-right: max(clamp(16px, 4vw, 40px), env(safe-area-inset-right, 0px));
 }
 .sec {
   padding-block: clamp(72px, 9vw, 120px);
@@ -303,9 +323,6 @@ mark {
     inset 0 -3px 0 var(--key-edge),
     0 1px 2px rgb(0 0 0 / 0.08);
 }
-.btn-key:hover {
-  background: var(--signal-hover);
-}
 .btn-key:active {
   transform: translateY(2px);
   box-shadow: inset 0 -1px 0 var(--key-edge);
@@ -316,8 +333,16 @@ mark {
   border: 1px solid var(--line-strong);
   box-shadow: var(--sh-sm);
 }
-.btn-ghost:hover {
+.btn-ghost:active {
   background: var(--muted);
+}
+@media (hover: hover) and (pointer: fine) {
+  .btn-key:hover {
+    background: var(--signal-hover);
+  }
+  .btn-ghost:hover {
+    background: var(--muted);
+  }
 }
 .btn-sm {
   min-height: 40px;
@@ -363,9 +388,14 @@ mark {
   color: var(--signal-ink);
   text-decoration: none;
 }
-.tlink:hover {
-  text-decoration: underline;
-  text-underline-offset: 4px;
+.tlink:active {
+  opacity: 0.72;
+}
+@media (hover: hover) and (pointer: fine) {
+  .tlink:hover {
+    text-decoration: underline;
+    text-underline-offset: 4px;
+  }
 }
 .pdot {
   width: 8px;
@@ -414,14 +444,20 @@ mark {
   font: 600 12px/1 var(--sans);
   transition:
     border-color 0.15s,
-    color 0.15s;
+    color 0.15s,
+    transform 0.12s var(--ease-out);
 }
-.cbtn:hover {
-  border-color: #4b5a54;
+.cbtn:active {
+  transform: scale(0.96);
 }
 .cbtn.ok {
   color: var(--signal);
   border-color: rgb(74 222 128 / 0.5);
+}
+@media (hover: hover) and (pointer: fine) {
+  .cbtn:hover {
+    border-color: #4b5a54;
+  }
 }
 
 /* locale suggestion banner */
@@ -432,6 +468,7 @@ mark {
   border-bottom: 1px solid var(--line);
   font-size: 13px;
   color: var(--fg2);
+  padding-top: env(safe-area-inset-top, 0px);
 }
 .locale-banner[hidden] {
   display: none;
@@ -441,54 +478,93 @@ mark {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  min-height: 40px;
+  min-height: 44px;
   padding-block: 6px;
 }
 .locale-banner-acts {
   display: inline-flex;
   align-items: center;
-  gap: 12px;
+  gap: 8px;
   flex: none;
 }
 .locale-banner-go {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  padding: 0 6px;
   font-weight: 600;
   color: var(--signal-ink);
   text-decoration: none;
 }
-.locale-banner-go:hover {
-  text-decoration: underline;
-  text-underline-offset: 3px;
+.locale-banner-go:active {
+  opacity: 0.72;
 }
 .locale-banner-close {
-  width: 26px;
-  height: 26px;
+  width: 36px;
+  height: 36px;
   display: grid;
   place-items: center;
-  border-radius: 6px;
+  border-radius: 8px;
   color: var(--mfg);
-  font-size: 16px;
+  font-size: 18px;
   line-height: 1;
 }
-.locale-banner-close:hover {
+.locale-banner-close:active {
   background: var(--muted);
   color: var(--fg);
 }
+@media (hover: hover) and (pointer: fine) {
+  .locale-banner-go:hover {
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+  .locale-banner-close:hover {
+    background: var(--muted);
+    color: var(--fg);
+  }
+}
 
-/* header */
+/* iOS 26+ Safari status-bar tint strip: matches Hero top edge while at top, then hides via visibility so Safari never locks the sampled colour. */
+.status-tint {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 3px;
+  z-index: 35;
+  background: var(--hero-top);
+  pointer-events: none;
+}
+.status-tint.is-hidden {
+  visibility: hidden;
+}
+
+/* header: glass sits on ::before so iOS 26+ Safari does not sample the sticky shell as an opaque strip. */
 .hdr {
   position: sticky;
   top: 0;
   z-index: 30;
+  isolation: isolate;
+  padding-top: env(safe-area-inset-top, 0px);
+  background: transparent;
+}
+.hdr::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
   background: var(--hdr);
   backdrop-filter: saturate(1.4) blur(12px);
+  -webkit-backdrop-filter: saturate(1.4) blur(12px);
   border-bottom: 1px solid var(--line-soft);
   transition:
     background-color 0.2s var(--ease-out),
     border-color 0.2s var(--ease-out);
 }
-html.js .hdr-overlay:not(.scrolled) {
+html.js .hdr-overlay:not(.scrolled)::before {
   background: transparent;
   backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   border-bottom-color: transparent;
 }
 .hdr-in {
@@ -521,7 +597,7 @@ html.js .hdr-overlay:not(.scrolled) {
     background-color 0.15s,
     color 0.15s;
 }
-.nav a:hover {
+.nav a:active {
   background: var(--muted);
   color: var(--fg);
 }
@@ -544,14 +620,17 @@ html.js .hdr-overlay:not(.scrolled) {
   border: 1px solid var(--line);
 }
 .seg a {
-  padding: 5px 10px;
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  padding: 0 10px;
   border-radius: 999px;
   font-size: 12px;
   font-weight: 500;
   color: var(--mfg);
   text-decoration: none;
 }
-.seg a:hover {
+.seg a:active {
   color: var(--fg);
 }
 .seg a[aria-current="page"] {
@@ -569,10 +648,13 @@ html.js .hdr-overlay:not(.scrolled) {
   background: var(--card);
   color: var(--fg);
   text-decoration: none;
-  transition: background-color 0.15s;
+  transition:
+    background-color 0.15s,
+    transform 0.12s var(--ease-out);
 }
-.ibtn:hover {
+.ibtn:active {
   background: var(--muted);
+  transform: scale(0.95);
 }
 .theme-moon,
 [data-theme="dark"] .theme-sun {
@@ -581,52 +663,305 @@ html.js .hdr-overlay:not(.scrolled) {
 [data-theme="dark"] .theme-moon {
   display: block;
 }
-.mobile-menu {
-  display: none;
-}
-.mnav {
-  position: absolute;
-  top: 100%;
-  left: 0;
-  right: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: 8px clamp(16px, 4vw, 40px) 16px;
-  background: var(--bg);
-  border-block: 1px solid var(--line);
-  box-shadow: var(--sh-lg);
-}
-.mnav a {
-  padding: 12px 8px;
-  border-radius: 8px;
-  color: var(--fg);
-  text-decoration: none;
-  font-size: 15px;
-}
-.mnav a:hover {
-  background: var(--muted);
-}
-.mnav .btn {
-  margin-top: 8px;
-  color: var(--on-signal);
-}
-.mnav .btn:hover {
-  background: var(--signal-hover);
+@media (hover: hover) and (pointer: fine) {
+  .nav a:hover {
+    background: var(--muted);
+    color: var(--fg);
+  }
+  .seg a:hover {
+    color: var(--fg);
+  }
+  .ibtn:hover {
+    background: var(--muted);
+  }
 }
 @media (max-width: 1000px) {
   .nav,
-  .cta-h {
+  .cta-h,
+  .gh {
     display: none;
-  }
-  .mobile-menu {
-    display: block;
   }
 }
 @media (max-width: 560px) {
-  .gh,
+  .hdr-in {
+    gap: 10px;
+  }
+  .brand {
+    gap: 8px;
+    font-size: 13.5px;
+  }
+  .seg a {
+    padding: 0 8px;
+  }
+  .ibtn {
+    width: 38px;
+    height: 38px;
+  }
+}
+@media (max-width: 350px) {
   .brand span {
     display: none;
+  }
+}
+
+/* mobile bottom floating capsule dock: glass plate lives on ::before while the host stays transparent so iOS 26+ Safari keeps live page sampling behind the bottom toolbar. */
+.mdock {
+  display: none;
+}
+@media (max-width: 1000px) {
+  .mdock {
+    position: fixed;
+    left: calc(12px + env(safe-area-inset-left, 0px));
+    right: calc(12px + env(safe-area-inset-right, 0px));
+    bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+    z-index: 35;
+    height: 56px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    background: transparent;
+    pointer-events: none;
+  }
+  .mdock-pill {
+    position: relative;
+    isolation: isolate;
+    width: min(420px, 100%);
+    height: 56px;
+    padding: 4px;
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    align-items: center;
+    pointer-events: auto;
+    transition:
+      width 280ms var(--ease-out),
+      height 280ms var(--ease-out),
+      padding 280ms var(--ease-out);
+  }
+  .mdock-pill::before,
+  .mdock-round::before,
+  .mdock-pn-bar::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: 999px;
+    background: var(--hdr);
+    backdrop-filter: blur(18px) saturate(1.4);
+    -webkit-backdrop-filter: blur(18px) saturate(1.4);
+    box-shadow:
+      0 0 0 0.5px rgb(23 26 25 / 0.1),
+      0 6px 20px -6px rgb(16 22 26 / 0.18),
+      0 1px 3px rgb(16 22 26 / 0.08);
+  }
+  [data-theme="dark"] .mdock-pill::before,
+  [data-theme="dark"] .mdock-round::before,
+  [data-theme="dark"] .mdock-pn-bar::before {
+    box-shadow:
+      0 0 0 0.5px rgb(255 255 255 / 0.14),
+      0 10px 26px -8px rgb(0 0 0 / 0.55),
+      0 1px 3px rgb(0 0 0 / 0.35);
+  }
+  .mdock-tab {
+    height: 48px;
+    border-radius: 999px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    color: var(--mfg);
+    text-decoration: none;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+    transition:
+      color 180ms var(--ease-out),
+      background-color 220ms var(--ease-out),
+      transform 120ms var(--ease-out);
+  }
+  .mdock-tab:active {
+    transform: scale(0.95);
+  }
+  .mdock-tab .ic {
+    width: 20px;
+    height: 20px;
+  }
+  .mdock-tab.is-active {
+    color: var(--signal-ink);
+    background: var(--signal-wash);
+  }
+  .mdock-lbl {
+    font-size: 11px;
+    line-height: 14px;
+    font-weight: 600;
+    max-width: 100%;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .mdock.is-folded .mdock-pill {
+    width: auto;
+    height: 40px;
+    padding: 0 14px;
+    display: inline-flex;
+    justify-content: center;
+  }
+  .mdock.is-folded .mdock-tab:not(.is-active) {
+    display: none;
+  }
+  .mdock.is-folded .mdock-tab.is-active {
+    flex-direction: row;
+    gap: 6px;
+    height: 40px;
+    padding: 0;
+    background: transparent;
+  }
+  .mdock.is-folded .mdock-tab.is-active .mdock-lbl {
+    font-size: 12.1px;
+  }
+
+  /* guide detail prev/next bar */
+  .mdock-round {
+    position: relative;
+    isolation: isolate;
+    width: 56px;
+    height: 56px;
+    flex: none;
+    display: grid;
+    place-items: center;
+    color: var(--fg);
+    text-decoration: none;
+    pointer-events: auto;
+    user-select: none;
+    -webkit-user-select: none;
+    transition:
+      opacity 160ms var(--ease-out),
+      transform 220ms var(--ease-out),
+      width 280ms var(--ease-out);
+  }
+  .mdock-round:active {
+    transform: scale(0.95);
+  }
+  .mdock-pn-bar {
+    position: relative;
+    isolation: isolate;
+    flex: 1;
+    max-width: 364px;
+    min-width: 0;
+    height: 56px;
+    padding: 4px;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 1px minmax(0, 1fr);
+    align-items: center;
+    pointer-events: auto;
+    transition:
+      width 280ms var(--ease-out),
+      height 280ms var(--ease-out),
+      flex 280ms var(--ease-out);
+  }
+  .mdock-pn-sep {
+    height: 22px;
+    background: var(--line-strong);
+  }
+  .mdock-pn-key {
+    height: 48px;
+    padding: 0 12px;
+    border-radius: 999px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    color: var(--fg);
+    text-decoration: none;
+    user-select: none;
+    -webkit-user-select: none;
+    transition: background-color 140ms var(--ease-out);
+  }
+  .mdock-pn-key:active {
+    background: var(--muted);
+  }
+  .mdock-pn-key.next {
+    justify-content: flex-end;
+    text-align: right;
+  }
+  .mdock-pn-txt {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .mdock-pn-dir {
+    font: 600 9.5px/1.2 var(--mono);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--mfg);
+  }
+  .mdock-pn-ttl {
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1.3;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .mdock-pn.is-folded {
+    gap: 0;
+  }
+  .mdock-pn.is-folded .mdock-round {
+    opacity: 0;
+    transform: scale(0.8);
+    width: 0;
+    overflow: hidden;
+    pointer-events: none;
+  }
+  .mdock-pn.is-folded .mdock-pn-bar {
+    flex: none;
+    width: 80px;
+    height: 40px;
+    padding: 0 4px;
+  }
+  .mdock-pn.is-folded .mdock-pn-key {
+    height: 36px;
+    padding: 0;
+    justify-content: center;
+  }
+  .mdock-pn.is-folded .mdock-pn-txt {
+    display: none;
+  }
+}
+@media (max-width: 1000px) and (display-mode: standalone) {
+  .mdock {
+    left: calc(21px + env(safe-area-inset-left, 0px));
+    right: calc(21px + env(safe-area-inset-right, 0px));
+    bottom: calc(21px + env(safe-area-inset-bottom, 0px));
+    height: 62px;
+  }
+  .mdock-pill,
+  .mdock-pn-bar {
+    height: 62px;
+  }
+  .mdock-round {
+    width: 62px;
+    height: 62px;
+  }
+  .mdock-tab,
+  .mdock-pn-key {
+    height: 54px;
+  }
+  .mdock-tab .ic {
+    width: 24px;
+    height: 24px;
+  }
+  .mdock-lbl {
+    font-size: 10px;
+    line-height: 13px;
+  }
+  .mdock.is-folded .mdock-pill,
+  .mdock-pn.is-folded .mdock-pn-bar {
+    height: 44px;
+  }
+  .mdock.is-folded .mdock-tab.is-active {
+    height: 44px;
   }
 }
 
@@ -652,11 +987,13 @@ html.js .hdr-overlay:not(.scrolled) {
 .gwrap::after {
   transform: rotate(-1deg) translate(-2px, 6px);
 }
-.gwrap:hover::before {
-  transform: rotate(4deg) translate(12px, 8px);
-}
-.gwrap:hover::after {
-  transform: rotate(-3.5deg) translate(-10px, 12px);
+@media (hover: hover) and (pointer: fine) {
+  .gwrap:hover::before {
+    transform: rotate(4deg) translate(12px, 8px);
+  }
+  .gwrap:hover::after {
+    transform: rotate(-3.5deg) translate(-10px, 12px);
+  }
 }
 
 /* footer */
@@ -696,11 +1033,22 @@ html.js .hdr-overlay:not(.scrolled) {
   position: relative;
   z-index: 1;
   min-height: 520px;
-  padding-block: clamp(56px, 6.5vw, 76px) clamp(36px, 4vw, 48px);
+  padding-block: clamp(56px, 6.5vw, 76px)
+    calc(clamp(36px, 4vw, 48px) + env(safe-area-inset-bottom, 0px));
   display: flex;
   flex-direction: column;
   justify-content: space-between;
   gap: 56px;
+}
+@media (max-width: 1000px) {
+  .ftr-shell {
+    padding-bottom: calc(clamp(36px, 4vw, 48px) + 84px + env(safe-area-inset-bottom, 0px));
+  }
+}
+@media (max-width: 1000px) and (display-mode: standalone) {
+  .ftr-shell {
+    padding-bottom: calc(clamp(36px, 4vw, 48px) + 98px + env(safe-area-inset-bottom, 0px));
+  }
 }
 .ftr-top {
   display: grid;
@@ -749,11 +1097,14 @@ html.js .hdr-overlay:not(.scrolled) {
   overflow-x: auto;
   white-space: nowrap;
   min-width: 0;
+  padding-right: 12px;
+  -webkit-mask-image: linear-gradient(90deg, #000 88%, transparent 100%);
+  mask-image: linear-gradient(90deg, #000 88%, transparent 100%);
 }
 .ftr-copy {
   flex: none;
   white-space: nowrap;
-  min-height: 30px;
+  min-height: 36px;
   padding: 0 12px;
   border-radius: 6px;
   background: rgb(74 222 128 / 0.18);
@@ -761,10 +1112,11 @@ html.js .hdr-overlay:not(.scrolled) {
   font: 500 13px/1 var(--sans);
   transition:
     background-color 0.16s var(--ease-out),
-    color 0.16s var(--ease-out);
+    color 0.16s var(--ease-out),
+    transform 0.12s var(--ease-out);
 }
-.ftr-copy:hover {
-  background: rgb(74 222 128 / 0.3);
+.ftr-copy:active {
+  transform: scale(0.96);
 }
 .ftr-copy.ok {
   background: var(--signal);
@@ -794,8 +1146,16 @@ html.js .hdr-overlay:not(.scrolled) {
   text-decoration: none;
   transition: color 0.16s var(--ease-out);
 }
-.ftr-col a:hover {
+.ftr-col a:active {
   color: var(--signal);
+}
+@media (hover: hover) and (pointer: fine) {
+  .ftr-copy:hover {
+    background: rgb(74 222 128 / 0.3);
+  }
+  .ftr-col a:hover {
+    color: var(--signal);
+  }
 }
 .ftr-bottom {
   max-width: 780px;

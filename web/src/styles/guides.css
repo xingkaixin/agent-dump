@@ -9,10 +9,15 @@
   color: var(--mfg);
   text-decoration: none;
 }
-.crumb a:hover {
+.crumb a:active {
   color: var(--fg);
-  text-decoration: underline;
-  text-underline-offset: 3px;
+}
+@media (hover: hover) and (pointer: fine) {
+  .crumb a:hover {
+    color: var(--fg);
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
 }
 .gcat {
   display: inline-block;
@@ -47,8 +52,8 @@
   overflow-wrap: anywhere;
   margin-top: 18px;
   font-weight: 300;
-  font-size: clamp(38px, 5vw, 66px);
-  line-height: 1.1;
+  font-size: clamp(32px, 5vw, 66px);
+  line-height: 1.14;
   letter-spacing: -0.02em;
 }
 .gdesc {
@@ -141,11 +146,13 @@
     border-color 0.15s,
     transform 0.15s var(--ease-out);
 }
-.fbtn:hover {
-  background: var(--muted);
-}
 .fbtn:active {
   transform: scale(0.97);
+}
+@media (hover: hover) and (pointer: fine) {
+  .fbtn:hover {
+    background: var(--muted);
+  }
 }
 .fbtn span {
   font: 500 11px/1 var(--mono);
@@ -188,8 +195,44 @@
   font-size: 14px;
   color: var(--fg);
 }
+@media (pointer: coarse), (max-width: 960px) {
+  .search input {
+    font-size: 16px;
+  }
+}
 .search input::placeholder {
   color: var(--ph);
+}
+@media (max-width: 760px) {
+  .bar {
+    position: static;
+  }
+  .bar-in {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+    padding-block: 12px;
+  }
+  .search {
+    order: -1;
+    width: 100%;
+    min-height: 44px;
+  }
+  .fbtns {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding-right: 24px;
+    -webkit-mask-image: linear-gradient(90deg, #000 90%, transparent 100%);
+    mask-image: linear-gradient(90deg, #000 90%, transparent 100%);
+  }
+  .fbtns::-webkit-scrollbar {
+    display: none;
+  }
+  .fbtn {
+    flex: none;
+    white-space: nowrap;
+  }
 }
 .glist {
   padding-block: 48px clamp(72px, 9vw, 112px);
@@ -238,10 +281,9 @@
   top: 11px;
   border-top: 1.5px dashed var(--line-strong);
 }
-.gwrap:hover .gcard,
-.gwrap:hover .relcard {
-  transform: translateY(-4px);
-  box-shadow: var(--sh-pop);
+.gcard:active,
+.relcard:active {
+  transform: scale(0.99);
 }
 .gno {
   grid-row: span 3;
@@ -249,9 +291,6 @@
   letter-spacing: -0.04em;
   color: var(--sidebar-accent);
   transition: color 0.2s;
-}
-.gwrap:hover .gno {
-  color: var(--signal);
 }
 .gcard h2 {
   margin-top: 10px;
@@ -279,8 +318,18 @@
 .gfoot .ic {
   transition: transform 0.2s var(--ease-out);
 }
-.gwrap:hover .gfoot .ic {
-  transform: translate(3px, -3px);
+@media (hover: hover) and (pointer: fine) {
+  .gwrap:hover .gcard,
+  .gwrap:hover .relcard {
+    transform: translateY(-4px);
+    box-shadow: var(--sh-pop);
+  }
+  .gwrap:hover .gno {
+    color: var(--signal);
+  }
+  .gwrap:hover .gfoot .ic {
+    transform: translate(3px, -3px);
+  }
 }
 @media (max-width: 520px) {
   .gcard {
@@ -315,17 +364,18 @@
   color: var(--fg2);
 }
 
-/* guide detail */
+/* guide detail: sit below the sticky header so iOS 26+ Safari never samples the green bar into the status bar. */
 .reading-progress {
   position: fixed;
-  top: 0;
+  top: calc(68px + env(safe-area-inset-top, 0px));
   left: 0;
   right: 0;
-  z-index: 40;
+  z-index: 31;
   height: 3px;
   background: var(--signal);
   transform-origin: left;
   transform: scaleX(var(--progress, 0));
+  pointer-events: none;
 }
 .ghead {
   padding-block: clamp(36px, 5vw, 64px) clamp(32px, 4vw, 48px);
@@ -367,9 +417,14 @@
   color: var(--fg2);
   text-decoration: none;
 }
-.meta a:hover {
-  text-decoration: underline;
-  text-underline-offset: 3px;
+.meta a:active {
+  opacity: 0.72;
+}
+@media (hover: hover) and (pointer: fine) {
+  .meta a:hover {
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
 }
 .ava {
   width: 24px;
@@ -417,9 +472,14 @@
     transform 0.2s var(--ease-out),
     border-color 0.2s;
 }
-.steps a:hover {
-  transform: translateY(-2px);
-  border-bottom-color: var(--signal-ink);
+.steps a:active {
+  transform: scale(0.98);
+}
+@media (hover: hover) and (pointer: fine) {
+  .steps a:hover {
+    transform: translateY(-2px);
+    border-bottom-color: var(--signal-ink);
+  }
 }
 .steps b {
   font: 600 11px/1 var(--mono);
@@ -431,10 +491,14 @@
   gap: 64px;
   padding-block: 56px clamp(72px, 9vw, 112px);
 }
+.gbody > article {
+  min-width: 0;
+}
 @media (max-width: 960px) {
   .gbody {
     grid-template-columns: minmax(0, 1fr);
-    gap: 40px;
+    gap: 28px;
+    padding-block: 28px clamp(72px, 9vw, 112px);
   }
   .aside {
     order: -1;
@@ -538,8 +602,10 @@
   text-decoration-color: var(--signal-edge);
   text-underline-offset: 4px;
 }
-.prose a:hover {
-  text-decoration-color: var(--signal-ink);
+@media (hover: hover) and (pointer: fine) {
+  .prose a:hover {
+    text-decoration-color: var(--signal-ink);
+  }
 }
 .prose ul,
 .prose ol {
@@ -697,7 +763,7 @@
   margin-top: 16px;
 }
 .ginst-tab {
-  min-height: 32px;
+  min-height: 36px;
   padding: 0 12px;
   border-radius: 8px;
   border: 1px solid var(--line-strong);
@@ -707,10 +773,16 @@
   transition:
     background-color 0.15s,
     border-color 0.15s,
-    color 0.15s;
+    color 0.15s,
+    transform 0.12s var(--ease-out);
 }
-.ginst-tab:hover {
-  background: var(--muted);
+.ginst-tab:active {
+  transform: scale(0.97);
+}
+@media (hover: hover) and (pointer: fine) {
+  .ginst-tab:hover {
+    background: var(--muted);
+  }
 }
 .ginst-tab[aria-pressed="true"] {
   background: var(--signal-wash);
@@ -785,9 +857,7 @@
     border-color 0.15s,
     background-color 0.15s;
 }
-.guide-toc a:hover {
-  color: var(--fg);
-  border-left-color: var(--line-strong);
+.guide-toc a:active {
   background: var(--muted);
 }
 .guide-toc a[aria-current] {
@@ -805,17 +875,73 @@
   color: var(--signal-ink);
   text-decoration: none;
 }
-.toc .all:hover {
-  text-decoration: underline;
-  text-underline-offset: 4px;
+.toc .all:active {
+  opacity: 0.72;
+}
+@media (hover: hover) and (pointer: fine) {
+  .guide-toc a:hover {
+    color: var(--fg);
+    border-left-color: var(--line-strong);
+    background: var(--muted);
+  }
+  .toc .all:hover {
+    text-decoration: underline;
+    text-underline-offset: 4px;
+  }
+}
+.toc-toggle {
+  display: none;
 }
 @media (max-width: 960px) {
   .toc {
     position: static;
-    padding: 16px;
+    gap: 0;
     border-radius: 14px;
     border: 1px solid var(--line);
     background: var(--card);
+    overflow: hidden;
+  }
+  .toc-toggle {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    width: 100%;
+    min-height: 48px;
+    padding: 0 16px;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--fg);
+    text-align: left;
+  }
+  .toc-toggle-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .toc-current {
+    font: 500 12px/1 var(--mono);
+    color: var(--signal-ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .toc-toggle .toc-chev {
+    transition: transform 0.2s var(--ease-out);
+  }
+  .toc.is-open .toc-toggle .toc-chev {
+    transform: rotate(180deg);
+  }
+  .toc-panel {
+    padding: 12px 16px 16px;
+    border-top: 1px solid var(--line);
+  }
+  .toc-panel .guide-toc p {
+    display: none;
+  }
+  html.js .toc:not(.is-open) .toc-panel {
+    display: none;
   }
 }
 .related {

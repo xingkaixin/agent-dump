@@ -35,6 +35,7 @@ const links = [
 ];
 ---
 
+{overlay && <div class="status-tint" data-status-tint aria-hidden="true"></div>}
 <header class:list={["hdr", overlay && "hdr-overlay"]}>
   <div class="wrap hdr-in">
     <a href={site.paths[locale]} class="brand" aria-label="agent-dump">
@@ -100,65 +101,22 @@ const links = [
         data-umami-event-location="header"
         data-umami-event-locale={t.htmlLang}>{t.installHeading}</a
       >
-      <details class="mobile-menu">
-        <summary class="ibtn" aria-label={l.menu}>
-          <Icon name="menu" />
-        </summary>
-        <nav
-          class="mnav"
-          aria-label={
-            locale === "zh"
-              ? "移动导航"
-              : locale === "ja"
-                ? "モバイルメニュー"
-                : "Mobile navigation"
-          }
-        >
-          {links.map((link) => (
-            <a href={link.href} aria-current={link.current ? "page" : undefined}>
-              {link.label}
-            </a>
-          ))}
-          <a
-            href={site.repo}
-            data-umami-event="outbound-click"
-            data-umami-event-destination="GitHub"
-            data-umami-event-location="mobile-nav"
-            data-umami-event-locale={t.htmlLang}>GitHub</a
-          >
-          <a
-            href={`${home}#install`}
-            class="btn btn-key"
-            data-umami-event="install-cta"
-            data-umami-event-location="mobile-nav"
-            data-umami-event-locale={t.htmlLang}>{t.installHeading}</a
-          >
-        </nav>
-      </details>
     </div>
   </div>
 </header>
 
 <script is:inline>
   var overlayHdr = document.querySelector(".hdr-overlay");
+  var statusTint = document.querySelector("[data-status-tint]");
   if (overlayHdr) {
     var syncHdr = function () {
-      overlayHdr.classList.toggle("scrolled", window.scrollY > 12);
+      var scrolled = window.scrollY > 12;
+      overlayHdr.classList.toggle("scrolled", scrolled);
+      if (statusTint) statusTint.classList.toggle("is-hidden", scrolled);
     };
     syncHdr();
     window.addEventListener("scroll", syncHdr, { passive: true });
   }
-  document.querySelectorAll(".mobile-menu").forEach(function (menu) {
-    menu.addEventListener("click", function (event) {
-      if (event.target.closest("a")) menu.open = false;
-    });
-    menu.addEventListener("keydown", function (event) {
-      if (event.key === "Escape") {
-        menu.open = false;
-        menu.querySelector("summary").focus();
-      }
-    });
-  });
   document.querySelectorAll("[data-locale-choice]").forEach(function (link) {
     link.addEventListener("click", function () {
       try {
@@ -171,9 +129,11 @@ const links = [
       var root = document.documentElement;
       var next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
       root.setAttribute("data-theme", next);
-      var meta = document.querySelector('meta[name="theme-color"]');
-      if (meta)
-        meta.setAttribute("content", next === "dark" ? "#0c100f" : "#fcfdfc");
+      document
+        .querySelectorAll('meta[name="theme-color"]')
+        .forEach(function (meta) {
+          meta.setAttribute("content", next === "dark" ? "#0c100f" : "#fcfdfc");
+        });
       try {
         localStorage.setItem("agent-dump-theme", next);
       } catch (e) {}
