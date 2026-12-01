@@ -3,6 +3,7 @@ import Base from "../layouts/Base.astro";
 import Header from "./Header.astro";
 import Footer from "./Footer.astro";
 import Icon from "./Icon.astro";
+import MobileDock from "./MobileDock.astro";
 import { getGuides, guideIndexPaths, guideUi } from "../lib/guides";
 import { site, type Locale } from "../lib/i18n";
 import "../styles/guides.css";
@@ -11,6 +12,19 @@ interface Props {
 }
 const { locale } = Astro.props;
 const t = guideUi[locale];
+const titleTokens =
+  locale === "zh"
+    ? [...new Intl.Segmenter("zh", { granularity: "word" }).segment(t.title)].reduce<
+        string[]
+      >((acc, { segment }) => {
+        if (/^[，。、！？：；）】》」』]+$/.test(segment) && acc.length > 0) {
+          acc[acc.length - 1] += segment;
+        } else {
+          acc.push(segment);
+        }
+        return acc;
+      }, [])
+    : null;
 const guides = await getGuides(locale);
 const categories = Object.entries(t.categories).map(([key, label]) => ({
   key,
@@ -53,7 +67,11 @@ const most = Math.max(...categories.map((category) => category.count));
         <div class="ghero-grid">
           <div class="rise">
             <p class="eyebrow"><span class="ix">{String(guides.length).padStart(2, "0")}</span><span class="ln"></span>{t.label}</p>
-            <h1 class="gh1">{t.title}</h1>
+            <h1 class="gh1">
+              {titleTokens
+                ? titleTokens.map((token) => <span class="title-word">{token}</span>)
+                : t.title}
+            </h1>
             <p class="gdesc">{t.description}</p>
             <p class="gnote"><Icon name="arrowRight" small />{t.note}</p>
           </div>
@@ -142,6 +160,7 @@ const most = Math.max(...categories.map((category) => category.count));
     </section>
   </main>
   <Footer locale={locale} />
+  <MobileDock locale={locale} mode="tabs" current="guides" homeLinks />
 </Base>
 
 <script>

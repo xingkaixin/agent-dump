@@ -3,6 +3,7 @@ import Base from "./Base.astro";
 import Header from "../components/Header.astro";
 import Footer from "../components/Footer.astro";
 import Icon from "../components/Icon.astro";
+import MobileDock from "../components/MobileDock.astro";
 import {
   getGuides,
   guidePaths,
@@ -24,7 +25,17 @@ const titleWords = locale === "zh"
   ? [...new Intl.Segmenter("zh", { granularity: "word" }).segment(title)]
   : null;
 const paths = await guidePaths(slug);
-const related = (await getGuides(locale))
+const allLocaleGuides = await getGuides(locale);
+const currentIdx = allLocaleGuides.findIndex((entry) => entry.slug === slug);
+const prevGuide =
+  allLocaleGuides.length > 1 && currentIdx >= 0
+    ? allLocaleGuides[(currentIdx - 1 + allLocaleGuides.length) % allLocaleGuides.length]
+    : undefined;
+const nextGuide =
+  allLocaleGuides.length > 1 && currentIdx >= 0
+    ? allLocaleGuides[(currentIdx + 1) % allLocaleGuides.length]
+    : undefined;
+const related = allLocaleGuides
   .filter((entry) => entry.slug !== slug)
   .sort(
     (a, b) =>
@@ -235,22 +246,46 @@ const content = (await Astro.slots.render("default")).replace(
         </section>
       </article>
       <aside class="aside">
-        <div class="toc">
-          <nav aria-label={t.contents} class="guide-toc">
-            <p>{t.contents}</p>
-            {sections.map((heading) => (
-              <a href={`#${heading.slug}`}>{heading.text}</a>
-            ))}
-          </nav>
-          <a class="all" href={guideIndexPaths[locale]}>
-            {t.all}
-            <Icon name="arrowUpRight" small />
-          </a>
+        <div class="toc" data-toc>
+          <button
+            type="button"
+            class="toc-toggle"
+            aria-expanded="false"
+            aria-controls="guide-toc-panel"
+            data-toc-toggle
+          >
+            <span class="toc-toggle-left">
+              <Icon name="list" small />
+              <span>{t.contents}</span>
+              {sections[0] && (
+                <span class="toc-current" data-toc-current>{sections[0].text}</span>
+              )}
+            </span>
+            <Icon name="chevronDown" small class="toc-chev" />
+          </button>
+          <div class="toc-panel" id="guide-toc-panel">
+            <nav aria-label={t.contents} class="guide-toc">
+              <p>{t.contents}</p>
+              {sections.map((heading) => (
+                <a href={`#${heading.slug}`}>{heading.text}</a>
+              ))}
+            </nav>
+            <a class="all" href={guideIndexPaths[locale]}>
+              {t.all}
+              <Icon name="arrowUpRight" small />
+            </a>
+          </div>
         </div>
       </aside>
     </div>
   </main>
   <Footer locale={locale} />
+  <MobileDock
+    locale={locale}
+    mode="prevnext"
+    prev={prevGuide ? { href: prevGuide.href, title: prevGuide.title } : undefined}
+    next={nextGuide ? { href: nextGuide.href, title: nextGuide.title } : undefined}
+  />
 </Base>
 
 <script>
@@ -259,6 +294,21 @@ const content = (await Astro.slots.render("default")).replace(
   const targets = links.map((link) =>
     document.getElementById(decodeURIComponent(link.hash.slice(1))),
   );
+  const tocBox = document.querySelector<HTMLElement>("[data-toc]");
+  const tocToggle = document.querySelector<HTMLButtonElement>("[data-toc-toggle]");
+  const tocCurrent = document.querySelector<HTMLElement>("[data-toc-current]");
+  if (tocBox && tocToggle) {
+    tocToggle.addEventListener("click", () => {
+      const open = tocBox.classList.toggle("is-open");
+      tocToggle.setAttribute("aria-expanded", String(open));
+    });
+    for (const link of links) {
+      link.addEventListener("click", () => {
+        tocBox.classList.remove("is-open");
+        tocToggle.setAttribute("aria-expanded", "false");
+      });
+    }
+  }
   const update = () => {
     const max = document.documentElement.scrollHeight - window.innerHeight;
     progress?.style.setProperty(
@@ -273,6 +323,9 @@ const content = (await Astro.slots.render("default")).replace(
       if (index === current) link.setAttribute("aria-current", "location");
       else link.removeAttribute("aria-current");
     });
+    if (tocCurrent && links[current]) {
+      tocCurrent.textContent = links[current].textContent ?? "";
+    }
   };
   update();
   window.addEventListener("scroll", update, { passive: true });

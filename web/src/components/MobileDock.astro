@@ -1,0 +1,293 @@
+---
+import { guideIndexPaths } from "../lib/guides";
+import { site, ui, type Locale } from "../lib/i18n";
+import Icon from "./Icon.astro";
+
+interface NavItem {
+  href: string;
+  title: string;
+}
+
+interface Props {
+  locale: Locale;
+  mode: "tabs" | "prevnext";
+  current?: "home" | "guides";
+  homeLinks?: boolean;
+  prev?: NavItem;
+  next?: NavItem;
+}
+
+const {
+  locale,
+  mode,
+  current = "home",
+  homeLinks = false,
+  prev,
+  next,
+} = Astro.props;
+
+const home = homeLinks ? site.paths[locale] : "";
+const t = ui[locale];
+
+const copy = {
+  en: {
+    navLabel: "Mobile navigation",
+    pnLabel: "Previous and next guides",
+    allGuides: "All guides",
+    prevDir: "Previous",
+    nextDir: "Next",
+    prevSr: (title: string) => `Previous: ${title}`,
+    nextSr: (title: string) => `Next: ${title}`,
+    tabs: { home: "Home", features: "Features", guides: "Guides", install: "Install" },
+  },
+  zh: {
+    navLabel: "底部导航",
+    pnLabel: "上一篇与下一篇指南",
+    allGuides: "全部指南",
+    prevDir: "上一篇",
+    nextDir: "下一篇",
+    prevSr: (title: string) => `上一篇：${title}`,
+    nextSr: (title: string) => `下一篇：${title}`,
+    tabs: { home: "首页", features: "能力", guides: "指南", install: "安装" },
+  },
+  ja: {
+    navLabel: "ボトムナビゲーション",
+    pnLabel: "前後のガイド",
+    allGuides: "すべてのガイド",
+    prevDir: "前へ",
+    nextDir: "次へ",
+    prevSr: (title: string) => `前へ：${title}`,
+    nextSr: (title: string) => `次へ：${title}`,
+    tabs: { home: "ホーム", features: "機能", guides: "ガイド", install: "導入" },
+  },
+}[locale];
+
+const tabItems = [
+  {
+    id: "home",
+    href: home || "#hero",
+    label: copy.tabs.home,
+    icon: "home" as const,
+    active: current === "home",
+  },
+  {
+    id: "capabilities",
+    href: `${home}#capabilities`,
+    label: copy.tabs.features,
+    icon: "terminal" as const,
+    active: false,
+  },
+  {
+    id: "guides",
+    href: guideIndexPaths[locale],
+    label: copy.tabs.guides,
+    icon: "bookOpen" as const,
+    active: current === "guides",
+  },
+  {
+    id: "install",
+    href: `${home}#install`,
+    label: copy.tabs.install,
+    icon: "download" as const,
+    active: false,
+    cta: true,
+  },
+];
+---
+
+{mode === "tabs" ? (
+  <nav class="mdock" data-mobile-dock="tabs" aria-label={copy.navLabel}>
+    <div class="mdock-pill" data-dock-pill>
+      {tabItems.map((item) => (
+        <a
+          href={item.href}
+          class:list={["mdock-tab", item.active && "is-active"]}
+          data-dock-tab={item.id}
+          aria-current={item.active ? "page" : undefined}
+          data-umami-event={item.cta ? "install-cta" : undefined}
+          data-umami-event-location={item.cta ? "mobile-dock" : undefined}
+          data-umami-event-locale={item.cta ? t.htmlLang : undefined}
+        >
+          <Icon name={item.icon} />
+          <span class="mdock-lbl">{item.label}</span>
+        </a>
+      ))}
+    </div>
+  </nav>
+) : (
+  prev &&
+  next && (
+    <nav class="mdock mdock-pn" data-mobile-dock="prevnext" aria-label={copy.pnLabel}>
+      <a
+        href={guideIndexPaths[locale]}
+        class="mdock-round"
+        aria-label={copy.allGuides}
+      >
+        <Icon name="bookOpen" />
+      </a>
+      <div class="mdock-pn-bar" data-dock-pill>
+        <a
+          href={prev.href}
+          class="mdock-pn-key prev"
+          aria-label={copy.prevSr(prev.title)}
+        >
+          <Icon name="arrowLeft" small />
+          <span class="mdock-pn-txt">
+            <span class="mdock-pn-dir">{copy.prevDir}</span>
+            <span class="mdock-pn-ttl">{prev.title}</span>
+          </span>
+        </a>
+        <span class="mdock-pn-sep" aria-hidden="true"></span>
+        <a
+          href={next.href}
+          class="mdock-pn-key next"
+          aria-label={copy.nextSr(next.title)}
+        >
+          <span class="mdock-pn-txt">
+            <span class="mdock-pn-dir">{copy.nextDir}</span>
+            <span class="mdock-pn-ttl">{next.title}</span>
+          </span>
+          <Icon name="arrowRight" small />
+        </a>
+      </div>
+    </nav>
+  )
+)}
+
+<script>
+  const dock = document.querySelector<HTMLElement>("[data-mobile-dock]");
+  if (dock) {
+    const mode = dock.dataset.mobileDock;
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
+    let lastY = window.scrollY;
+    let downAcc = 0;
+    let upAcc = 0;
+    let folded = false;
+    let lockUntil = 0;
+    let pending: boolean | null = null;
+    let timer = 0;
+
+    const applyFold = (next: boolean) => {
+      if (next && dock.matches(":focus-within")) return;
+      if (next === folded) {
+        pending = null;
+        return;
+      }
+      const now = performance.now();
+      if (!reduced.matches && now < lockUntil) {
+        pending = next;
+        window.clearTimeout(timer);
+        timer = window.setTimeout(() => {
+          if (pending !== null) {
+            const target = pending;
+            pending = null;
+            applyFold(target);
+          }
+        }, lockUntil - now + 10);
+        return;
+      }
+      folded = next;
+      dock.classList.toggle("is-folded", folded);
+      lockUntil = reduced.matches ? 0 : now + 320;
+      pending = null;
+    };
+
+    window.addEventListener(
+      "scroll",
+      () => {
+        const y = window.scrollY;
+        const max = document.documentElement.scrollHeight - window.innerHeight;
+        // Ignore overscroll rubber-banding past either end of the document.
+        if (y < 0 || (max > 0 && y > max)) {
+          lastY = Math.max(0, Math.min(y, max));
+          return;
+        }
+        const delta = y - lastY;
+        lastY = y;
+        if (Math.abs(delta) > window.innerHeight) {
+          downAcc = 0;
+          upAcc = 0;
+          return;
+        }
+        if (y <= 48) {
+          downAcc = 0;
+          upAcc = 0;
+          applyFold(false);
+          return;
+        }
+        if (delta > 0) {
+          downAcc += delta;
+          upAcc = 0;
+          if (downAcc >= 8) applyFold(true);
+        } else if (delta < 0) {
+          upAcc += -delta;
+          downAcc = 0;
+          if (upAcc >= 8) applyFold(false);
+        }
+      },
+      { passive: true },
+    );
+
+    dock.addEventListener("focusin", () => applyFold(false));
+
+    const pill = dock.querySelector<HTMLElement>("[data-dock-pill]");
+    pill?.addEventListener("click", (event) => {
+      if (folded) {
+        event.preventDefault();
+        applyFold(false);
+        return;
+      }
+      if (mode === "tabs") {
+        const link = (event.target as Element).closest<HTMLAnchorElement>(".mdock-tab");
+        const hash = window.location.hash;
+        if (
+          link?.classList.contains("is-active") &&
+          link.dataset.dockTab === "home" &&
+          link.getAttribute("href") === "#hero" &&
+          (!hash || hash === "#hero")
+        ) {
+          event.preventDefault();
+          window.scrollTo({
+            top: 0,
+            behavior: reduced.matches ? "auto" : "smooth",
+          });
+        } else if (
+          link?.classList.contains("is-active") &&
+          link.dataset.dockTab === "guides" &&
+          link.pathname === window.location.pathname &&
+          !hash
+        ) {
+          event.preventDefault();
+          window.scrollTo({
+            top: 0,
+            behavior: reduced.matches ? "auto" : "smooth",
+          });
+        }
+      }
+    });
+
+    // Keep landing section tab highlighted as the reader scrolls through capabilities or install.
+    if (mode === "tabs") {
+      const capEl = document.getElementById("capabilities");
+      const instEl = document.getElementById("install");
+      if (capEl && instEl) {
+        const tabs = [...dock.querySelectorAll<HTMLAnchorElement>("[data-dock-tab]")];
+        const setActive = (id: string) => {
+          for (const tab of tabs) {
+            const on = tab.dataset.dockTab === id;
+            tab.classList.toggle("is-active", on);
+            if (on) tab.setAttribute("aria-current", "page");
+            else tab.removeAttribute("aria-current");
+          }
+        };
+        const syncSection = () => {
+          const mid = window.innerHeight * 0.45;
+          if (instEl.getBoundingClientRect().top <= mid) setActive("install");
+          else if (capEl.getBoundingClientRect().top <= mid) setActive("capabilities");
+          else setActive("home");
+        };
+        window.addEventListener("scroll", syncSection, { passive: true });
+      }
+    }
+  }
+</script>
