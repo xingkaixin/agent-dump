@@ -127,9 +127,17 @@ jobs:
         run: rustup install
 
       - name: Set up mr boxington
+        if: runner.os != 'Windows'
         uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
         with:
           version: "2.0.0"
+
+      - name: Cache Rust dependencies
+        if: runner.os == 'Windows'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: checks-${{ runner.os }}-${{ runner.arch }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check Rust formatting
         if: runner.os == 'Linux'
@@ -139,10 +147,10 @@ jobs:
       # 的一行 fsync，它由下面的 cargo test 编译，不值得再占一遍 macOS runner
       - name: Check Rust lints
         if: runner.os != 'macOS'
-        run: mbx clippy --locked --workspace --all-targets -- -D warnings
+        run: ${{ runner.os == 'Windows' && 'cargo' || 'mbx' }} clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Test Rust
-        run: mbx test --locked --workspace
+        run: ${{ runner.os == 'Windows' && 'cargo' || 'mbx' }} test --locked --workspace
 
   web:
     name: Check landing page
