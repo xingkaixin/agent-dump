@@ -107,6 +107,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     env:
       # CI 不调试：不生成调试信息，链接更快，缓存也更小
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -124,11 +126,10 @@ jobs:
       - name: Install pinned Rust toolchain
         run: rustup install
 
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Set up mr boxington
+        uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
         with:
-          shared-key: checks-${{ runner.os }}-${{ runner.arch }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          version: "2.0.0"
 
       - name: Check Rust formatting
         if: runner.os == 'Linux'
@@ -138,10 +139,10 @@ jobs:
       # 的一行 fsync，它由下面的 cargo test 编译，不值得再占一遍 macOS runner
       - name: Check Rust lints
         if: runner.os != 'macOS'
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+        run: mbx clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Test Rust
-        run: cargo test --locked --workspace
+        run: mbx test --locked --workspace
 
   web:
     name: Check landing page

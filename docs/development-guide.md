@@ -47,7 +47,7 @@ Python 参考安装在忽略的 `.venv-reference/` 中，版本及完整依赖 h
 
 ### CI 构建缓存与耗时报告
 
-Rust 依赖缓存按 OS、架构和构建用途隔离。`rust` job 使用 checks 缓存，release 的 validate 只读复用；四目标打包使用独立 packaging 缓存。两者都由 main 写入，PR 只恢复已有缓存，首次运行或工具链/依赖变化时仍可能冷编译。
+`rust` job 用 mr-boxington 的 GitHub Actions 缓存恢复 Cargo 产物、下载的依赖和 workspace crate 的增量编译状态。缓存按 OS、架构和 Rust 工具链隔离，main 成功运行后写入，PR 只恢复已有缓存。首次运行或工具链、依赖变化时，部分 crate 可能需要重新完整编译。四目标打包和 release 的 validate 使用各自的 Swatinem 缓存。
 
 PR 由 `.github/scripts/changed-areas.sh` 按改动范围跳过 job：纯文档不跑任何 job，纯网站只跑 `web`；未识别的路径一律全跑。main 不过滤，每个提交独占一个 concurrency group，不会被后续提交取消。分支保护只要求 `CI OK` 一个 check，被跳过的 job 不会让它挂起。
 

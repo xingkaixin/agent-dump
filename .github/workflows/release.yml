@@ -34,7 +34,6 @@ jobs:
     name: Validate Release
     runs-on: ubuntu-latest
     env:
-      # 与 ci.yml 的 rust job 一致，否则 rust-cache 的 key 对不上
       CARGO_PROFILE_DEV_DEBUG: "0"
 
     steps:
