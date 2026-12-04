@@ -44,6 +44,7 @@ fn main() -> std::process::ExitCode {
         }
     };
     let zh = cli_args::language(&arguments);
+    // Shortcut templates can introduce aliases that need normalization too.
     let args = match cli_args::parse(normalize_arguments(arguments), zh) {
         Ok(args) => args,
         Err(error) => {
