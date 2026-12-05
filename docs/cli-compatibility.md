@@ -43,7 +43,7 @@ uv tool install git+https://github.com/xingkaixin/agent-dump
 uvx --from git+https://github.com/xingkaixin/agent-dump agent-dump --help
 ```
 
-See the [development guide](development-guide.md) for validation and build details.
+Run `just isok` to validate builds, lints, and contract tests locally.
 
 Version 0.15.9 is the last Python release. Since v1.0.0, wheels provide only the `agent-dump` command: Python imports and `python -m agent_dump` are not included. Existing API consumers can pin `agent-dump==0.15.9`, or migrate to subprocess calls with JSON output or JSON file exports. Current Rust features are not all available in 0.15.9; the frozen Python environment is used only for paired performance evaluation. Historical Python source remains in Git history.
 
@@ -76,6 +76,6 @@ Antigravity CLI 同时发现 `<T3CODE_HOME 或 ~/.t3>/userdata/providers/antigra
 
 ## 源码构建与 Python API 迁移
 
-预构建 wheel 无需 Rust 编译器。从 Git 或 sdist 构建需要 Rust 1.90.0 和 C 工具链。Linux ARM64、Linux musl/Alpine、Windows ARM64 没有预构建产物。源码安装和临时运行命令见[上方示例](#source-builds-and-python-api-migration)，验证流程见[开发指南](development-guide.md)。
+预构建 wheel 无需 Rust 编译器。从 Git 或 sdist 构建需要 Rust 1.90.0 和 C 工具链。Linux ARM64、Linux musl/Alpine、Windows ARM64 没有预构建产物。源码安装和临时运行命令见[上方示例](#source-builds-and-python-api-migration)，本地全量验证运行 `just isok`。
 
 0.15.9 是最后一个 Python 版本。从 v1.0.0 起，wheel 仅提供 `agent-dump` 命令，不包含 Python 导入 API 或 `python -m agent_dump`。旧 API 使用方可固定 `agent-dump==0.15.9`，或迁移到子进程调用，用 JSON 输出或 JSON 文件导出交换结构化数据。0.15.9 不具备当前 Rust 版本的全部功能；冻结的 Python 环境只用于配对性能评估，历史源码保留在 Git 历史中。

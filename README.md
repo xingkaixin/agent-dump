@@ -41,7 +41,7 @@ agent-dump collect --days 7 --emit-prompt --output ./prompt.txt --save ./reports
 agent-dump --collect --verify-manifest ./prompt.txt --json
 ```
 
-Follow the generated read commands and cursors until `has_more=false` to cover the selected content. Check exit codes and `status`; a partial result is not a complete reading. `--emit-prompt` creates instructions, not the report itself. See [machine-readable output](#machine-readable-output), [cited context exports](#message-locations-and-context), and the [Agent recipes](skills/agent-dump/references/cli-recipes.md).
+Follow the generated read commands and cursors until `has_more=false` to cover the selected content. Check exit codes and `status`; a partial result is not a complete reading. `--emit-prompt` creates instructions, not the report itself. See [machine-readable output](#machine-readable-output), [cited context exports](#message-locations-and-context), and [SKILL.md](skills/agent-dump/SKILL.md).
 
 ## Supported AI Tools
 
@@ -615,7 +615,7 @@ Pass `locations[].locator` from search unchanged to `--message`. Positions are o
 
 Use `--format json,markdown` to export the selected context. Files are named `<id>.messages-<start>-<end>.json` / `.md` under the Provider's output directory, separate from full-session exports. Both formats retain the canonical Session URI, the locator (revision plus target position), the absolute message range, and status. JSON retains normalized message records; Markdown renders their searchable text. Recoverable source diagnostics mark the file `partial` and are reported on stderr. Stale locators are rejected before file creation. Provider format restrictions still apply; raw/print file formats and `--json` with file-export options are rejected. `--output` requires an explicit `--format`; output-directory defaults follow full-session export rules.
 
-For reusing past engineering corrections, run separate `--search <TERM> --locate --json` queries across multiple literal synonyms (e.g., `avoid`, `instead`, `不要`, `不能`), inspect hits with `--read --json` to filter out ordinary Q&A, and export traceable excerpts via `--message <LOCATOR> --before 2 --after 1 --format json,markdown --output ./excerpts`. See [Agent recipes](skills/agent-dump/references/cli-recipes.md) for the complete workflow.
+For reusing past engineering corrections, run separate `--search <TERM> --locate --json` queries across multiple literal synonyms (e.g., `avoid`, `instead`, `不要`, `不能`), inspect hits with `--read --json` to filter out ordinary Q&A, and export traceable excerpts via `--message <LOCATOR> --before 2 --after 1 --format json,markdown --output ./excerpts`.
 
 ### On-demand reading and Agent read prompts
 
@@ -701,7 +701,7 @@ web/            # Landing page
 
 ## Development
 
-Rust is the build and runtime implementation starting with v1.0.0, with Ratatui for terminal interaction. The old Python application has been removed from the working tree. CI and `just isok` run Rust behavior contracts without the historical Python CLI. Paired performance evaluation installs the immutable 0.15.9 wheel in an isolated reference environment through `just reference`. Migration plans and acceptance records remain in Git history. See [project goals](docs/product.md) and [architecture](docs/architecture.md) for the current design.
+Rust is the build and runtime implementation starting with v1.0.0, with Ratatui for terminal interaction. The old Python application has been removed from the working tree. CI and `just isok` run Rust behavior contracts without the historical Python CLI. Paired performance evaluation installs the immutable 0.15.9 wheel in an isolated reference environment through `just reference`. Migration plans and acceptance records remain in Git history.
 
 ```bash
 # Run Cargo directly from the repository root
@@ -737,7 +737,7 @@ just build-npm
 just test-npm-smoke
 ```
 
-Both crates inherit workspace lints: unsafe code is denied, Clippy all/pedantic are denied, and nursery warnings fail the gate through `-D warnings`. Explicit exceptions and their reasons are documented in the [development guide](docs/development-guide.md#rust-格式与-lint). CLI contract and tooling tests remain in `tests/`.
+Both crates inherit workspace lints from `Cargo.toml`: unsafe code is denied, Clippy all/pedantic are denied, and nursery warnings fail the gate through `-D warnings`. CLI contract and tooling tests remain in `tests/`.
 
 ## Release
 

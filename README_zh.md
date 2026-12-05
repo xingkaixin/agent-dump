@@ -41,7 +41,7 @@ agent-dump collect --days 7 --emit-prompt --output ./prompt.txt --save ./reports
 agent-dump --collect --verify-manifest ./prompt.txt --json
 ```
 
-按生成的命令和游标继续读取，直到 `has_more=false` 才完成所选内容的覆盖。检查退出码与 `status`，不能将 partial 结果当成完整读取。`--emit-prompt` 只生成任务说明，不会生成报告。详见[机器可读输出](#机器可读输出)、[带来源的上下文导出](#消息定位与上下文)和 [Agent recipes](skills/agent-dump/references/cli-recipes.md)。
+按生成的命令和游标继续读取，直到 `has_more=false` 才完成所选内容的覆盖。检查退出码与 `status`，不能将 partial 结果当成完整读取。`--emit-prompt` 只生成任务说明，不会生成报告。详见[机器可读输出](#机器可读输出)、[带来源的上下文导出](#消息定位与上下文)和 [SKILL.md](skills/agent-dump/SKILL.md)。
 
 ## 支持的 AI 工具
 
@@ -596,7 +596,7 @@ agent-dump codex://SESSION_ID --message 'REVISION:POSITION' --before 2 --after 3
 
 加 `--format json,markdown` 可导出选定片段。文件位于输出目录的 Provider 子目录，名称为 `<id>.messages-<start>-<end>.json` / `.md`，不会覆盖整条会话导出。两种格式均保留规范化会话 URI、定位符（正文 revision 和目标位置）、原始消息范围及状态。JSON 保留标准化消息记录；Markdown 展示消息的可搜索文本。可恢复的来源诊断会把文件标记为 `partial`，具体诊断进入 stderr。定位符过期时不会创建文件。各 Provider 的格式限制仍生效；不接受 raw/print 文件格式，也不能同时使用 `--json` 与文件导出参数。`--output` 需要显式指定 `--format`，默认目录与整条会话导出规则一致。
 
-需要复用历史工程纠错时，可先用多个中英文同义纠错词（如 `纠正`、`不要`、`不能`、`约束`、`avoid`、`instead`）分别执行 `--search <TERM> --locate --json`，结合 `--read --json` 核对原文区分真实纠错与普通追问，再用 `--message <LOCATOR> --before 2 --after 1 --format json,markdown --output ./excerpts` 导出保留 `Session URI` 与 `locator` 的可溯源片段；完整步骤见 [Agent recipes](skills/agent-dump/references/cli-recipes.md)。
+需要复用历史工程纠错时，可先用多个中英文同义纠错词（如 `纠正`、`不要`、`不能`、`约束`、`avoid`、`instead`）分别执行 `--search <TERM> --locate --json`，结合 `--read --json` 核对原文区分真实纠错与普通追问，再用 `--message <LOCATOR> --before 2 --after 1 --format json,markdown --output ./excerpts` 导出保留 `Session URI` 与 `locator` 的可溯源片段。
 
 ### 按需读取与 Agent 读取提示词
 
@@ -682,7 +682,7 @@ web/            # Landing page
 
 ## Development
 
-从 v1.0.0 起，Rust 是构建和运行实现，交互界面使用 Ratatui。旧 Python 应用已移出主树。CI 和 `just isok` 验证 Rust 行为契约，不依赖历史 Python CLI；配对性能评估通过 `just reference` 在独立环境安装固定的 0.15.9 wheel。迁移计划与验收记录保留在 Git 历史中；当前设计见[项目定位](docs/product.md)和[架构](docs/architecture.md)。
+从 v1.0.0 起，Rust 是构建和运行实现，交互界面使用 Ratatui。旧 Python 应用已移出主树。CI 和 `just isok` 验证 Rust 行为契约，不依赖历史 Python CLI；配对性能评估通过 `just reference` 在独立环境安装固定的 0.15.9 wheel。迁移计划与验收记录保留在 Git 历史中。
 
 ```bash
 # 从仓库根直接运行 Cargo
@@ -718,7 +718,7 @@ just build-npm
 just test-npm-smoke
 ```
 
-两个 crate 统一继承 workspace lint：禁止 unsafe，Clippy all/pedantic 为 deny、nursery 为 warn；门禁以 `-D warnings` 执行。逐项例外及原因见[开发指南](docs/development-guide.md#rust-格式与-lint)。`tests/` 保留 CLI 契约和工具验收测试。
+两个 crate 统一继承 `Cargo.toml` 的 workspace lint：禁止 unsafe，Clippy all/pedantic 为 deny、nursery 为 warn；门禁以 `-D warnings` 执行。`tests/` 保留 CLI 契约和工具验收测试。
 
 ## 发布
 
