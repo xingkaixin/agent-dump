@@ -65,7 +65,6 @@ export const providers = [
 export type UpdateItem = {
   version: string;
   date: string;
-  isLatest?: boolean;
   title: string;
   description: string;
   command?: string;
@@ -200,7 +199,6 @@ export const ui: Record<Locale, UiStrings> = {
       {
         version: "v1.2.13",
         date: "2026-11-24",
-        isLatest: true,
         title: "Faster CLI Across Every Workflow, Lighter Binary, Japanese Guides",
         description:
           "Listing, searching, exporting, and summarizing Codex, Claude Code, Cursor, and other local AI sessions runs up to 2.4x faster, with up to 83% lower peak memory on large JSONL rollouts and a 21% smaller native binary. Exports stream directly to disk and full-text search indexes update in batched transactions. The website drops its client React bundle for faster page loads and adds Japanese export guides for Codex and Claude Code.",
@@ -476,7 +474,6 @@ export const ui: Record<Locale, UiStrings> = {
       {
         version: "v1.2.13",
         date: "2026-11-24",
-        isLatest: true,
         title: "全流程更快更省内存，原生二进制瘦身，新增日文指南",
         description:
           "列出、搜索、导出和汇总 Codex、Claude Code、Cursor 等本地 AI 会话最高提速 2.4 倍，大型 JSONL 会话峰值内存最高降低 83%，原生可执行文件缩小约 21%。导出改为直接流式写盘，全文搜索索引按批量事务更新。产品网站移除客户端 React 依赖以加快首屏加载，并新增 Codex 与 Claude Code 日文导出指南。",
@@ -752,7 +749,6 @@ export const ui: Record<Locale, UiStrings> = {
       {
         version: "v1.2.13",
         date: "2026-11-24",
-        isLatest: true,
         title: "全ワークフローを高速化・省メモリ化、日本語エクスポートガイドを追加",
         description:
           "Codex、Claude Code、Cursor などのローカル AI セッションの一覧表示・全文検索・エクスポート・要約が最大 2.4 倍高速になり、大きな JSONL セッションのピークメモリを最大 83% 削減、ネイティブバイナリも約 21% 軽量化しました。エクスポートは直接ストリーミング書き込みになり、全文検索インデックスの更新も一括トランザクション化されています。公式サイトはクライアント側の React バンドルを廃止して表示を高速化し、Codex と Claude Code の日本語ガイドを追加しました。",
