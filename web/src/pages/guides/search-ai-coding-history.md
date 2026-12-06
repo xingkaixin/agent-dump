@@ -4,9 +4,9 @@ locale: "en"
 slug: "search-ai-coding-history"
 category: "search"
 order: 7
-updated: "2026-11-27"
-title: "Search Claude Code, Codex & AI Coding History Locally"
-description: "Full-text search local Claude Code, Codex, Cursor, and Gemini CLI sessions with SQLite FTS5. Trace past AI code fixes, filter by project, and export cited excerpts."
+updated: "2026-12-06"
+title: "Search & Browse Claude Code, Codex & Cursor History"
+description: "Full-text search and browse local Claude Code, Codex, Cursor, and Gemini CLI sessions in a terminal viewer. Filter by project and export cited excerpts."
 faq:
   - question: "Does searching AI coding history require an API key or send data to the cloud?"
     answer: "No. Agent Dump builds a local SQLite FTS5 index under its own cache directory and runs full-text search completely offline. No API key is needed and original session files are never modified."
