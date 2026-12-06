@@ -11,7 +11,7 @@ interface Props {
 const { locale } = Astro.props;
 const t = ui[locale];
 const l = landing[locale];
-const quickCmd = "npx @agent-dump/cli --help";
+const quickCmd = "npx @agent-dump/cli list --days 7";
 const hits = l.stage.hitsList;
 const firstHit = hits[0];
 const sources = [
