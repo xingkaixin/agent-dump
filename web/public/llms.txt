@@ -6,7 +6,7 @@
 
 - [All guides](https://agent-dump.xingkaixin.me/guides/): Practical workflows and commands.
 - [中文使用说明](https://agent-dump.xingkaixin.me/zh/guides/): 十个场景的操作步骤、输出说明和限制。
-- [日本語ガイド](https://agent-dump.xingkaixin.me/ja/guides/): Codex・Claude Code のエクスポート手順（日本語）と英語ガイド一覧。
+- [日本語ガイド](https://agent-dump.xingkaixin.me/ja/guides/): Codex・Claude Code・Cursor・OpenCode のエクスポート手順（日本語）と英語ガイド一覧。
 - [Export Codex sessions](https://agent-dump.xingkaixin.me/guides/export-codex-session/): Find a URI, export Markdown or JSON, and copy the transcript into notes or another conversation.
 - [Export Claude Code conversations](https://agent-dump.xingkaixin.me/guides/export-claude-code-conversations/): Save one or several local conversations to Markdown, normalized JSON with token stats, or raw JSONL.
 - [Export Cursor chat history](https://agent-dump.xingkaixin.me/guides/export-cursor-chat-history/): Read and export Cursor composer sessions from globalStorage/state.vscdb to JSON or printable transcript.
@@ -29,6 +29,8 @@
 - [将 AI 对话保存到 Obsidian](https://agent-dump.xingkaixin.me/zh/guides/save-ai-conversations-to-obsidian/): 按独立输出目录将 Markdown 导出到 Obsidian 笔记库。
 - [Codex セッションを Markdown・JSON にエクスポート](https://agent-dump.xingkaixin.me/ja/guides/export-codex-session/): ローカル Codex セッションの URI 確認、Markdown・JSON 出力、トラブルシューティング。
 - [Claude Code セッションを Markdown・JSON にエクスポート](https://agent-dump.xingkaixin.me/ja/guides/export-claude-code-conversations/): ローカル Claude Code セッションの Markdown・構造化 JSON・一括エクスポート。
+- [Cursor のチャット・Composer 履歴を state.vscdb からエクスポート](https://agent-dump.xingkaixin.me/ja/guides/export-cursor-chat-history/): ローカル Cursor の globalStorage/state.vscdb から Composer 履歴を読み取り、JSON 出力や閲覧を行う手順。
+- [OpenCode セッションを Markdown・JSON にエクスポート（1.x / 2.x 対応）](https://agent-dump.xingkaixin.me/ja/guides/export-opencode-sessions/): OpenCode 1.x / 2.x の opencode.db を読み取り専用で開き、Markdown・JSON に出力する手順。
 
 ## Behavior boundaries
 

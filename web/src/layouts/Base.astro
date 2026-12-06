@@ -1,9 +1,7 @@
 ---
 import "../fonts/fonts.css";
 import sansCore from "../fonts/sans-core.woff2?url";
-import mono300 from "../fonts/mono-300-core.woff2?url";
 import mono400 from "../fonts/mono-400-core.woff2?url";
-import mono500 from "../fonts/mono-500-core.woff2?url";
 import mono600 from "../fonts/mono-600-core.woff2?url";
 import "../styles/global.css";
 import { site, ui, LOCALES, type Locale } from "../lib/i18n";
@@ -150,7 +148,7 @@ const jsonLd = {
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-    {[sansCore, mono300, mono400, mono500, mono600].map((href) => (
+    {[sansCore, mono400, mono600].map((href) => (
       <link
         rel="preload"
         href={href}

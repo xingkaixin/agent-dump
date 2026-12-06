@@ -45,23 +45,23 @@ agent-dump --collect --verify-manifest ./prompt.txt --json
 
 ## 支持的 AI 工具
 
-- **OpenCode** - 开源 AI 编程助手
+- **OpenCode** - 开源 AI 编程助手（[导出指南](https://agent-dump.xingkaixin.me/zh/guides/export-opencode-sessions/)）
 - **ZCode** - ZCode 编码助手会话
-- **Claude Code** - Anthropic 的 AI 编码工具
+- **Claude Code** - Anthropic 的 AI 编码工具（[导出指南](https://agent-dump.xingkaixin.me/zh/guides/export-claude-code-conversations/)）
 - **Qoder** - Qoder CLI 会话
 - **Qoder CN** - Qoder CN CLI 会话
-- **Codex** - OpenAI 的命令行 AI 编码助手
+- **Codex** - OpenAI 的命令行 AI 编码助手（[导出指南](https://agent-dump.xingkaixin.me/zh/guides/export-codex-session/)）
 - **Kimi** - Moonshot AI 助手
 - **Kimi-Code** - Kimi Code CLI 会话
-- **Cursor** - Cursor composer 会话
+- **Cursor** - Cursor composer 会话（[导出指南](https://agent-dump.xingkaixin.me/zh/guides/export-cursor-chat-history/)）
 - **Droid** - Factory Droid CLI 会话
 - **Grok** - Grok CLI 会话
 - **Pi** - Earendil 的 AI coding agent
 - **oh-my-pi** - 基于 Pi 的 coding agent（`omp`）
-- **Gemini CLI** - Google 的命令行 AI 编码 Agent
+- **Gemini CLI** - Google 的命令行 AI 编码 Agent（[导出指南](https://agent-dump.xingkaixin.me/zh/guides/export-gemini-cli-sessions/)）
 - **DSH** - DeepSeek Harness 会话
 - **DeepChat** - 当前版本的本地会话（未加密数据库）
-- **Cherry Studio** - 2.x 的本地聊天和 Agent 会话
+- **Cherry Studio** - 2.x 的本地聊天和 Agent 会话（[导出指南](https://agent-dump.xingkaixin.me/zh/guides/export-cherry-studio-conversations/)）
 - **MiniMax Code** - 当前 CLI 的本地 SQLite 会话
 - **Antigravity CLI** - CLI 和隔离 ACP 会话数据库
 - **更多工具** - 欢迎提交 PR 支持其他 AI 编码工具

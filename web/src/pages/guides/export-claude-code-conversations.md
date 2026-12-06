@@ -4,9 +4,9 @@ locale: "en"
 slug: "export-claude-code-conversations"
 category: "export"
 order: 2
-updated: "2026-11-27"
-title: "Export Claude Code Sessions to Markdown & JSON (Token Stats)"
-description: "Export local Claude Code sessions from ~/.claude/projects to Markdown or JSON with input_tokens & output_tokens stats, plus --output-format json comparison."
+updated: "2026-12-06"
+title: "Export Claude Code Sessions to Markdown & JSON"
+description: "Export local Claude Code CLI sessions from ~/.claude/projects to Markdown, JSON with token stats, or raw JSONL. Includes --output-format json comparison."
 faq:
   - question: "Where does Claude Code store local session transcripts?"
     answer: "Claude Code saves local session records as JSONL files under ~/.claude/projects/<project>/<session>.jsonl, with subagent transcripts under <session>/subagents/. If you use a custom directory, set CLAUDE_CONFIG_DIR before running Agent Dump."

@@ -48,12 +48,18 @@ const breadcrumbs = [
   { name: t.label, path: guideIndexPaths[locale] },
   { name: title, path: paths[locale]! },
 ];
+const h2Headings = headings.filter((heading) => heading.depth === 2);
 const sections = [
-  ...headings.filter((heading) => heading.depth === 2),
+  ...h2Headings,
+  { depth: 2, slug: "guide-install", text: t.quickInstallTitle },
   ...(guide.faq?.length ? [{ depth: 2, slug: "faq", text: t.faqHeading }] : []),
 ];
 const quickInstallMethods = [
   { label: "Homebrew", code: "brew install xingkaixin/tap/agent-dump" },
+  {
+    label: "Scoop",
+    code: "scoop bucket add xingkaixin https://github.com/xingkaixin/scoop-bucket\nscoop install xingkaixin/agent-dump",
+  },
   {
     label: "curl",
     code: "curl -sSfL https://github.com/xingkaixin/agent-dump/releases/latest/download/install.sh | sh",
@@ -61,14 +67,32 @@ const quickInstallMethods = [
   { label: "npx", code: "npx @agent-dump/cli list --days 30" },
   { label: "uv", code: "uv tool install agent-dump" },
 ];
-const steps = sections.flatMap((heading) => {
+const numberedSteps = h2Headings.flatMap((heading) => {
   const match = heading.text.match(/^(\d+)\.\s+(.+)$/);
   return match ? [{ slug: heading.slug, number: match[1], text: match[2] }] : [];
 });
-const content = (await Astro.slots.render("default")).replace(
-  /(<h2 id="[^"]*">)(\d+)\.\s+/g,
-  '$1<span class="no">$2</span>',
-);
+const steps =
+  numberedSteps.length > 0
+    ? numberedSteps
+    : guide.category === "export"
+      ? h2Headings.slice(0, 4).map((heading, index) => ({
+          slug: heading.slug,
+          number: String(index + 1),
+          text: heading.text,
+        }))
+      : [];
+const stepNumberBySlug = new Map(steps.map((step) => [step.slug, step.number]));
+const rawContent = await Astro.slots.render("default");
+const content =
+  numberedSteps.length > 0
+    ? rawContent.replace(
+        /(<h2 id="[^"]*">)(\d+)\.\s+/g,
+        '$1<span class="no">$2</span>',
+      )
+    : rawContent.replace(/<h2 id="([^"]*)">/g, (match, id) => {
+        const number = stepNumberBySlug.get(id);
+        return number ? `${match}<span class="no">${number}</span>` : match;
+      });
 ---
 
 <Base
@@ -148,21 +172,9 @@ const content = (await Astro.slots.render("default")).replace(
           }
           set:html={content}
         />
-        {guide.faq && guide.faq.length > 0 && (
-          <section class="guide-faq" id="faq" aria-labelledby="guide-faq-heading">
-            <h2 id="guide-faq-heading">{t.faqHeading}</h2>
-            <dl class="gfaq-list">
-              {guide.faq.map((item) => (
-                <div class="gfaq-item">
-                  <dt>{item.question}</dt>
-                  <dd>{item.answer}</dd>
-                </div>
-              ))}
-            </dl>
-          </section>
-        )}
         <section
           class="guide-install"
+          id="guide-install"
           aria-labelledby="guide-install-heading"
           data-guide-install
           data-guide-slug={slug}
@@ -230,6 +242,19 @@ const content = (await Astro.slots.render("default")).replace(
             </a>
           </div>
         </section>
+        {guide.faq && guide.faq.length > 0 && (
+          <section class="guide-faq" id="faq" aria-labelledby="guide-faq-heading">
+            <h2 id="guide-faq-heading">{t.faqHeading}</h2>
+            <dl class="gfaq-list">
+              {guide.faq.map((item) => (
+                <div class="gfaq-item">
+                  <dt>{item.question}</dt>
+                  <dd>{item.answer}</dd>
+                </div>
+              ))}
+            </dl>
+          </section>
+        )}
         <section class="related" aria-labelledby="related-heading">
           <h2 id="related-heading">{t.related}</h2>
           <div class="relgrid">
@@ -267,7 +292,14 @@ const content = (await Astro.slots.render("default")).replace(
             <nav aria-label={t.contents} class="guide-toc">
               <p>{t.contents}</p>
               {sections.map((heading) => (
-                <a href={`#${heading.slug}`}>{heading.text}</a>
+                <a
+                  href={`#${heading.slug}`}
+                  data-umami-event={heading.slug === "guide-install" ? "install-cta" : undefined}
+                  data-umami-event-location={heading.slug === "guide-install" ? "guide-toc" : undefined}
+                  data-umami-event-locale={heading.slug === "guide-install" ? ui[locale].htmlLang : undefined}
+                >
+                  {heading.text}
+                </a>
               ))}
             </nav>
             <a class="all" href={guideIndexPaths[locale]}>

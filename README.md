@@ -45,23 +45,23 @@ Follow the generated read commands and cursors until `has_more=false` to cover t
 
 ## Supported AI Tools
 
-- **OpenCode** - Open source AI coding assistant
+- **OpenCode** - Open source AI coding assistant ([guide](https://agent-dump.xingkaixin.me/guides/export-opencode-sessions/))
 - **ZCode** - ZCode coding assistant sessions
-- **Claude Code** - Anthropic's AI coding tool
+- **Claude Code** - Anthropic's AI coding tool ([guide](https://agent-dump.xingkaixin.me/guides/export-claude-code-conversations/))
 - **Qoder** - Qoder CLI sessions
 - **Qoder CN** - Qoder CN CLI sessions
-- **Codex** - OpenAI's command-line AI coding assistant
+- **Codex** - OpenAI's command-line AI coding assistant ([guide](https://agent-dump.xingkaixin.me/guides/export-codex-session/))
 - **Kimi** - Moonshot AI assistant
 - **Kimi-Code** - Kimi Code CLI sessions
-- **Cursor** - Cursor composer sessions
+- **Cursor** - Cursor composer sessions ([guide](https://agent-dump.xingkaixin.me/guides/export-cursor-chat-history/))
 - **Droid** - Factory Droid CLI sessions
 - **Grok** - Grok CLI sessions
 - **Pi** - Earendil's AI coding agent
 - **oh-my-pi** - Pi-based coding agent (`omp`)
-- **Gemini CLI** - Google's command-line AI coding agent
+- **Gemini CLI** - Google's command-line AI coding agent ([guide](https://agent-dump.xingkaixin.me/guides/export-gemini-cli-sessions/))
 - **DSH** - DeepSeek Harness sessions
 - **DeepChat** - Current local sessions from unencrypted databases
-- **Cherry Studio** - Local 2.x chats and agent sessions
+- **Cherry Studio** - Local 2.x chats and agent sessions ([guide](https://agent-dump.xingkaixin.me/guides/export-cherry-studio-conversations/))
 - **MiniMax Code** - Current CLI sessions from local SQLite storage
 - **Antigravity CLI** - CLI and isolated ACP conversation databases
 - **More Tools** - PRs are welcome to support other AI coding tools
