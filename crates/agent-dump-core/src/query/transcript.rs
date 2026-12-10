@@ -162,28 +162,62 @@ fn tool_has_error(tool: &ToolPart) -> bool {
     if tool.state.get("error").is_some_and(value_is_error) {
         return true;
     }
-    tool.state
-        .get("output")
-        .and_then(Value::as_str)
-        .is_some_and(output_reports_nonzero_exit)
+    codex_command_nonzero_exit(tool)
 }
 
-fn output_reports_nonzero_exit(output: &str) -> bool {
-    // Codex exec_command writes a header block ending at `Output:`; inspect
-    // only the header so body text mentioning exit codes does not false-hit.
+fn codex_command_nonzero_exit(tool: &ToolPart) -> bool {
+    // Codex normalizes `exec_command` to `bash` and stores output as an array
+    // of text Part objects with a structured metadata header before `Output:`.
+    if !matches!(
+        tool.tool.as_str(),
+        "bash" | "exec_command" | "shell" | "shell_command"
+    ) {
+        return false;
+    }
+    let Some(items) = tool.state.get("output").and_then(Value::as_array) else {
+        return false;
+    };
+    items.iter().any(|item| {
+        item.get("type").and_then(Value::as_str) == Some("text")
+            && item
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(codex_header_nonzero_exit)
+    })
+}
+
+fn codex_header_nonzero_exit(output: &str) -> bool {
+    let mut exit_code: Option<i64> = None;
+    let mut saw_codex_header = false;
+    let mut saw_output_marker = false;
     for line in output.lines().take(12) {
         let trimmed = line.trim();
         if trimmed == "Output:" {
+            saw_output_marker = true;
             break;
+        }
+        if trimmed.is_empty() {
+            continue;
         }
         if let Some(rest) = trimmed.strip_prefix("Process exited with code ")
             && let Some(code_str) = rest.split_whitespace().next()
             && let Ok(code) = code_str.parse::<i64>()
         {
-            return code != 0;
+            exit_code = Some(code);
+            continue;
         }
+        if trimmed.starts_with("Chunk ID:")
+            || trimmed.starts_with("Wall time:")
+            || trimmed.starts_with("Original token count:")
+            || trimmed.starts_with("Total output lines:")
+        {
+            saw_codex_header = true;
+            continue;
+        }
+        return false;
     }
-    false
+    exit_code.is_some_and(|code| code != 0)
+        && (saw_output_marker || saw_codex_header)
 }
 
 fn normalized_key(key: &str) -> String {
@@ -692,17 +726,35 @@ mod tests {
         let mut codex_msg =
             Message::new("m2".into(), "assistant", 2, Vec::new());
         codex_msg.parts = vec![Part::tool(
-            "exec_command",
+            "bash",
             "c3",
             json!({
                 "status": "completed",
-                "output": "Process exited with code 2\nOutput:\nboom"
+                "output": [{
+                    "type": "text",
+                    "text": "Chunk ID: abc\nWall time: 0.1s\nProcess exited with code 2\nOutput:\nboom"
+                }]
             }),
             2,
         )];
         let codex_data =
             session.payload(vec![codex_msg], crate::session::Stats::default());
         assert!(SessionFacets::extract(&session, &codex_data).has_error);
+
+        let mut read_msg =
+            Message::new("m3".into(), "assistant", 3, Vec::new());
+        read_msg.parts = vec![Part::tool(
+            "read",
+            "c4",
+            json!({
+                "status": "completed",
+                "output": "Process exited with code 1\nOutput:\nnot a shell error"
+            }),
+            3,
+        )];
+        let read_data =
+            session.payload(vec![read_msg], crate::session::Stats::default());
+        assert!(!SessionFacets::extract(&session, &read_data).has_error);
     }
 
     #[test]

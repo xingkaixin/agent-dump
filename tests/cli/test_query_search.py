@@ -21,6 +21,7 @@ import sqlite_fixture
         ("has:", "has filter cannot be empty"),
         ("file:", "file filter cannot be empty"),
         ("model:", "model filter cannot be empty"),
+        ("model:,", "model filter cannot be empty"),
     ],
 )
 def test_query_diagnostics_never_broaden_scope(cli, query, reason):
@@ -28,6 +29,12 @@ def test_query_diagnostics_never_broaden_scope(cli, query, reason):
     assert result.returncode == 1, result.stdout + result.stderr
     assert not result.stderr
     assert result.stdout.startswith(f"Diagnostic\nSummary: Invalid query expression.\nDetails:\n  - {reason}\n")
+
+
+def test_query_has_filter_diagnostic_localized_zh(cli):
+    result = cli.run("--list", "-q", "has:error,bogus", "--lang", "zh")
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "未知 has 过滤项: bogus（仅支持 error 或 subagent）" in result.stdout
 
 
 def test_cold_path_search_retains_global_scores_and_evidence(cli):
@@ -380,3 +387,29 @@ def test_legacy_opencode_summary_files_match_file_not_subagent(cli):
     by_subagent = cli.run("list", "-q", "provider:opencode has:subagent", "--days", "36500", "--json")
     assert by_subagent.returncode == 0, by_subagent.stderr
     assert json.loads(by_subagent.stdout)["data"] == []
+
+
+def test_codex_exec_command_nonzero_exit_matches_has_error(cli):
+    codex_dir = cli.root / "sources" / "codex" / "sessions"
+    codex_id = "019a0000-0000-7000-8000-000000000099"
+    write_jsonl(
+        codex_dir / "rollout-2026-01-15T10-00-00-exec-fail.jsonl",
+        [
+            header(codex_id),
+            message("user", "run cargo test"),
+            record(
+                "function_call",
+                name="exec_command",
+                call_id="call-exec-1",
+                arguments=json.dumps({"cmd": "cargo test"}),
+            ),
+            record(
+                "function_call_output",
+                call_id="call-exec-1",
+                output="Chunk ID: c1\nWall time: 0.2s\nProcess exited with code 1\nOutput:\ntest failed",
+            ),
+        ],
+    )
+    res = cli.run("list", "-q", "provider:codex has:error", "--days", "36500", "--json")
+    assert res.returncode == 0, res.stderr
+    assert f"codex://{codex_id}" in [item["uri"] for item in json.loads(res.stdout)["data"]]
