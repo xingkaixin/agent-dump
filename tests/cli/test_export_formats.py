@@ -369,7 +369,82 @@ def test_readable_names_disambiguates_real_short8_prefix_collisions(cli):
     assert any(path.name.endswith(f"-{hash_b[:32]}.md") for path in batch_md)
     batch_ids = {_parse_frontmatter(path.read_text(encoding="utf-8"))[0]["id"] for path in batch_md}
     assert batch_ids == {id_a, id_b}
+
+    # Re-exporting one session individually into the batch directory stays on its
+    # existing long32 filename instead of creating an extra short8 duplicate.
+    single_after_batch = cli.run(
+        "export",
+        f"codex://{id_a}",
+        "--format",
+        "markdown",
+        "--frontmatter",
+        "--readable-names",
+        "--output",
+        "batch-coll",
+    )
+    assert single_after_batch.returncode == 0, single_after_batch.stdout + single_after_batch.stderr
+    batch_md_after = sorted((cli.root / "batch-coll" / "codex").glob("*.md"))
+    assert len(batch_md_after) == 2
+    assert not any(path.name.endswith(f"-{hash_a[:8]}.md") for path in batch_md_after)
     assert cli.fixtures.source_manifest(cli.root) == before
+
+    # Raw export re-exports cleanly in place as the same Codex session appends messages,
+    # while a colliding session disambiguates to long32 and also re-exports after growth.
+    rollout_a = sessions_dir / f"rollout-2026-01-15T12-00-00-{id_a}.jsonl"
+    rollout_b = sessions_dir / f"rollout-2026-01-15T12-00-00-{id_b}.jsonl"
+    raw_dir = cli.root / "raw-coll" / "codex"
+    for step in range(3):
+        if step > 0:
+            with rollout_a.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(message("user", f"appended-a-{step}")) + "\n")
+        res = cli.run("export", f"codex://{id_a}", "--format", "raw", "--readable-names", "--output", "raw-coll")
+        assert res.returncode == 0, res.stdout + res.stderr
+        raw_files = sorted(raw_dir.glob("*.raw.jsonl"))
+        assert len(raw_files) == 1
+        assert raw_files[0].name.endswith(f"-{hash_a[:8]}.raw.jsonl")
+    assert "appended-a-2" in (raw_dir / sorted(raw_dir.glob("*.raw.jsonl"))[0].name).read_text(encoding="utf-8")
+
+    for step in range(2):
+        if step > 0:
+            with rollout_b.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(message("user", f"appended-b-{step}")) + "\n")
+        res = cli.run("export", f"codex://{id_b}", "--format", "raw", "--readable-names", "--output", "raw-coll")
+        assert res.returncode == 0, res.stdout + res.stderr
+    raw_files = sorted(raw_dir.glob("*.raw.jsonl"))
+    assert len(raw_files) == 2
+    assert any(path.name.endswith(f"-{hash_a[:8]}.raw.jsonl") for path in raw_files)
+    long_b_raw = next(path for path in raw_files if path.name.endswith(f"-{hash_b[:32]}.raw.jsonl"))
+    assert "appended-b-1" in long_b_raw.read_text(encoding="utf-8")
+
+    # Long (>500-char) IDs sharing short8 (`378b7d2f`) exported WITHOUT --frontmatter
+    # must not silently overwrite each other even though `- URI:` is truncated by safe_line.
+    long_id_a = f"ses_{'a' * 510}_43559"
+    long_id_b = f"ses_{'a' * 510}_126408"
+    assert hashlib.sha256(long_id_a.encode()).hexdigest()[:8] == hashlib.sha256(long_id_b.encode()).hexdigest()[:8]
+    write_jsonl(
+        sessions_dir / "rollout-2026-01-15T12-00-00-long-a.jsonl",
+        [header(long_id_a), message("user", "Long ID Collision"), message("assistant", "long-body-a")],
+    )
+    write_jsonl(
+        sessions_dir / "rollout-2026-01-15T12-00-00-long-b.jsonl",
+        [header(long_id_b), message("user", "Long ID Collision"), message("assistant", "long-body-b")],
+    )
+    for sid in (long_id_a, long_id_b):
+        res = cli.run(
+            "export",
+            f"codex://{sid}",
+            "--format",
+            "markdown",
+            "--readable-names",
+            "--output",
+            "long-plain",
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+    long_md = sorted((cli.root / "long-plain" / "codex").glob("*.md"))
+    assert len(long_md) == 2
+    contents = [path.read_text(encoding="utf-8") for path in long_md]
+    assert any("long-body-a" in text for text in contents)
+    assert any("long-body-b" in text for text in contents)
 
 
 def test_print_and_markdown_combined_preserves_frontmatter_and_readable_names(cli):

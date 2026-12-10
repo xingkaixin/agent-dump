@@ -165,6 +165,64 @@ fn read_raw_source_bytes(source: &Path) -> crate::Result<Vec<u8>> {
     Ok(out)
 }
 
+fn raw_json_session_id(value: &serde_json::Value) -> Option<&str> {
+    if value.get("type").and_then(serde_json::Value::as_str)
+        == Some("session_meta")
+        && let Some(id) = value
+            .pointer("/payload/id")
+            .and_then(serde_json::Value::as_str)
+    {
+        return Some(id);
+    }
+    if value.get("type").and_then(serde_json::Value::as_str) == Some("session")
+        && let Some(id) = value.get("id").and_then(serde_json::Value::as_str)
+    {
+        return Some(id);
+    }
+    value
+        .get("sessionId")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| value.get("session_id").and_then(serde_json::Value::as_str))
+}
+
+fn raw_file_session_id(bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    for line in text.lines().filter(|line| !line.trim().is_empty()).take(16) {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(line)
+            && let Some(id) = raw_json_session_id(&value)
+            && !id.is_empty()
+        {
+            return Some(id.to_owned());
+        }
+    }
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes)
+        && let Some(id) = raw_json_session_id(&value)
+        && !id.is_empty()
+    {
+        return Some(id.to_owned());
+    }
+    None
+}
+
+fn raw_file_belongs_to_session(
+    existing: &[u8],
+    expected: &[u8],
+    session_id: &str,
+) -> bool {
+    if existing == expected {
+        return true;
+    }
+    if let Some(found) = raw_file_session_id(existing) {
+        return found == session_id;
+    }
+    // Append-only JSONL providers without an embedded session ID (e.g. Kimi
+    // Code wire logs) grow at line boundaries when the same session continues.
+    !existing.is_empty()
+        && expected.starts_with(existing)
+        && (existing.ends_with(b"\n")
+            || expected.get(existing.len()) == Some(&b'\n'))
+}
+
 fn existing_file_belongs_to_session(
     path: &Path,
     kind: ExistingKind<'_>,
@@ -217,15 +275,22 @@ fn existing_file_belongs_to_session(
                 }
                 return false;
             }
-            let expected_canonical = format!(
-                "- URI: `{}`",
-                crate::output::render::safe_line(canonical_uri)
-            );
+            // Plain Markdown renders `- URI:` through `safe_line`, which
+            // truncates >500-char URIs and collapses whitespace. Refuse to
+            // claim ownership when the rendered URI is lossy.
+            let safe_canonical =
+                crate::output::render::safe_line(canonical_uri);
+            if safe_canonical != canonical_uri {
+                return false;
+            }
+            let expected_canonical = format!("- URI: `{safe_canonical}`");
+            let safe_uri = crate::output::render::safe_line(uri);
             let expected_uri =
-                format!("- URI: `{}`", crate::output::render::safe_line(uri));
-            text.lines()
-                .take(8)
-                .any(|line| line == expected_canonical || line == expected_uri)
+                (safe_uri == uri).then(|| format!("- URI: `{safe_uri}`"));
+            text.lines().take(8).any(|line| {
+                line == expected_canonical
+                    || expected_uri.as_deref() == Some(line)
+            })
         }
         ExistingKind::RawFile(source) => {
             let Ok(existing) = fs::read(path) else {
@@ -234,19 +299,19 @@ fn existing_file_belongs_to_session(
             let Ok(expected) = read_raw_source_bytes(source) else {
                 return false;
             };
-            existing == expected
+            raw_file_belongs_to_session(&existing, &expected, &session.id)
         }
     }
 }
 
-fn check_stem_conflict(
+fn has_stem_conflict(
     dir: &OutputDir,
     stem: &str,
     checks: &[(String, ExistingKind<'_>)],
     session: &crate::session::Session,
     canonical_uri: &str,
     uri: &str,
-) -> Option<PathBuf> {
+) -> bool {
     for (suffix, kind) in checks {
         let destination = dir.directory.join(format!("{stem}{suffix}"));
         if destination.is_symlink() || !destination.is_file() {
@@ -259,10 +324,10 @@ fn check_stem_conflict(
             canonical_uri,
             uri,
         ) {
-            return Some(dir.output.join(format!("{stem}{suffix}")));
+            return true;
         }
     }
-    None
+    false
 }
 
 fn resolve_readable_stem(
@@ -273,26 +338,23 @@ fn resolve_readable_stem(
     checks: &[(String, ExistingKind<'_>)],
     force_long: bool,
 ) -> crate::Result<String> {
-    if !force_long {
-        let short = readable_stem(session)?;
-        if check_stem_conflict(dir, &short, checks, session, canonical_uri, uri)
-            .is_none()
-        {
-            return Ok(short);
-        }
-    }
     let long = readable_stem_long(session)?;
-    if let Some(conflict) =
-        check_stem_conflict(dir, &long, checks, session, canonical_uri, uri)
-    {
-        return Err(crate::providers::error::ProviderError::Cause {
-            kind: "ExportPathCollisionError",
-            message: format!(
-                "output path already belongs to another session: {}",
-                crate::storage::source_io::path_text(&conflict)
-            ),
-        }
-        .into());
+    let uri_is_lossy =
+        crate::output::render::safe_line(canonical_uri) != canonical_uri;
+    let long_exists = checks
+        .iter()
+        .map(|(suffix, _)| suffix.as_str())
+        .chain([".json", ".md", ".raw.jsonl", ".raw.json"])
+        .any(|suffix| {
+            let path = dir.directory.join(format!("{long}{suffix}"));
+            !path.is_symlink() && path.is_file()
+        });
+    if force_long || uri_is_lossy || long_exists {
+        return Ok(long);
+    }
+    let short = readable_stem(session)?;
+    if !has_stem_conflict(dir, &short, checks, session, canonical_uri, uri) {
+        return Ok(short);
     }
     Ok(long)
 }
@@ -936,5 +998,56 @@ mod tests {
         )
         .unwrap();
         assert_eq!(stem_b, long_b);
+
+        // Sticky long32: if long_a already exists (e.g. from batch export),
+        // subsequent single export stays on long_a instead of creating short8.
+        let temp_sticky = tempfile::tempdir().unwrap();
+        let dir_sticky = OutputDir::prepare(temp_sticky.path()).unwrap();
+        fs::write(
+            dir_sticky.directory.join(format!("{long_a}.md")),
+            "# Session Dump\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_readable_stem(
+                &dir_sticky,
+                &a,
+                "codex://sess-coll-24891",
+                "codex://sess-coll-24891",
+                &md_checks,
+                false,
+            )
+            .unwrap(),
+            long_a
+        );
+
+        // Lossy >500-char IDs sharing short8 (`378b7d2f`) use long32 directly
+        // so plain Markdown `- URI:` truncation cannot cause silent overwrite.
+        let long_id_a = format!("ses_{}_43559", "a".repeat(510));
+        let long_id_b = format!("ses_{}_126408", "a".repeat(510));
+        let la = make_session(&long_id_a, "Same Title");
+        let lb = make_session(&long_id_b, "Same Title");
+        assert_eq!(readable_stem(&la).unwrap(), readable_stem(&lb).unwrap());
+        let resolved_la = resolve_readable_stem(
+            &dir_sticky,
+            &la,
+            &format!("opencode://{long_id_a}"),
+            &format!("opencode://{long_id_a}"),
+            &md_checks,
+            false,
+        )
+        .unwrap();
+        let resolved_lb = resolve_readable_stem(
+            &dir_sticky,
+            &lb,
+            &format!("opencode://{long_id_b}"),
+            &format!("opencode://{long_id_b}"),
+            &md_checks,
+            false,
+        )
+        .unwrap();
+        assert_eq!(resolved_la, readable_stem_long(&la).unwrap());
+        assert_eq!(resolved_lb, readable_stem_long(&lb).unwrap());
+        assert_ne!(resolved_la, resolved_lb);
     }
 }
