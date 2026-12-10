@@ -1,18 +1,32 @@
-use crate::collect::model::Entry;
+use crate::collect::model::{BundleMessage, Entry, Event};
 use crate::collect::progress::progress;
 use agent_dump_core::output::diagnostics;
 use agent_dump_core::output::i18n::{t, terminal};
 use agent_dump_core::parallel;
 use agent_dump_core::providers::error as provider_error;
 use agent_dump_core::query::scanner::Scan;
+use jiff::civil::Date;
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::io::Write;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ExtractMode {
+    Presence,
+    Chunks,
+    Bundle,
+}
+
+enum Extracted {
+    Chunks(BTreeMap<Date, Vec<Vec<Event>>>),
+    Bundle(BTreeMap<Date, Vec<BundleMessage>>),
+}
 
 pub fn read_entries(
     scan: &Scan,
     positions: &[(usize, usize)],
-    range: &std::ops::RangeInclusive<jiff::civil::Date>,
-    plan_chunks: bool,
+    range: &std::ops::RangeInclusive<Date>,
+    extract_mode: ExtractMode,
     zh: bool,
     warnings: &mut impl Write,
     logger: Option<&crate::collect::log::Logger>,
@@ -43,12 +57,21 @@ pub fn read_entries(
                     diagnostics.push(d);
                     Ok(())
                 })
-                .map(|data| {
-                    crate::collect::events::extract(&data, range, plan_chunks)
+                .map(|data| match extract_mode {
+                    ExtractMode::Presence => Extracted::Chunks(
+                        crate::collect::events::extract(&data, range, false),
+                    ),
+                    ExtractMode::Chunks => Extracted::Chunks(
+                        crate::collect::events::extract(&data, range, true),
+                    ),
+                    ExtractMode::Bundle => Extracted::Bundle(
+                        crate::collect::events::extract_bundle(&data, range),
+                    ),
                 });
             (group, session, result, diagnostics)
         },
         |(group, session, result, diagnostics)| {
+            let had_diagnostics = !diagnostics.is_empty();
             for diagnostic in diagnostics {
                 writeln!(
                     warnings,
@@ -57,13 +80,31 @@ pub fn read_entries(
                 )?;
             }
             match result {
-                Ok(dates) => {
+                Ok(Extracted::Chunks(dates)) => {
                     for (date, chunks) in dates {
                         entries.push(Entry {
                             date,
                             session: session.clone(),
                             provider: group.info,
                             chunks,
+                            messages: Vec::new(),
+                        });
+                    }
+                }
+                Ok(Extracted::Bundle(dates)) => {
+                    if had_diagnostics {
+                        failed.push(format!(
+                            "{}://{}",
+                            group.info.scheme, session.id
+                        ));
+                    }
+                    for (date, messages) in dates {
+                        entries.push(Entry {
+                            date,
+                            session: session.clone(),
+                            provider: group.info,
+                            chunks: Vec::new(),
+                            messages,
                         });
                     }
                 }
