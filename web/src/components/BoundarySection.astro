@@ -1,5 +1,5 @@
 ---
-import type { Locale } from "../lib/i18n";
+import { site, ui, type Locale } from "../lib/i18n";
 import { landing } from "../lib/landing";
 import Icon from "./Icon.astro";
 import Logo from "./Logo.astro";
@@ -8,6 +8,7 @@ interface Props {
 }
 const { locale } = Astro.props;
 const b = landing[locale].boundary;
+const htmlLang = ui[locale].htmlLang;
 ---
 
 <section class="sec bnd" aria-labelledby="boundary-heading">
@@ -37,10 +38,30 @@ const b = landing[locale].boundary;
         <ul>{b.flow.ownedItems.map((item) => <li><i></i>{item}</li>)}</ul>
       </div>
     </div>
-    <div class="bitem" data-reveal>
-      <span class="bic"><Icon name="alert" /></span>
-      <h3>{b.note.title}</h3>
-      <p>{b.note.body}</p>
+    <div class="bgrid" data-reveal>
+      <div class="bitem">
+        <span class="bic"><Icon name="alert" /></span>
+        <h3>{b.note.title}</h3>
+        <p>{b.note.body}</p>
+      </div>
+      <div class="bitem">
+        <span class="bic"><Icon name="monitor" /></span>
+        <h3>{b.companion.title}</h3>
+        <p>{b.companion.body}</p>
+        <a
+          class="blink"
+          href={site.codesesh}
+          target="_blank"
+          rel="noopener"
+          data-umami-event="outbound-click"
+          data-umami-event-destination="CodeSesh"
+          data-umami-event-location="boundary"
+          data-umami-event-locale={htmlLang}
+        >
+          {b.companion.action}
+          <Icon name="arrowUpRight" small />
+        </a>
+      </div>
     </div>
   </div>
 </section>

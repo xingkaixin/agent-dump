@@ -4,6 +4,13 @@ export type CapabilityCopy = { verb: string; body: string };
 
 export type LandingCopy = {
   nav: { browse: string; faq: string };
+  hero: {
+    modeLabel: string;
+    cliLabel: string;
+    agentLabel: string;
+    companionLead: string;
+    companionAction: string;
+  };
   stage: {
     sources: string;
     sample: string;
@@ -14,9 +21,18 @@ export type LandingCopy = {
     meta: string;
     moreProviders: string;
     written: string;
+    outputModes: {
+      markdown: string;
+      json: string;
+      excerpt: string;
+    };
+    jsonFooter: string;
+    excerptFooter: string;
     hitsList: {
       uri: string;
-      loc: string;
+      msgNum: number;
+      totalMessages: number;
+      revision: string;
       age: string;
       lead: string;
       match: string;
@@ -84,6 +100,7 @@ export type LandingCopy = {
       ownedItems: [string, string, string];
     };
     note: { title: string; body: string };
+    companion: { title: string; body: string; action: string };
   };
   updates: { latest: string; older: string };
   menu: string;
@@ -92,6 +109,13 @@ export type LandingCopy = {
 export const landing: Record<Locale, LandingCopy> = {
   en: {
     nav: { browse: "Browse", faq: "FAQ" },
+    hero: {
+      modeLabel: "Quick start mode",
+      cliLabel: "Developer CLI",
+      agentLabel: "For AI Agents",
+      companionLead: "Read-only local CLI & Agent protocol · Want Web UI replay?",
+      companionAction: "CodeSesh",
+    },
     stage: {
       sources: "Discovered sources",
       sample: "agent-dump · sample output",
@@ -102,10 +126,20 @@ export const landing: Record<Locale, LandingCopy> = {
       meta: "19 local providers · FTS5 index",
       moreProviders: "13 more tools",
       written: "Written to",
+      outputModes: {
+        markdown: "Markdown",
+        json: "JSON",
+        excerpt: "Excerpt",
+      },
+      jsonFooter: "stdout · read-only JSON",
+      excerptFooter: "Locator verified ·",
       hitsList: [
         {
           uri: "codex://019a7c2e",
-          loc: "msg 3",
+          msgNum: 3,
+          totalMessages: 38,
+          revision:
+            "4a8f1c2e9b0d7a6f3e5c1b8a4d2f9e0c7b6a5d4e3f2a1c0b9e8d7f6a5c4b3a2e",
           age: "2d ago",
           lead: "Gateway timeout config: hold off on raising ",
           match: "auth timeout",
@@ -116,18 +150,24 @@ export const landing: Record<Locale, LandingCopy> = {
         },
         {
           uri: "claude://7f3c91",
-          loc: "msg 14",
+          msgNum: 14,
+          totalMessages: 26,
+          revision:
+            "8c2e5a91f4d06b3a7e1c9d2f5a8b4e0c6d3f1a9b7c2e4d8f0a1b3c5d7e9f2a4c",
           age: "5d ago",
           lead: "Fix login timeout retry: ",
           match: "auth timeout",
           tail: " triggers backoff after 30s; wire up cancellation context.",
           file: "./sessions/claude/7f3c91.md",
-          user: "Login retries pile up when the auth upstream stalls past 30s.",
+          user: "Login retries pile up after auth timeout when the auth upstream stalls past 30s.",
           assistant: "Pass the request AbortSignal into the retry loop so canceled logins stop immediately after auth timeout.",
         },
         {
           uri: "opencode://5c4b3a",
-          loc: "msg 1",
+          msgNum: 1,
+          totalMessages: 19,
+          revision:
+            "2f6b9d1e4a8c3f7b0d5e2a9c6f1b8d4e3a7c5f0b9d2e6a4c8f1b3d5e7a9c0f2b",
           age: "9d ago",
           lead: "Session refresh logic: compare upstream 504 logs against local ",
           match: "auth timeout",
@@ -244,12 +284,24 @@ export const landing: Record<Locale, LandingCopy> = {
         title: "Incomplete says incomplete",
         body: "Failed reads or summaries are marked; unknown facts stay unknown.",
       },
+      companion: {
+        title: "Web UI replay lives in CodeSesh",
+        body: "agent-dump stays a read-only local CLI and Agent protocol. Prefer browsing and replaying sessions in a browser?",
+        action: "Open CodeSesh",
+      },
     },
     updates: { latest: "Latest", older: "Earlier releases" },
     menu: "Navigation menu",
   },
   zh: {
     nav: { browse: "会话阅读器", faq: "常见问题" },
+    hero: {
+      modeLabel: "快速开始模式",
+      cliLabel: "终端开发者",
+      agentLabel: "给 AI Agent 装能力",
+      companionLead: "本地只读 CLI 与 Agent 协议 · 需要 Web UI 会话回放？",
+      companionAction: "CodeSesh",
+    },
     stage: {
       sources: "已发现会话源",
       sample: "agent-dump · 示例输出",
@@ -260,10 +312,20 @@ export const landing: Record<Locale, LandingCopy> = {
       meta: "19 个本地 Provider · FTS5 索引",
       moreProviders: "其余 13 款工具",
       written: "已写入",
+      outputModes: {
+        markdown: "Markdown",
+        json: "JSON",
+        excerpt: "摘录",
+      },
+      jsonFooter: "stdout · 只读 JSON 协议",
+      excerptFooter: "定位符已校验 ·",
       hitsList: [
         {
           uri: "codex://019a7c2e",
-          loc: "msg 3",
+          msgNum: 3,
+          totalMessages: 38,
+          revision:
+            "4a8f1c2e9b0d7a6f3e5c1b8a4d2f9e0c7b6a5d4e3f2a1c0b9e8d7f6a5c4b3a2e",
           age: "2 天前",
           lead: "网关超时配置梳理：先别提高 ",
           match: "auth timeout",
@@ -274,18 +336,24 @@ export const landing: Record<Locale, LandingCopy> = {
         },
         {
           uri: "claude://7f3c91",
-          loc: "msg 14",
+          msgNum: 14,
+          totalMessages: 26,
+          revision:
+            "8c2e5a91f4d06b3a7e1c9d2f5a8b4e0c6d3f1a9b7c2e4d8f0a1b3c5d7e9f2a4c",
           age: "5 天前",
           lead: "修复登录超时重试：",
           match: "auth timeout",
           tail: " 在 30s 后触发退避，需补齐取消信号。",
           file: "./sessions/claude/7f3c91.md",
-          user: "鉴权上游超过 30s 无响应时，登录重试会一直堆积。",
+          user: "鉴权上游触发 auth timeout（超过 30s 无响应）时，登录重试会一直堆积。",
           assistant: "把请求的取消信号透传进重试循环，触发 auth timeout 后立即终止已取消的登录尝试。",
         },
         {
           uri: "opencode://5c4b3a",
-          loc: "msg 1",
+          msgNum: 1,
+          totalMessages: 19,
+          revision:
+            "2f6b9d1e4a8c3f7b0d5e2a9c6f1b8d4e3a7c5f0b9d2e6a4c8f1b3d5e7a9c0f2b",
           age: "9 天前",
           lead: "会话刷新逻辑：对比上游 504 日志与本地 ",
           match: "auth timeout",
@@ -398,12 +466,24 @@ export const landing: Record<Locale, LandingCopy> = {
         title: "不完整就说不完整",
         body: "读取或摘要失败会被明确标记；未知的事实保持未知。",
       },
+      companion: {
+        title: "Web UI 会话回放在 CodeSesh",
+        body: "agent-dump 专注本地只读 CLI 与 Agent 协议；如果想在浏览器里可视化回放和搜索会话，使用配套 Web UI。",
+        action: "打开 CodeSesh",
+      },
     },
     updates: { latest: "最新版本", older: "更早版本" },
     menu: "导航菜单",
   },
   ja: {
     nav: { browse: "閲覧", faq: "よくある質問" },
+    hero: {
+      modeLabel: "クイックスタート切替",
+      cliLabel: "開発者 CLI",
+      agentLabel: "AI Agent 向け",
+      companionLead: "ローカル読み取り専用 CLI & Agent プロトコル · Web UI 再生は",
+      companionAction: "CodeSesh",
+    },
     stage: {
       sources: "検出された読み取り元",
       sample: "agent-dump · サンプル出力",
@@ -414,10 +494,20 @@ export const landing: Record<Locale, LandingCopy> = {
       meta: "19 のローカル Provider · FTS5 インデックス",
       moreProviders: "ほか 13 ツール",
       written: "書き出し完了",
+      outputModes: {
+        markdown: "Markdown",
+        json: "JSON",
+        excerpt: "抜粋",
+      },
+      jsonFooter: "stdout · 読み取り専用 JSON",
+      excerptFooter: "位置情報を検証済み ·",
       hitsList: [
         {
           uri: "codex://019a7c2e",
-          loc: "msg 3",
+          msgNum: 3,
+          totalMessages: 38,
+          revision:
+            "4a8f1c2e9b0d7a6f3e5c1b8a4d2f9e0c7b6a5d4e3f2a1c0b9e8d7f6a5c4b3a2e",
           age: "2 日前",
           lead: "ゲートウェイ設定確認：",
           match: "auth timeout",
@@ -428,18 +518,24 @@ export const landing: Record<Locale, LandingCopy> = {
         },
         {
           uri: "claude://7f3c91",
-          loc: "msg 14",
+          msgNum: 14,
+          totalMessages: 26,
+          revision:
+            "8c2e5a91f4d06b3a7e1c9d2f5a8b4e0c6d3f1a9b7c2e4d8f0a1b3c5d7e9f2a4c",
           age: "5 日前",
           lead: "ログイン再試行の修正：",
           match: "auth timeout",
           tail: " は 30 秒後にバックオフするため中断信号を伝播。",
           file: "./sessions/claude/7f3c91.md",
-          user: "認証の上流が 30 秒止まるとログイン再試行が積み上がります。",
+          user: "認証の上流が 30 秒止まって auth timeout になると、ログイン再試行が積み上がります。",
           assistant: "再試行ループに中断シグナルを渡し、auth timeout 後にキャンセル済み要求を即座に止めます。",
         },
         {
           uri: "opencode://5c4b3a",
-          loc: "msg 1",
+          msgNum: 1,
+          totalMessages: 19,
+          revision:
+            "2f6b9d1e4a8c3f7b0d5e2a9c6f1b8d4e3a7c5f0b9d2e6a4c8f1b3d5e7a9c0f2b",
           age: "9 日前",
           lead: "セッション更新ロジック：504 ログとローカルの ",
           match: "auth timeout",
@@ -551,6 +647,11 @@ export const landing: Record<Locale, LandingCopy> = {
       note: {
         title: "不完全は不完全と示す",
         body: "読み取りや要約の失敗は明示され、不明な事実は不明のまま残ります。",
+      },
+      companion: {
+        title: "Web UI 再生は CodeSesh で",
+        body: "agent-dump はローカル読み取り専用 CLI と Agent プロトコルに特化しています。ブラウザでの再生・検索には姉妹 Web UI をどうぞ。",
+        action: "CodeSesh を開く",
       },
     },
     updates: { latest: "最新", older: "以前のバージョン" },
