@@ -109,12 +109,39 @@ fn normalize_and_check_symlinks(path: &Path) -> crate::Result<PathBuf> {
 }
 
 fn uncollapsed_absolute(path: &Path) -> crate::Result<PathBuf> {
-    // Avoid `std::path::absolute`, which calls `GetFullPathNameW` on Windows
-    // and lexically collapses `..` before symlink components can be inspected.
-    if path.is_absolute() {
-        Ok(path.to_path_buf())
-    } else {
-        Ok(std::env::current_dir()?.join(path))
+    // Avoid `std::path::absolute` on paths containing `..`, since Windows
+    // `GetFullPathNameW` collapses `..` before symlink components are checked.
+    if !path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Ok(std::path::absolute(path)?);
+    }
+    let mut comps = path.components();
+    match comps.next() {
+        Some(std::path::Component::Prefix(prefix)) => {
+            let rest: Vec<_> = comps.collect();
+            if matches!(rest.first(), Some(std::path::Component::RootDir)) {
+                Ok(path.to_path_buf())
+            } else {
+                let mut drive_dot =
+                    std::ffi::OsString::from(prefix.as_os_str());
+                drive_dot.push(".");
+                let mut base = std::path::absolute(Path::new(&drive_dot))?;
+                for comp in rest {
+                    base.push(comp.as_os_str());
+                }
+                Ok(base)
+            }
+        }
+        Some(std::path::Component::RootDir) => {
+            let mut base = std::path::absolute(Path::new("/"))?;
+            for comp in comps {
+                base.push(comp.as_os_str());
+            }
+            Ok(base)
+        }
+        _ => Ok(std::env::current_dir()?.join(path)),
     }
 }
 
