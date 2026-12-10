@@ -232,6 +232,9 @@ fn find(
     });
     match found {
         Ok((provider, lookup)) => {
+            if lookup.session.is_none() && !lookup.failures.is_empty() {
+                *lookup_failed = true;
+            }
             for failure in &lookup.failures {
                 *incomplete = true;
                 writeln!(

@@ -255,10 +255,16 @@ fn tool_definitions() -> Vec<Value> {
         "idempotentHint": true,
         "openWorldHint": false
     });
+    let indexed_read = json!({
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+    });
     vec![
         json!({
             "name": "list_sessions",
-            "description": "List local AI coding sessions across supported providers. Never modifies Provider source data.",
+            "description": "List local AI coding sessions across supported providers (keyword queries may update agent-dump's own local search index). Never modifies Provider source data.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -300,7 +306,7 @@ fn tool_definitions() -> Vec<Value> {
                     }
                 }
             },
-            "annotations": read_only
+            "annotations": indexed_read
         }),
         json!({
             "name": "search_sessions",
@@ -356,7 +362,7 @@ fn tool_definitions() -> Vec<Value> {
                     }
                 }
             },
-            "annotations": read_only
+            "annotations": indexed_read
         }),
         json!({
             "name": "head_session",
@@ -1098,7 +1104,11 @@ mod tests {
             ]
         );
         for tool in tools {
-            assert_eq!(tool["annotations"]["readOnlyHint"], json!(true));
+            let expected_ro = !matches!(
+                tool["name"].as_str(),
+                Some("list_sessions" | "search_sessions")
+            );
+            assert_eq!(tool["annotations"]["readOnlyHint"], json!(expected_ro));
             assert_eq!(tool["annotations"]["destructiveHint"], json!(false));
         }
 
