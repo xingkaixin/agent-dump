@@ -310,6 +310,7 @@ fn mcp_conflict_error(args: &Args, zh: bool) -> Option<String> {
         (args.save.is_some(), "--save"),
         (args.dry_run, "--dry-run"),
         (args.emit_prompt, "--emit-prompt"),
+        (args.emit_bundle, "--emit-bundle"),
         (args.verify_manifest.is_some(), "--verify-manifest"),
         (args.no_metadata_summary, "--no-metadata-summary"),
     ] {
