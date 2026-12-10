@@ -675,13 +675,195 @@ pub fn metadata_summary(session: &Session, scheme: &str, zh: bool) -> String {
     safe_line(&fields.join(" | "))
 }
 
+pub struct ExcerptFrontmatter<'a> {
+    pub locator: &'a str,
+    pub range: std::ops::Range<usize>,
+    pub incomplete: bool,
+}
+
+fn yaml_quote_clean(clean: &str) -> String {
+    let mut out = String::with_capacity(clean.len() + 2);
+    out.push('"');
+    for ch in clean.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn yaml_string(value: &str) -> String {
+    yaml_quote_clean(&safe_line(value))
+}
+
+pub fn frontmatter(
+    uri: &str,
+    provider: &str,
+    session: &Session,
+    excerpt: Option<&ExcerptFrontmatter<'_>>,
+) -> String {
+    let mut out = String::from("---\n");
+    writeln!(out, "uri: {}", yaml_string(uri)).unwrap();
+    writeln!(out, "provider: {}", yaml_string(provider)).unwrap();
+    writeln!(out, "id: {}", yaml_string(&session.id)).unwrap();
+    let title = safe_line(&session.title);
+    if !title.is_empty() {
+        writeln!(out, "title: {}", yaml_quote_clean(&title)).unwrap();
+    }
+    writeln!(
+        out,
+        "created_at: {}",
+        yaml_string(&session.created_at.iso_utc())
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "updated_at: {}",
+        yaml_string(&session.updated_at.iso_utc())
+    )
+    .unwrap();
+    if let Some(project) = session.project.as_deref() {
+        let clean = safe_line(project);
+        if !clean.is_empty() {
+            writeln!(out, "project: {}", yaml_quote_clean(&clean)).unwrap();
+        }
+    }
+    let cwd = safe_line(&session.working_directory());
+    if !cwd.is_empty() {
+        writeln!(out, "working_directory: {}", yaml_quote_clean(&cwd)).unwrap();
+    }
+    let model = safe_line(&session.model);
+    if !model.is_empty() {
+        writeln!(out, "model: {}", yaml_quote_clean(&model)).unwrap();
+    }
+    if let Some(count) = session.message_count {
+        writeln!(out, "message_count: {count}").unwrap();
+    }
+    if let Some(excerpt) = excerpt {
+        writeln!(out, "locator: {}", yaml_string(excerpt.locator)).unwrap();
+        let range =
+            format!("{}-{}", excerpt.range.start + 1, excerpt.range.end);
+        writeln!(out, "range: {}", yaml_quote_clean(&range)).unwrap();
+        let status = if excerpt.incomplete { "partial" } else { "ok" };
+        writeln!(out, "status: {}", yaml_quote_clean(status)).unwrap();
+    }
+    out.push_str("---\n\n");
+    out
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::session::timestamp::Timestamp;
+    use std::path::PathBuf;
+
+    fn sample_session() -> Session {
+        let mut session = Session::new(
+            "sess-123".into(),
+            "Fix: \"auth\"\n---\ninjected: true\x1b[31m\\path".into(),
+            PathBuf::from("/tmp/sess.jsonl"),
+            "2026-01-15T10:00:00Z".parse::<Timestamp>().unwrap(),
+            "2026-01-15T12:30:00Z".parse::<Timestamp>().unwrap(),
+        );
+        session.directory = "/workspace/my:app".into();
+        session.project = Some("proj-alpha".into());
+        session.model = "gpt-5.2".into();
+        session.message_count = Some(7);
+        session
+    }
+
     #[test]
     fn safe_body_drops_terminal_controls_and_keeps_layout() {
         assert_eq!(
             super::safe_body("\x1b[2J测试\u{202e}\n\tmore\rtext\u{7f}\u{85}"),
             "[2J测试\n\tmoretext"
         );
+    }
+
+    #[test]
+    fn frontmatter_quotes_and_escapes_strings_safely() {
+        let session = sample_session();
+        let fm = frontmatter("codex://sess-123", "codex", &session, None);
+        assert!(fm.starts_with("---\n"));
+        assert!(fm.ends_with("---\n\n"));
+        assert!(fm.contains("uri: \"codex://sess-123\"\n"));
+        assert!(fm.contains("provider: \"codex\"\n"));
+        assert!(fm.contains("id: \"sess-123\"\n"));
+        assert!(fm.contains(
+            "title: \"Fix: \\\"auth\\\" --- injected: true [31m\\\\path\"\n"
+        ));
+        assert!(
+            fm.contains("created_at: \"2026-01-15T10:00:00.000000+00:00\"\n")
+        );
+        assert!(
+            fm.contains("updated_at: \"2026-01-15T12:30:00.000000+00:00\"\n")
+        );
+        assert!(fm.contains("project: \"proj-alpha\"\n"));
+        assert!(fm.contains("working_directory: \"/workspace/my:app\"\n"));
+        assert!(fm.contains("model: \"gpt-5.2\"\n"));
+        assert!(fm.contains("message_count: 7\n"));
+        assert!(!fm.contains("locator:"));
+        assert!(!fm.contains("range:"));
+        assert!(!fm.contains("status:"));
+    }
+
+    #[test]
+    fn frontmatter_omits_unknown_optional_fields() {
+        let session = Session::new(
+            "sess-empty".into(),
+            "   \n\t  ".into(),
+            PathBuf::new(),
+            "2026-01-15T10:00:00Z".parse::<Timestamp>().unwrap(),
+            "2026-01-15T10:00:00Z".parse::<Timestamp>().unwrap(),
+        );
+        let fm = frontmatter("claude://sess-empty", "claude", &session, None);
+        assert!(!fm.contains("title:"));
+        assert!(!fm.contains("project:"));
+        assert!(!fm.contains("working_directory:"));
+        assert!(!fm.contains("model:"));
+        assert!(!fm.contains("message_count:"));
+    }
+
+    #[test]
+    fn frontmatter_includes_excerpt_metadata_and_escapes_line_separators() {
+        let mut session = sample_session();
+        session.title = "line1\u{2028}line2\u{2029}end".into();
+        let excerpt = ExcerptFrontmatter {
+            locator: "rev123:4",
+            range: 1..6,
+            incomplete: true,
+        };
+        let fm =
+            frontmatter("codex://sess-123", "codex", &session, Some(&excerpt));
+        assert!(fm.contains("title: \"line1 line2 end\"\n"));
+        assert_eq!(
+            yaml_quote_clean("line1\u{2028}line2\u{2029}end"),
+            "\"line1\\u2028line2\\u2029end\""
+        );
+        assert!(fm.contains("locator: \"rev123:4\"\n"));
+        assert!(fm.contains("range: \"2-6\"\n"));
+        assert!(fm.contains("status: \"partial\"\n"));
+
+        let ok_excerpt = ExcerptFrontmatter {
+            locator: "rev123:4",
+            range: 0..1,
+            incomplete: false,
+        };
+        let fm_ok = frontmatter(
+            "codex://sess-123",
+            "codex",
+            &session,
+            Some(&ok_excerpt),
+        );
+        assert!(fm_ok.contains("range: \"1-1\"\n"));
+        assert!(fm_ok.contains("status: \"ok\"\n"));
     }
 }

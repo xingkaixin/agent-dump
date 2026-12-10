@@ -481,5 +481,9 @@
   "CLI_MCP_HELP": "Start the strictly read-only local stdio MCP server",
   "CLI_SUBCMD_MCP_DESC": "Run the local read-only MCP server over stdio.",
   "CLI_SUBCMD_MCP_NOTES": "Equivalent to --mcp; communicates using line-delimited JSON-RPC 2.0 on stdin/stdout.\nExposes 5 strictly read-only tools: list_sessions, search_sessions, head_session, read_session_page, and get_message_context.\nNever modifies provider sources; diagnostics go to stderr only.",
-  "MCP_OPTION_CONFLICT": "--mcp cannot be used with {options}."
+  "MCP_OPTION_CONFLICT": "--mcp cannot be used with {options}.",
+  "CLI_FRONTMATTER_HELP": "Prepend YAML metadata frontmatter to exported Markdown files",
+  "CLI_READABLE_NAMES_HELP": "Use deterministic readable export filenames (<YYYY-MM-DD>-<slug>-<short8>)",
+  "EXPORT_OPTION_REQUIRES_EXPORT": "{options} can only be used with session export, --interactive, or --browse mode.",
+  "EXPORT_OPTION_MODE_CONFLICT": "{options} cannot be used with {mode}; supported modes are session export, --interactive, and --browse."
 }

@@ -481,5 +481,9 @@
   "CLI_MCP_HELP": "启动严格只读的本地 stdio MCP 服务器",
   "CLI_SUBCMD_MCP_DESC": "通过 stdio 运行本地只读 MCP 服务器。",
   "CLI_SUBCMD_MCP_NOTES": "等同于 --mcp；通过 stdin/stdout 使用按行分隔的 JSON-RPC 2.0 通信。\n提供 5 个严格只读工具：list_sessions、search_sessions、head_session、read_session_page 和 get_message_context。\n不会修改 Provider 数据源；诊断信息仅输出到 stderr。",
-  "MCP_OPTION_CONFLICT": "--mcp 不能与 {options} 同时使用。"
+  "MCP_OPTION_CONFLICT": "--mcp 不能与 {options} 同时使用。",
+  "CLI_FRONTMATTER_HELP": "在导出的 Markdown 文件顶部写入 YAML 元数据 frontmatter",
+  "CLI_READABLE_NAMES_HELP": "使用可读且确定性的导出文件名（<YYYY-MM-DD>-<slug>-<short8>）",
+  "EXPORT_OPTION_REQUIRES_EXPORT": "{options} 仅支持会话导出、--interactive 或 --browse 模式。",
+  "EXPORT_OPTION_MODE_CONFLICT": "{options} 不能与 {mode} 同时使用；仅支持会话导出、--interactive 或 --browse 模式。"
 }
