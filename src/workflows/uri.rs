@@ -34,23 +34,43 @@ pub struct UriOperation {
     pub output: Option<PathBuf>,
 }
 
+pub enum RunOutcome {
+    Succeeded,
+    InvalidUri,
+    SessionNotFound,
+    LookupFailed,
+    Failed,
+}
+
 pub fn run(
     operation: &UriOperation,
     zh: bool,
     out: &mut impl Write,
     warnings: &mut impl Write,
 ) -> crate::Result<bool> {
+    Ok(matches!(
+        run_classified(operation, zh, out, warnings)?,
+        RunOutcome::Succeeded
+    ))
+}
+
+pub fn run_classified(
+    operation: &UriOperation,
+    zh: bool,
+    out: &mut impl Write,
+    warnings: &mut impl Write,
+) -> crate::Result<RunOutcome> {
     if !operation.json && operation.read.is_none() {
         return run_inner(operation, zh, out, warnings);
     }
     let mut buffer = Vec::new();
-    let success = run_inner(operation, zh, &mut buffer, warnings)?;
-    if success {
+    let outcome = run_inner(operation, zh, &mut buffer, warnings)?;
+    if matches!(outcome, RunOutcome::Succeeded) {
         out.write_all(&buffer)?;
     } else {
         warnings.write_all(&buffer)?;
     }
-    Ok(success)
+    Ok(outcome)
 }
 
 fn run_inner(
@@ -58,7 +78,7 @@ fn run_inner(
     zh: bool,
     out: &mut impl Write,
     warnings: &mut impl Write,
-) -> crate::Result<bool> {
+) -> crate::Result<RunOutcome> {
     let uri = &operation.uri;
     let Some((registration, id)) = registry::for_uri(uri) else {
         write!(
@@ -67,15 +87,22 @@ fn run_inner(
             Diagnostic::invalid_uri(uri, registry::uri_examples(), zh)
                 .render(zh)
         )?;
-        return Ok(false);
+        return Ok(RunOutcome::InvalidUri);
     };
     if matches!(&operation.read, Some(ReadOperation::Prompt)) {
         write!(out, "{}", super::read::prompt(uri, zh)?)?;
-        return Ok(true);
+        return Ok(RunOutcome::Succeeded);
     }
     let mut incomplete = false;
-    let Some((provider, session)) =
-        find(registration, id, &mut incomplete, zh, warnings)?
+    let mut lookup_failed = false;
+    let Some((provider, session)) = find(
+        registration,
+        id,
+        &mut incomplete,
+        &mut lookup_failed,
+        zh,
+        warnings,
+    )?
     else {
         let diagnostic = match registry::search_roots() {
             Ok(roots) => Diagnostic::missing_session(
@@ -88,7 +115,11 @@ fn run_inner(
             Err(error) => Diagnostic::unexpected(error.as_ref(), zh),
         };
         write!(out, "{}", diagnostic.render(zh))?;
-        return Ok(false);
+        return Ok(if lookup_failed {
+            RunOutcome::LookupFailed
+        } else {
+            RunOutcome::SessionNotFound
+        });
     };
     if let Some(diagnostic) = Diagnostic::unsupported_formats(
         &registration.info,
@@ -97,16 +128,22 @@ fn run_inner(
         zh,
     ) {
         write!(out, "{}", diagnostic.render(zh))?;
-        return Ok(false);
+        return Ok(RunOutcome::Failed);
     }
     if operation.head {
-        return head(
-            operation,
-            &registration.info,
-            &session,
-            incomplete,
-            zh,
-            out,
+        return Ok(
+            if head(
+                operation,
+                &registration.info,
+                &session,
+                incomplete,
+                zh,
+                out,
+            )? {
+                RunOutcome::Succeeded
+            } else {
+                RunOutcome::Failed
+            },
         );
     }
     if let Some(ReadOperation::Page(request)) = &operation.read {
@@ -115,29 +152,41 @@ fn run_inner(
         let uri = format!("{}://{id}", registration.info.scheme);
         let page = query_read::page(&uri, &data, request, zh)?;
         super::read::write_page(&page, operation.json, incomplete, zh, out)?;
-        return Ok(true);
+        return Ok(RunOutcome::Succeeded);
     }
     let Some(locator) = &operation.message else {
-        return export(
-            operation,
-            &registration.info,
-            provider.as_ref(),
-            &session,
-            zh,
-            out,
-            warnings,
+        return Ok(
+            if export(
+                operation,
+                &registration.info,
+                provider.as_ref(),
+                &session,
+                zh,
+                out,
+                warnings,
+            )? {
+                RunOutcome::Succeeded
+            } else {
+                RunOutcome::Failed
+            },
         );
     };
     let Some(default_output) = default_output(operation, zh, out)? else {
-        return Ok(false);
+        return Ok(RunOutcome::Failed);
     };
     let data =
         read(provider.as_ref(), &session, &mut incomplete, zh, warnings)?;
     let range =
         context::window(&data, locator, operation.before, operation.after, zh)?;
     if operation.formats.contains(&OutputFormat::Print) {
-        return print_excerpt(
-            operation, locator, &data, range, incomplete, zh, out,
+        return Ok(
+            if print_excerpt(
+                operation, locator, &data, range, incomplete, zh, out,
+            )? {
+                RunOutcome::Succeeded
+            } else {
+                RunOutcome::Failed
+            },
         );
     }
     let canonical_uri =
@@ -152,13 +201,20 @@ fn run_inner(
     let output =
         export::output_base(operation.output.as_deref(), &default_output)
             .join(registration.info.name);
-    export_excerpt(&excerpt, &operation.formats, &output, zh, out)
+    Ok(
+        if export_excerpt(&excerpt, &operation.formats, &output, zh, out)? {
+            RunOutcome::Succeeded
+        } else {
+            RunOutcome::Failed
+        },
+    )
 }
 
 fn find(
     registration: &Registration,
     id: &str,
     incomplete: &mut bool,
+    lookup_failed: &mut bool,
     zh: bool,
     warnings: &mut impl Write,
 ) -> crate::Result<Option<(Box<dyn Provider>, Session)>> {
@@ -176,6 +232,9 @@ fn find(
     });
     match found {
         Ok((provider, lookup)) => {
+            if lookup.session.is_none() && !lookup.failures.is_empty() {
+                *lookup_failed = true;
+            }
             for failure in &lookup.failures {
                 *incomplete = true;
                 writeln!(
@@ -191,6 +250,7 @@ fn find(
             Ok(lookup.session.map(|session| (provider, session)))
         }
         Err(error) => {
+            *lookup_failed = true;
             writeln!(
                 warnings,
                 "{}",

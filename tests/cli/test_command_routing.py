@@ -192,6 +192,7 @@ def _option_flags(help_text: str, heading: str) -> list[str]:
         ("config", "--lang", "--days"),
         ("reindex", "--days", "--json"),
         ("shortcut", "--lang", "--days"),
+        ("mcp", "--lang", "--json"),
     ],
 )
 def test_subcommand_help_is_focused_and_localized(

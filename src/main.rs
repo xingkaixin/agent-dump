@@ -28,7 +28,13 @@ fn main() -> std::process::ExitCode {
     let emit = arguments.iter().any(|arg| {
         matches!(
             arg.to_str(),
-            Some("--emit-prompt" | "--json" | "--read" | "--read-prompt")
+            Some(
+                "--emit-prompt"
+                    | "--json"
+                    | "--read"
+                    | "--read-prompt"
+                    | "--mcp"
+            )
         )
     });
     let zh = cli_args::language(&arguments);
@@ -54,7 +60,11 @@ fn main() -> std::process::ExitCode {
             );
         }
     };
-    let emit = args.emit_prompt || args.json || args.read || args.read_prompt;
+    let emit = args.emit_prompt
+        || args.json
+        || args.read
+        || args.read_prompt
+        || args.mcp;
     let zh = args.lang.as_deref().map_or(zh, |lang| lang == "zh");
     let mut out = io::BufWriter::with_capacity(64 * 1024, io::stdout().lock());
     match command::run(args, &mut out).and_then(|success| {

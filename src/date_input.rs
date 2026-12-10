@@ -60,6 +60,16 @@ pub fn optional_range(
     Ok(Some((start, end)))
 }
 
+pub fn is_valid_days(days: i64) -> crate::Result<bool> {
+    let maximum = i64::from(
+        jiff::ZonedDateTime::now()
+            .date()
+            .since((jiff::Unit::Day, jiff::civil::date(1, 1, 1)))?
+            .get_days(),
+    ) + 1;
+    Ok(days > 0 && days < maximum)
+}
+
 pub fn collect_range(
     since: Option<&str>,
     until: Option<&str>,
