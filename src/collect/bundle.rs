@@ -108,11 +108,21 @@ fn normalize_and_check_symlinks(path: &Path) -> crate::Result<PathBuf> {
     Ok(out)
 }
 
+fn uncollapsed_absolute(path: &Path) -> crate::Result<PathBuf> {
+    // Avoid `std::path::absolute`, which calls `GetFullPathNameW` on Windows
+    // and lexically collapses `..` before symlink components can be inspected.
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        Ok(std::env::current_dir()?.join(path))
+    }
+}
+
 pub fn prepare_output_dir(output: &Path) -> crate::Result<PathBuf> {
     if output.as_os_str().is_empty() {
         return Err("Collect bundle output directory must not be empty".into());
     }
-    let abs = std::path::absolute(output)?;
+    let abs = uncollapsed_absolute(output)?;
     let normalized = normalize_and_check_symlinks(&abs)?;
     guard_output_dir(output, &normalized)?;
     Ok(normalized)
@@ -142,7 +152,7 @@ fn check_private_dir_mode(path: &Path) -> crate::Result<()> {
 }
 
 pub fn guard_output_dir(raw: &Path, abs: &Path) -> crate::Result<()> {
-    let raw_abs = std::path::absolute(raw)?;
+    let raw_abs = uncollapsed_absolute(raw)?;
     check_no_symlink_components(&raw_abs)?;
     check_no_symlink_components(abs)?;
     if abs.exists() {
