@@ -147,7 +147,7 @@ fn session_stem(
 #[derive(Clone, Copy)]
 enum ExistingKind<'a> {
     Json,
-    Markdown,
+    Markdown { frontmatter: bool },
     RawFile(&'a Path),
 }
 
@@ -208,6 +208,7 @@ fn raw_file_belongs_to_session(
     existing: &[u8],
     expected: &[u8],
     session_id: &str,
+    allow_append_prefix: bool,
 ) -> bool {
     if existing == expected {
         return true;
@@ -215,9 +216,11 @@ fn raw_file_belongs_to_session(
     if let Some(found) = raw_file_session_id(existing) {
         return found == session_id;
     }
-    // Append-only JSONL providers without an embedded session ID (e.g. Kimi
-    // Code wire logs) grow at line boundaries when the same session continues.
-    !existing.is_empty()
+    // Only on an already-disambiguated 128-bit long32 path may an ID-less
+    // append-only log (e.g. Kimi Code wire.jsonl) match by strict line prefix;
+    // on short8 a byte prefix cannot prove session ownership.
+    allow_append_prefix
+        && !existing.is_empty()
         && expected.starts_with(existing)
         && (existing.ends_with(b"\n")
             || expected.get(existing.len()) == Some(&b'\n'))
@@ -229,6 +232,7 @@ fn existing_file_belongs_to_session(
     session: &crate::session::Session,
     canonical_uri: &str,
     uri: &str,
+    long_stem_owner: bool,
 ) -> bool {
     match kind {
         ExistingKind::Json => {
@@ -246,7 +250,7 @@ fn existing_file_belongs_to_session(
                     .and_then(serde_json::Value::as_str)
                     == Some(canonical_uri)
         }
-        ExistingKind::Markdown => {
+        ExistingKind::Markdown { .. } => {
             use std::io::Read;
             let Ok(file) = fs::File::open(path) else {
                 return false;
@@ -275,20 +279,21 @@ fn existing_file_belongs_to_session(
                 }
                 return false;
             }
-            // Plain Markdown renders `- URI:` through `safe_line`, which
-            // truncates >500-char URIs and collapses whitespace. Refuse to
-            // claim ownership when the rendered URI is lossy.
             let safe_canonical =
                 crate::output::render::safe_line(canonical_uri);
-            if safe_canonical != canonical_uri {
-                return false;
-            }
-            let expected_canonical = format!("- URI: `{safe_canonical}`");
             let safe_uri = crate::output::render::safe_line(uri);
-            let expected_uri =
-                (safe_uri == uri).then(|| format!("- URI: `{safe_uri}`"));
+            let canonical_exact = safe_canonical == canonical_uri;
+            let uri_exact = safe_uri == uri;
+            // On short8, refuse to claim ownership via a lossy/truncated `- URI:`
+            // line. On a 128-bit long32 path, match the exact rendered URI line
+            // so re-exporting the same >500-char session remains idempotent while
+            // still rejecting foreign files with different URIs.
+            let expected_canonical = (canonical_exact || long_stem_owner)
+                .then(|| format!("- URI: `{safe_canonical}`"));
+            let expected_uri = (uri_exact || long_stem_owner)
+                .then(|| format!("- URI: `{safe_uri}`"));
             text.lines().take(8).any(|line| {
-                line == expected_canonical
+                expected_canonical.as_deref() == Some(line)
                     || expected_uri.as_deref() == Some(line)
             })
         }
@@ -299,19 +304,25 @@ fn existing_file_belongs_to_session(
             let Ok(expected) = read_raw_source_bytes(source) else {
                 return false;
             };
-            raw_file_belongs_to_session(&existing, &expected, &session.id)
+            raw_file_belongs_to_session(
+                &existing,
+                &expected,
+                &session.id,
+                long_stem_owner,
+            )
         }
     }
 }
 
-fn has_stem_conflict(
+fn check_stem_conflict(
     dir: &OutputDir,
     stem: &str,
     checks: &[(String, ExistingKind<'_>)],
     session: &crate::session::Session,
     canonical_uri: &str,
     uri: &str,
-) -> bool {
+    long_stem_owner: bool,
+) -> Option<PathBuf> {
     for (suffix, kind) in checks {
         let destination = dir.directory.join(format!("{stem}{suffix}"));
         if destination.is_symlink() || !destination.is_file() {
@@ -323,11 +334,48 @@ fn has_stem_conflict(
             session,
             canonical_uri,
             uri,
+            long_stem_owner,
         ) {
-            return true;
+            return Some(dir.output.join(format!("{stem}{suffix}")));
         }
     }
-    false
+    None
+}
+
+fn long_stem_already_owned(
+    dir: &OutputDir,
+    long: &str,
+    checks: &[(String, ExistingKind<'_>)],
+    session: &crate::session::Session,
+    canonical_uri: &str,
+    uri: &str,
+) -> bool {
+    let mut probe: Vec<(&str, ExistingKind<'_>)> = checks
+        .iter()
+        .map(|(suffix, kind)| (suffix.as_str(), *kind))
+        .collect();
+    for (suffix, kind) in [
+        (".json", ExistingKind::Json),
+        (".md", ExistingKind::Markdown { frontmatter: false }),
+        (".raw.json", ExistingKind::Json),
+    ] {
+        if !probe.iter().any(|(existing, _)| *existing == suffix) {
+            probe.push((suffix, kind));
+        }
+    }
+    probe.into_iter().any(|(suffix, kind)| {
+        let path = dir.directory.join(format!("{long}{suffix}"));
+        !path.is_symlink()
+            && path.is_file()
+            && existing_file_belongs_to_session(
+                &path,
+                kind,
+                session,
+                canonical_uri,
+                uri,
+                true,
+            )
+    })
 }
 
 fn resolve_readable_stem(
@@ -339,22 +387,52 @@ fn resolve_readable_stem(
     force_long: bool,
 ) -> crate::Result<String> {
     let long = readable_stem_long(session)?;
-    let uri_is_lossy =
-        crate::output::render::safe_line(canonical_uri) != canonical_uri;
-    let long_exists = checks
-        .iter()
-        .map(|(suffix, _)| suffix.as_str())
-        .chain([".json", ".md", ".raw.jsonl", ".raw.json"])
-        .any(|suffix| {
-            let path = dir.directory.join(format!("{long}{suffix}"));
-            !path.is_symlink() && path.is_file()
-        });
-    if force_long || uri_is_lossy || long_exists {
-        return Ok(long);
+    let plain_md_uri_is_lossy = checks.iter().any(|(_, kind)| {
+        matches!(kind, ExistingKind::Markdown { frontmatter: false })
+    }) && (crate::output::render::safe_line(uri)
+        != uri
+        || crate::output::render::safe_line(canonical_uri) != canonical_uri);
+    let sticky_long = long_stem_already_owned(
+        dir,
+        &long,
+        checks,
+        session,
+        canonical_uri,
+        uri,
+    );
+    if !force_long && !plain_md_uri_is_lossy && !sticky_long {
+        let short = readable_stem(session)?;
+        if check_stem_conflict(
+            dir,
+            &short,
+            checks,
+            session,
+            canonical_uri,
+            uri,
+            false,
+        )
+        .is_none()
+        {
+            return Ok(short);
+        }
     }
-    let short = readable_stem(session)?;
-    if !has_stem_conflict(dir, &short, checks, session, canonical_uri, uri) {
-        return Ok(short);
+    if let Some(conflict) = check_stem_conflict(
+        dir,
+        &long,
+        checks,
+        session,
+        canonical_uri,
+        uri,
+        true,
+    ) {
+        return Err(crate::providers::error::ProviderError::Cause {
+            kind: "ExportPathCollisionError",
+            message: format!(
+                "output path already belongs to another session: {}",
+                crate::storage::source_io::path_text(&conflict)
+            ),
+        }
+        .into());
     }
     Ok(long)
 }
@@ -552,9 +630,12 @@ impl Excerpt<'_> {
                 OutputFormat::Json => {
                     Some((format!("{base_suffix}.json"), ExistingKind::Json))
                 }
-                OutputFormat::Markdown => {
-                    Some((format!("{base_suffix}.md"), ExistingKind::Markdown))
-                }
+                OutputFormat::Markdown => Some((
+                    format!("{base_suffix}.md"),
+                    ExistingKind::Markdown {
+                        frontmatter: self.options.frontmatter,
+                    },
+                )),
                 OutputFormat::Raw | OutputFormat::Print => None,
             })
             .collect();
@@ -664,9 +745,12 @@ impl SessionExport<'_> {
                 OutputFormat::Json => {
                     Some((".json".to_owned(), ExistingKind::Json))
                 }
-                OutputFormat::Markdown => {
-                    Some((".md".to_owned(), ExistingKind::Markdown))
-                }
+                OutputFormat::Markdown => Some((
+                    ".md".to_owned(),
+                    ExistingKind::Markdown {
+                        frontmatter: self.options.frontmatter,
+                    },
+                )),
                 OutputFormat::Raw => match self.raw {
                     Ok(RawExport::File(source)) => Some((
                         ".raw.jsonl".to_owned(),
@@ -955,7 +1039,11 @@ mod tests {
 
         let temp = tempfile::tempdir().unwrap();
         let dir = OutputDir::prepare(temp.path()).unwrap();
-        let md_checks = vec![(".md".to_owned(), ExistingKind::Markdown)];
+        let md_checks = vec![(
+            ".md".to_owned(),
+            ExistingKind::Markdown { frontmatter: false },
+        )];
+        let json_checks = vec![(".json".to_owned(), ExistingKind::Json)];
 
         // Exporting A first takes short8.
         let stem_a = resolve_readable_stem(
@@ -999,13 +1087,13 @@ mod tests {
         .unwrap();
         assert_eq!(stem_b, long_b);
 
-        // Sticky long32: if long_a already exists (e.g. from batch export),
-        // subsequent single export stays on long_a instead of creating short8.
+        // Sticky long32: if long_a already exists and belongs to A, subsequent
+        // single export stays on long_a instead of creating short8.
         let temp_sticky = tempfile::tempdir().unwrap();
         let dir_sticky = OutputDir::prepare(temp_sticky.path()).unwrap();
         fs::write(
             dir_sticky.directory.join(format!("{long_a}.md")),
-            "# Session Dump\n",
+            "# Session Dump\n\n- URI: `codex://sess-coll-24891`\n",
         )
         .unwrap();
         assert_eq!(
@@ -1021,13 +1109,65 @@ mod tests {
             long_a
         );
 
-        // Lossy >500-char IDs sharing short8 (`378b7d2f`) use long32 directly
-        // so plain Markdown `- URI:` truncation cannot cause silent overwrite.
+        // Foreign file occupying long_b (e.g. another session exported by
+        // literal ID) must NOT be claimed or overwritten by B.
+        let temp_foreign = tempfile::tempdir().unwrap();
+        let dir_foreign = OutputDir::prepare(temp_foreign.path()).unwrap();
+        fs::write(
+            dir_foreign.directory.join(format!("{long_b}.md")),
+            format!(
+                "---\nuri: \"codex://{long_b}\"\nid: \"{long_b}\"\n---\n\n# Session Dump\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_readable_stem(
+                &dir_foreign,
+                &b,
+                "codex://sess-coll-62922",
+                "codex://sess-coll-62922",
+                &md_checks,
+                false,
+            )
+            .unwrap(),
+            short_b
+        );
+        fs::write(
+            dir_foreign.directory.join(format!("{short_b}.md")),
+            "# Session Dump\n\n- URI: `codex://sess-coll-24891`\n",
+        )
+        .unwrap();
+        assert!(
+            resolve_readable_stem(
+                &dir_foreign,
+                &b,
+                "codex://sess-coll-62922",
+                "codex://sess-coll-62922",
+                &md_checks,
+                false,
+            )
+            .is_err()
+        );
+
+        // Lossy >500-char IDs sharing short8 (`378b7d2f`) use long32 for plain
+        // Markdown (no frontmatter), while lossless JSON still uses short8.
         let long_id_a = format!("ses_{}_43559", "a".repeat(510));
         let long_id_b = format!("ses_{}_126408", "a".repeat(510));
         let la = make_session(&long_id_a, "Same Title");
         let lb = make_session(&long_id_b, "Same Title");
         assert_eq!(readable_stem(&la).unwrap(), readable_stem(&lb).unwrap());
+        assert_eq!(
+            resolve_readable_stem(
+                &dir_sticky,
+                &la,
+                &format!("opencode://{long_id_a}"),
+                &format!("opencode://{long_id_a}"),
+                &json_checks,
+                false,
+            )
+            .unwrap(),
+            readable_stem(&la).unwrap()
+        );
         let resolved_la = resolve_readable_stem(
             &dir_sticky,
             &la,
@@ -1049,5 +1189,19 @@ mod tests {
         assert_eq!(resolved_la, readable_stem_long(&la).unwrap());
         assert_eq!(resolved_lb, readable_stem_long(&lb).unwrap());
         assert_ne!(resolved_la, resolved_lb);
+
+        // ID-less raw log prefix on short8 must NOT claim ownership of another session.
+        assert!(!raw_file_belongs_to_session(
+            b"{\"type\":\"msg\",\"text\":\"hi\"}\n",
+            b"{\"type\":\"msg\",\"text\":\"hi\"}\n{\"type\":\"msg\",\"text\":\"more\"}\n",
+            "sess-b",
+            false,
+        ));
+        assert!(raw_file_belongs_to_session(
+            b"{\"type\":\"msg\",\"text\":\"hi\"}\n",
+            b"{\"type\":\"msg\",\"text\":\"hi\"}\n{\"type\":\"msg\",\"text\":\"more\"}\n",
+            "sess-b",
+            true,
+        ));
     }
 }

@@ -446,6 +446,69 @@ def test_readable_names_disambiguates_real_short8_prefix_collisions(cli):
     assert any("long-body-a" in text for text in contents)
     assert any("long-body-b" in text for text in contents)
 
+    # Lossless JSON export of a >500-char ID still uses short8 when uncontested.
+    long_json_res = cli.run(
+        "export",
+        f"codex://{long_id_a}",
+        "--format",
+        "json",
+        "--readable-names",
+        "--output",
+        "long-json",
+    )
+    assert long_json_res.returncode == 0, long_json_res.stdout + long_json_res.stderr
+    long_json_files = sorted((cli.root / "long-json" / "codex").glob("*.json"))
+    assert len(long_json_files) == 1
+    assert long_json_files[0].name.endswith(f"-{hashlib.sha256(long_id_a.encode()).hexdigest()[:8]}.json")
+
+    # Alias URI >500 chars (canonical <=500 chars) exported twice without --frontmatter
+    # must stay idempotent without spawning a duplicate file.
+    alias_id = f"ses_{'b' * 488}"
+    assert len(f"codex://{alias_id}") <= 500
+    assert len(f"codex://threads/{alias_id}") > 500
+    write_jsonl(
+        sessions_dir / "rollout-2026-01-15T12-00-00-alias-long.jsonl",
+        [header(alias_id), message("user", "Alias Long URI"), message("assistant", "alias-body")],
+    )
+    for _ in range(2):
+        alias_res = cli.run(
+            "export",
+            f"codex://threads/{alias_id}",
+            "--format",
+            "markdown",
+            "--readable-names",
+            "--output",
+            "alias-plain",
+        )
+        assert alias_res.returncode == 0, alias_res.stdout + alias_res.stderr
+    alias_md = sorted((cli.root / "alias-plain" / "codex").glob("*.md"))
+    assert len(alias_md) == 1
+
+    # Pre-existing foreign file whose name matches B's long32 stem (e.g. another
+    # session exported by literal ID) must NEVER be overwritten by B.
+    foreign_dir = cli.root / "foreign-long32" / "codex"
+    foreign_dir.mkdir(parents=True)
+    # Determine exact date prefix from seq-coll's existing long32 filename for id_b.
+    long_b_stem = next(p.stem for p in seq_md if p.name.endswith(f"-{hash_b[:32]}.md"))
+    foreign_file = foreign_dir / f"{long_b_stem}.md"
+    foreign_file.write_text(
+        f'---\nuri: "codex://{long_b_stem}"\nid: "{long_b_stem}"\n---\n\n# Session Dump\n\nforeign-sentinel\n',
+        encoding="utf-8",
+    )
+    res_b_free = cli.run(
+        "export",
+        f"codex://{id_b}",
+        "--format",
+        "markdown",
+        "--frontmatter",
+        "--readable-names",
+        "--output",
+        "foreign-long32",
+    )
+    assert res_b_free.returncode == 0, res_b_free.stdout + res_b_free.stderr
+    assert "foreign-sentinel" in foreign_file.read_text(encoding="utf-8")
+    assert len(list(foreign_dir.glob("*.md"))) == 2
+
 
 def test_print_and_markdown_combined_preserves_frontmatter_and_readable_names(cli):
     cli.write([header(), message("user", "Combined print md"), message("assistant", "Answer body")])
