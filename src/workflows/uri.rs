@@ -376,9 +376,8 @@ fn export_excerpt(
     zh: bool,
     out: &mut impl Write,
 ) -> crate::Result<bool> {
-    let stem = excerpt.resolve_stem(formats, output)?;
     for format in formats {
-        let path = excerpt.write_with_stem(*format, output, &stem)?;
+        let path = excerpt.write(*format, output)?;
         writeln!(
             out,
             "{}",
@@ -467,19 +466,11 @@ fn export(
     let output =
         export::output_base(operation.output.as_deref(), &default_output)
             .join(info.name);
-    let file_formats: Vec<_> = operation
+    for format in operation
         .formats
         .iter()
-        .copied()
-        .filter(|format| *format != OutputFormat::Print)
-        .collect();
-    let prepared_dir = (!file_formats.is_empty()).then(|| {
-        export::OutputDir::prepare(&output).and_then(|dir| {
-            let stem = target.resolve_stem(&dir, &file_formats, false)?;
-            Ok((dir, stem))
-        })
-    });
-    for format in &file_formats {
+        .filter(|format| **format != OutputFormat::Print)
+    {
         let needs_data = *format != OutputFormat::Raw
             || matches!(raw, Ok(RawExport::Session));
         let error = match (&raw, &prepared) {
@@ -491,19 +482,11 @@ fn export(
             write!(out, "{}", read_failed(error.as_ref()))?;
             continue;
         }
-        match prepared_dir.as_ref().unwrap() {
-            Ok((dir, stem)) => match target.write_to_with_stem(
-                dir,
-                *format,
-                summary.as_deref(),
-                stem,
-            ) {
-                Ok(path) => {
-                    exported(*format, &path, summary.is_some(), zh, out)?;
-                    success = true;
-                }
-                Err(error) => write!(out, "{}", read_failed(error.as_ref()))?,
-            },
+        match target.write(*format, &output, summary.as_deref()) {
+            Ok(path) => {
+                exported(*format, &path, summary.is_some(), zh, out)?;
+                success = true;
+            }
             Err(error) => write!(out, "{}", read_failed(error.as_ref()))?,
         }
     }

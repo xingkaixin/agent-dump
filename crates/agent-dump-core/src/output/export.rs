@@ -97,344 +97,37 @@ pub fn readable_slug(title: &str) -> String {
     }
 }
 
-fn readable_stem_with_hash_bytes(
+pub fn readable_stem(
     session: &crate::session::Session,
-    hash_bytes: usize,
 ) -> crate::Result<String> {
     let _ = filename(&session.id)?;
     let date = session.created_at.local_date();
     let slug = readable_slug(&session.title);
     let digest = Sha256::digest(session.id.as_bytes());
-    let mut suffix = String::with_capacity(hash_bytes * 2);
-    for byte in &digest[..hash_bytes] {
-        write!(suffix, "{byte:02x}")?;
+    let mut hash = String::with_capacity(16);
+    for byte in &digest[..8] {
+        write!(hash, "{byte:02x}")?;
     }
-    let stem = format!(
-        "{:04}-{:02}-{:02}-{slug}-{suffix}",
+    // Use `~` before the 64-bit SHA-256 prefix so readable filenames stay
+    // disjoint from default `filename(id)` outputs (which never emit `~`
+    // in the middle of a literal ID, and prefix hashed fallback IDs with `~`).
+    Ok(format!(
+        "{:04}-{:02}-{:02}-{slug}~{hash}",
         date.year(),
         date.month(),
         date.day(),
-    );
-    filename(&stem)
-}
-
-pub fn readable_stem(
-    session: &crate::session::Session,
-) -> crate::Result<String> {
-    readable_stem_with_hash_bytes(session, 4)
-}
-
-pub fn readable_stem_long(
-    session: &crate::session::Session,
-) -> crate::Result<String> {
-    readable_stem_with_hash_bytes(session, 16)
+    ))
 }
 
 fn session_stem(
     session: &crate::session::Session,
     readable_names: bool,
-    force_long: bool,
 ) -> crate::Result<String> {
-    if !readable_names {
-        filename(&session.id)
-    } else if force_long {
-        readable_stem_long(session)
-    } else {
+    if readable_names {
         readable_stem(session)
+    } else {
+        filename(&session.id)
     }
-}
-
-#[derive(Clone, Copy)]
-enum ExistingKind<'a> {
-    Json,
-    Markdown { frontmatter: bool },
-    RawFile(&'a Path),
-}
-
-fn read_raw_source_bytes(source: &Path) -> crate::Result<Vec<u8>> {
-    if !crate::storage::zstd::compressed(source) {
-        return Ok(fs::read(source)?);
-    }
-    let (frames, _) = crate::storage::zstd::frames(&fs::read(source)?)
-        .map_err(|error| format!("{}: {error}", source.display()))?;
-    let total: usize = frames.iter().map(Vec::len).sum();
-    let mut out = Vec::with_capacity(total);
-    for frame in frames {
-        out.extend_from_slice(&frame);
-    }
-    Ok(out)
-}
-
-fn raw_json_session_id(value: &serde_json::Value) -> Option<&str> {
-    if value.get("type").and_then(serde_json::Value::as_str)
-        == Some("session_meta")
-        && let Some(id) = value
-            .pointer("/payload/id")
-            .and_then(serde_json::Value::as_str)
-    {
-        return Some(id);
-    }
-    if value.get("type").and_then(serde_json::Value::as_str) == Some("session")
-        && let Some(id) = value.get("id").and_then(serde_json::Value::as_str)
-    {
-        return Some(id);
-    }
-    value
-        .get("sessionId")
-        .and_then(serde_json::Value::as_str)
-        .or_else(|| value.get("session_id").and_then(serde_json::Value::as_str))
-}
-
-fn raw_file_session_id(bytes: &[u8]) -> Option<String> {
-    let text = std::str::from_utf8(bytes).ok()?;
-    for line in text.lines().filter(|line| !line.trim().is_empty()).take(16) {
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(line)
-            && let Some(id) = raw_json_session_id(&value)
-            && !id.is_empty()
-        {
-            return Some(id.to_owned());
-        }
-    }
-    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes)
-        && let Some(id) = raw_json_session_id(&value)
-        && !id.is_empty()
-    {
-        return Some(id.to_owned());
-    }
-    None
-}
-
-fn raw_file_belongs_to_session(
-    existing: &[u8],
-    expected: &[u8],
-    session_id: &str,
-    allow_append_prefix: bool,
-) -> bool {
-    if existing == expected {
-        return true;
-    }
-    if let Some(found) = raw_file_session_id(existing) {
-        return found == session_id;
-    }
-    // Only on an already-disambiguated 128-bit long32 path may an ID-less
-    // append-only log (e.g. Kimi Code wire.jsonl) match by strict line prefix;
-    // on short8 a byte prefix cannot prove session ownership.
-    allow_append_prefix
-        && !existing.is_empty()
-        && expected.starts_with(existing)
-        && (existing.ends_with(b"\n")
-            || expected.get(existing.len()) == Some(&b'\n'))
-}
-
-fn existing_file_belongs_to_session(
-    path: &Path,
-    kind: ExistingKind<'_>,
-    session: &crate::session::Session,
-    canonical_uri: &str,
-    uri: &str,
-    long_stem_owner: bool,
-) -> bool {
-    match kind {
-        ExistingKind::Json => {
-            let Ok(bytes) = fs::read(path) else {
-                return false;
-            };
-            let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes)
-            else {
-                return false;
-            };
-            value.get("id").and_then(serde_json::Value::as_str)
-                == Some(session.id.as_str())
-                || value
-                    .pointer("/data/uri")
-                    .and_then(serde_json::Value::as_str)
-                    == Some(canonical_uri)
-        }
-        ExistingKind::Markdown { .. } => {
-            use std::io::Read;
-            let Ok(file) = fs::File::open(path) else {
-                return false;
-            };
-            let mut buf = Vec::new();
-            if file.take(64 * 1024).read_to_end(&mut buf).is_err() {
-                return false;
-            }
-            let text = String::from_utf8_lossy(&buf).replace("\r\n", "\n");
-            if let Some(rest) = text.strip_prefix("---\n") {
-                let expected_id = format!(
-                    "id: {}",
-                    crate::output::render::yaml_quote(&session.id)
-                );
-                let expected_uri = format!(
-                    "uri: {}",
-                    crate::output::render::yaml_quote(canonical_uri)
-                );
-                for line in rest.lines() {
-                    if line == "---" {
-                        break;
-                    }
-                    if line == expected_id || line == expected_uri {
-                        return true;
-                    }
-                }
-                return false;
-            }
-            let safe_canonical =
-                crate::output::render::safe_line(canonical_uri);
-            let safe_uri = crate::output::render::safe_line(uri);
-            let canonical_exact = safe_canonical == canonical_uri;
-            let uri_exact = safe_uri == uri;
-            // On short8, refuse to claim ownership via a lossy/truncated `- URI:`
-            // line. On a 128-bit long32 path, match the exact rendered URI line
-            // so re-exporting the same >500-char session remains idempotent while
-            // still rejecting foreign files with different URIs.
-            let expected_canonical = (canonical_exact || long_stem_owner)
-                .then(|| format!("- URI: `{safe_canonical}`"));
-            let expected_uri = (uri_exact || long_stem_owner)
-                .then(|| format!("- URI: `{safe_uri}`"));
-            text.lines().take(8).any(|line| {
-                expected_canonical.as_deref() == Some(line)
-                    || expected_uri.as_deref() == Some(line)
-            })
-        }
-        ExistingKind::RawFile(source) => {
-            let Ok(existing) = fs::read(path) else {
-                return false;
-            };
-            let Ok(expected) = read_raw_source_bytes(source) else {
-                return false;
-            };
-            raw_file_belongs_to_session(
-                &existing,
-                &expected,
-                &session.id,
-                long_stem_owner,
-            )
-        }
-    }
-}
-
-fn check_stem_conflict(
-    dir: &OutputDir,
-    stem: &str,
-    checks: &[(String, ExistingKind<'_>)],
-    session: &crate::session::Session,
-    canonical_uri: &str,
-    uri: &str,
-    long_stem_owner: bool,
-) -> Option<PathBuf> {
-    for (suffix, kind) in checks {
-        let destination = dir.directory.join(format!("{stem}{suffix}"));
-        if destination.is_symlink() || !destination.is_file() {
-            continue;
-        }
-        if !existing_file_belongs_to_session(
-            &destination,
-            *kind,
-            session,
-            canonical_uri,
-            uri,
-            long_stem_owner,
-        ) {
-            return Some(dir.output.join(format!("{stem}{suffix}")));
-        }
-    }
-    None
-}
-
-fn long_stem_already_owned(
-    dir: &OutputDir,
-    long: &str,
-    checks: &[(String, ExistingKind<'_>)],
-    session: &crate::session::Session,
-    canonical_uri: &str,
-    uri: &str,
-) -> bool {
-    let mut probe: Vec<(&str, ExistingKind<'_>)> = checks
-        .iter()
-        .map(|(suffix, kind)| (suffix.as_str(), *kind))
-        .collect();
-    for (suffix, kind) in [
-        (".json", ExistingKind::Json),
-        (".md", ExistingKind::Markdown { frontmatter: false }),
-        (".raw.json", ExistingKind::Json),
-    ] {
-        if !probe.iter().any(|(existing, _)| *existing == suffix) {
-            probe.push((suffix, kind));
-        }
-    }
-    probe.into_iter().any(|(suffix, kind)| {
-        let path = dir.directory.join(format!("{long}{suffix}"));
-        !path.is_symlink()
-            && path.is_file()
-            && existing_file_belongs_to_session(
-                &path,
-                kind,
-                session,
-                canonical_uri,
-                uri,
-                true,
-            )
-    })
-}
-
-fn resolve_readable_stem(
-    dir: &OutputDir,
-    session: &crate::session::Session,
-    canonical_uri: &str,
-    uri: &str,
-    checks: &[(String, ExistingKind<'_>)],
-    force_long: bool,
-) -> crate::Result<String> {
-    let long = readable_stem_long(session)?;
-    let plain_md_uri_is_lossy = checks.iter().any(|(_, kind)| {
-        matches!(kind, ExistingKind::Markdown { frontmatter: false })
-    }) && (crate::output::render::safe_line(uri)
-        != uri
-        || crate::output::render::safe_line(canonical_uri) != canonical_uri);
-    let sticky_long = long_stem_already_owned(
-        dir,
-        &long,
-        checks,
-        session,
-        canonical_uri,
-        uri,
-    );
-    if !force_long && !plain_md_uri_is_lossy && !sticky_long {
-        let short = readable_stem(session)?;
-        if check_stem_conflict(
-            dir,
-            &short,
-            checks,
-            session,
-            canonical_uri,
-            uri,
-            false,
-        )
-        .is_none()
-        {
-            return Ok(short);
-        }
-    }
-    if let Some(conflict) = check_stem_conflict(
-        dir,
-        &long,
-        checks,
-        session,
-        canonical_uri,
-        uri,
-        true,
-    ) {
-        return Err(crate::providers::error::ProviderError::Cause {
-            kind: "ExportPathCollisionError",
-            message: format!(
-                "output path already belongs to another session: {}",
-                crate::storage::source_io::path_text(&conflict)
-            ),
-        }
-        .into());
-    }
-    Ok(long)
 }
 
 pub struct OutputDir {
@@ -612,59 +305,13 @@ pub struct Excerpt<'a> {
 }
 
 impl Excerpt<'_> {
-    pub fn resolve_stem(
-        &self,
-        formats: &[crate::output::formats::OutputFormat],
-        output: &Path,
-    ) -> crate::Result<String> {
-        use crate::output::formats::OutputFormat;
-        if !self.options.readable_names {
-            return filename(&self.session.id);
-        }
-        let dir = OutputDir::prepare(output)?;
-        let base_suffix =
-            format!(".messages-{}-{}", self.range.start + 1, self.range.end);
-        let checks: Vec<_> = formats
-            .iter()
-            .filter_map(|format| match format {
-                OutputFormat::Json => {
-                    Some((format!("{base_suffix}.json"), ExistingKind::Json))
-                }
-                OutputFormat::Markdown => Some((
-                    format!("{base_suffix}.md"),
-                    ExistingKind::Markdown {
-                        frontmatter: self.options.frontmatter,
-                    },
-                )),
-                OutputFormat::Raw | OutputFormat::Print => None,
-            })
-            .collect();
-        resolve_readable_stem(
-            &dir,
-            self.session,
-            self.uri,
-            self.uri,
-            &checks,
-            false,
-        )
-    }
-
     pub fn write(
         &self,
         format: crate::output::formats::OutputFormat,
         output: &Path,
     ) -> crate::Result<PathBuf> {
-        let stem = self.resolve_stem(&[format], output)?;
-        self.write_with_stem(format, output, &stem)
-    }
-
-    pub fn write_with_stem(
-        &self,
-        format: crate::output::formats::OutputFormat,
-        output: &Path,
-        stem: &str,
-    ) -> crate::Result<PathBuf> {
         use crate::output::formats::OutputFormat;
+        let stem = session_stem(self.session, self.options.readable_names)?;
         let suffix =
             format!(".messages-{}-{}", self.range.start + 1, self.range.end);
         match format {
@@ -677,7 +324,7 @@ impl Excerpt<'_> {
                     self.incomplete,
                 );
                 json_with_stem(
-                    stem,
+                    &stem,
                     &document,
                     output,
                     &format!("{suffix}.json"),
@@ -708,7 +355,12 @@ impl Excerpt<'_> {
                 } else {
                     body
                 };
-                markdown_with_stem(stem, &text, output, &format!("{suffix}.md"))
+                markdown_with_stem(
+                    &stem,
+                    &text,
+                    output,
+                    &format!("{suffix}.md"),
+                )
             }
             OutputFormat::Raw | OutputFormat::Print => {
                 Err("Context exports support only JSON and Markdown".into())
@@ -728,52 +380,6 @@ pub struct SessionExport<'a> {
     pub options: ExportOptions,
 }
 impl SessionExport<'_> {
-    pub fn resolve_stem(
-        &self,
-        dir: &OutputDir,
-        formats: &[crate::output::formats::OutputFormat],
-        force_long: bool,
-    ) -> crate::Result<String> {
-        use crate::output::formats::OutputFormat;
-        use crate::providers::contract::RawExport;
-        if !self.options.readable_names {
-            return filename(&self.session.id);
-        }
-        let checks: Vec<_> = formats
-            .iter()
-            .filter_map(|format| match format {
-                OutputFormat::Json => {
-                    Some((".json".to_owned(), ExistingKind::Json))
-                }
-                OutputFormat::Markdown => Some((
-                    ".md".to_owned(),
-                    ExistingKind::Markdown {
-                        frontmatter: self.options.frontmatter,
-                    },
-                )),
-                OutputFormat::Raw => match self.raw {
-                    Ok(RawExport::File(source)) => Some((
-                        ".raw.jsonl".to_owned(),
-                        ExistingKind::RawFile(source),
-                    )),
-                    Ok(RawExport::Session) => {
-                        Some((".raw.json".to_owned(), ExistingKind::Json))
-                    }
-                    Err(_) => None,
-                },
-                OutputFormat::Print => None,
-            })
-            .collect();
-        resolve_readable_stem(
-            dir,
-            self.session,
-            self.canonical_uri,
-            self.uri,
-            &checks,
-            force_long,
-        )
-    }
-
     pub fn write(
         &self,
         format: crate::output::formats::OutputFormat,
@@ -790,23 +396,13 @@ impl SessionExport<'_> {
         format: crate::output::formats::OutputFormat,
         summary: Option<&str>,
     ) -> crate::Result<PathBuf> {
-        let stem = self.resolve_stem(dir, &[format], false)?;
-        self.write_to_with_stem(dir, format, summary, &stem)
-    }
-
-    pub fn write_to_with_stem(
-        &self,
-        dir: &OutputDir,
-        format: crate::output::formats::OutputFormat,
-        summary: Option<&str>,
-        stem: &str,
-    ) -> crate::Result<PathBuf> {
         use crate::output::formats::OutputFormat;
         use crate::providers::contract::RawExport;
+        let stem = session_stem(self.session, self.options.readable_names)?;
         match format {
             OutputFormat::Raw => match self.raw.as_ref().unwrap() {
                 RawExport::File(source) => {
-                    write_stem_in(dir, stem, ".raw.jsonl", |file| {
+                    write_stem_in(dir, &stem, ".raw.jsonl", |file| {
                         if !crate::storage::zstd::compressed(source) {
                             io::copy(&mut fs::File::open(source)?, file)?;
                             return Ok(());
@@ -823,7 +419,7 @@ impl SessionExport<'_> {
                     })
                 }
                 RawExport::Session => {
-                    write_stem_in(dir, stem, ".raw.json", |file| {
+                    write_stem_in(dir, &stem, ".raw.json", |file| {
                         let mut writer =
                             io::BufWriter::with_capacity(64 * 1024, file);
                         serde::Serialize::serialize(
@@ -838,7 +434,7 @@ impl SessionExport<'_> {
                     })
                 }
             },
-            OutputFormat::Json => write_stem_in(dir, stem, ".json", |file| {
+            OutputFormat::Json => write_stem_in(dir, &stem, ".json", |file| {
                 let mut writer = io::BufWriter::with_capacity(64 * 1024, file);
                 self.provider.write_json_payload(
                     self.data.unwrap(),
@@ -863,12 +459,12 @@ impl SessionExport<'_> {
                         self.uri,
                         self.data.unwrap(),
                     ));
-                    write_stem_in(dir, stem, ".md", |file| {
+                    write_stem_in(dir, &stem, ".md", |file| {
                         file.write_all(text.replace('\n', "\r\n").as_bytes())?;
                         Ok(())
                     })
                 } else {
-                    write_stem_in(dir, stem, ".md", |file| {
+                    write_stem_in(dir, &stem, ".md", |file| {
                         let mut writer =
                             io::BufWriter::with_capacity(64 * 1024, file);
                         if let Some(frontmatter) = &header {
@@ -909,24 +505,6 @@ pub fn target(
     raw: Option<&crate::providers::contract::RawExport>,
     readable_names: bool,
 ) -> crate::Result<PathBuf> {
-    target_with_disambiguation(
-        session,
-        output,
-        format,
-        raw,
-        readable_names,
-        false,
-    )
-}
-
-pub fn target_with_disambiguation(
-    session: &crate::session::Session,
-    output: &Path,
-    format: crate::output::formats::OutputFormat,
-    raw: Option<&crate::providers::contract::RawExport>,
-    readable_names: bool,
-    force_long: bool,
-) -> crate::Result<PathBuf> {
     use crate::output::formats::OutputFormat;
     let suffix = match format {
         OutputFormat::Json => ".json",
@@ -943,7 +521,7 @@ pub fn target_with_disambiguation(
         }
         OutputFormat::Print => unreachable!(),
     };
-    let stem = session_stem(session, readable_names, force_long)?;
+    let stem = session_stem(session, readable_names)?;
     Ok(output.join(format!("{stem}{suffix}")))
 }
 
@@ -982,7 +560,7 @@ mod tests {
     }
 
     #[test]
-    fn readable_stem_is_deterministic_unique_and_safe() {
+    fn readable_stem_is_deterministic_unique_disjoint_and_safe() {
         let a = make_session("session-alpha", "Same Title");
         let b = make_session("session-beta", "Same Title");
         let stem_a = readable_stem(&a).unwrap();
@@ -993,22 +571,45 @@ mod tests {
         assert_ne!(stem_a, stem_b);
         let date = a.created_at.local_date();
         let expected_prefix = format!(
-            "{:04}-{:02}-{:02}-same-title-",
+            "{:04}-{:02}-{:02}-same-title~",
             date.year(),
             date.month(),
             date.day()
         );
-        assert!(stem_a.starts_with(&expected_prefix));
-        assert_eq!(stem_a.len(), expected_prefix.len() + 8);
+        assert!(stem_a.starts_with(&expected_prefix), "{stem_a}");
+        assert_eq!(stem_a.len(), expected_prefix.len() + 16);
         assert!(
             stem_a[expected_prefix.len()..]
                 .bytes()
                 .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
         );
 
+        // Real SHA-256 8-hex prefix collisions (`d8d1b584` and `378b7d2f`) stay
+        // distinct under the 64-bit (`hash16`) suffix.
+        let coll_a = make_session("sess-coll-24891", "Same Title");
+        let coll_b = make_session("sess-coll-62922", "Same Title");
+        assert_ne!(
+            readable_stem(&coll_a).unwrap(),
+            readable_stem(&coll_b).unwrap()
+        );
+        let long_a =
+            make_session(&format!("ses_{}_43559", "a".repeat(510)), "Same");
+        let long_b =
+            make_session(&format!("ses_{}_126408", "a".repeat(510)), "Same");
+        assert_ne!(
+            readable_stem(&long_a).unwrap(),
+            readable_stem(&long_b).unwrap()
+        );
+
+        // Disjoint namespace: even if another session's literal ID equals
+        // `stem_a`, default `filename(&stem_a)` hashes it to `~<sha256>`.
+        let default_for_same_literal = filename(&stem_a).unwrap();
+        assert_ne!(default_for_same_literal, stem_a);
+        assert!(default_for_same_literal.starts_with('~'));
+
         let reserved = make_session("con", "CON");
         let stem_reserved = readable_stem(&reserved).unwrap();
-        assert!(stem_reserved.contains("-con-"));
+        assert!(stem_reserved.contains("-con~"));
         assert!(!stem_reserved.starts_with("con"));
 
         let bad = make_session("../escape", "Escape");
@@ -1019,189 +620,5 @@ mod tests {
 
         let control = make_session("bad\x07id", "Control");
         assert!(readable_stem(&control).is_err());
-    }
-
-    #[test]
-    fn readable_stem_disambiguates_true_short8_hash_collisions() {
-        // Verified real SHA-256 8-hex prefix collision (`d8d1b584`).
-        let a = make_session("sess-coll-24891", "Same Title");
-        let b = make_session("sess-coll-62922", "Same Title");
-        let short_a = readable_stem(&a).unwrap();
-        let short_b = readable_stem(&b).unwrap();
-        assert_eq!(short_a, short_b);
-        assert!(short_a.ends_with("-d8d1b584"), "{short_a}");
-
-        let long_a = readable_stem_long(&a).unwrap();
-        let long_b = readable_stem_long(&b).unwrap();
-        assert_ne!(long_a, long_b);
-        assert!(long_a.starts_with(&short_a));
-        assert!(long_b.starts_with(&short_b));
-
-        let temp = tempfile::tempdir().unwrap();
-        let dir = OutputDir::prepare(temp.path()).unwrap();
-        let md_checks = vec![(
-            ".md".to_owned(),
-            ExistingKind::Markdown { frontmatter: false },
-        )];
-        let json_checks = vec![(".json".to_owned(), ExistingKind::Json)];
-
-        // Exporting A first takes short8.
-        let stem_a = resolve_readable_stem(
-            &dir,
-            &a,
-            "codex://sess-coll-24891",
-            "codex://sess-coll-24891",
-            &md_checks,
-            false,
-        )
-        .unwrap();
-        assert_eq!(stem_a, short_a);
-        let file_a = dir.directory.join(format!("{stem_a}.md"));
-        fs::write(
-            &file_a,
-            "# Session Dump\n\n- URI: `codex://sess-coll-24891`\n",
-        )
-        .unwrap();
-
-        // Re-exporting A is idempotent on short8.
-        let stem_a_again = resolve_readable_stem(
-            &dir,
-            &a,
-            "codex://sess-coll-24891",
-            "codex://sess-coll-24891",
-            &md_checks,
-            false,
-        )
-        .unwrap();
-        assert_eq!(stem_a_again, short_a);
-
-        // Exporting colliding B disambiguates deterministically to long32.
-        let stem_b = resolve_readable_stem(
-            &dir,
-            &b,
-            "codex://sess-coll-62922",
-            "codex://sess-coll-62922",
-            &md_checks,
-            false,
-        )
-        .unwrap();
-        assert_eq!(stem_b, long_b);
-
-        // Sticky long32: if long_a already exists and belongs to A, subsequent
-        // single export stays on long_a instead of creating short8.
-        let temp_sticky = tempfile::tempdir().unwrap();
-        let dir_sticky = OutputDir::prepare(temp_sticky.path()).unwrap();
-        fs::write(
-            dir_sticky.directory.join(format!("{long_a}.md")),
-            "# Session Dump\n\n- URI: `codex://sess-coll-24891`\n",
-        )
-        .unwrap();
-        assert_eq!(
-            resolve_readable_stem(
-                &dir_sticky,
-                &a,
-                "codex://sess-coll-24891",
-                "codex://sess-coll-24891",
-                &md_checks,
-                false,
-            )
-            .unwrap(),
-            long_a
-        );
-
-        // Foreign file occupying long_b (e.g. another session exported by
-        // literal ID) must NOT be claimed or overwritten by B.
-        let temp_foreign = tempfile::tempdir().unwrap();
-        let dir_foreign = OutputDir::prepare(temp_foreign.path()).unwrap();
-        fs::write(
-            dir_foreign.directory.join(format!("{long_b}.md")),
-            format!(
-                "---\nuri: \"codex://{long_b}\"\nid: \"{long_b}\"\n---\n\n# Session Dump\n"
-            ),
-        )
-        .unwrap();
-        assert_eq!(
-            resolve_readable_stem(
-                &dir_foreign,
-                &b,
-                "codex://sess-coll-62922",
-                "codex://sess-coll-62922",
-                &md_checks,
-                false,
-            )
-            .unwrap(),
-            short_b
-        );
-        fs::write(
-            dir_foreign.directory.join(format!("{short_b}.md")),
-            "# Session Dump\n\n- URI: `codex://sess-coll-24891`\n",
-        )
-        .unwrap();
-        assert!(
-            resolve_readable_stem(
-                &dir_foreign,
-                &b,
-                "codex://sess-coll-62922",
-                "codex://sess-coll-62922",
-                &md_checks,
-                false,
-            )
-            .is_err()
-        );
-
-        // Lossy >500-char IDs sharing short8 (`378b7d2f`) use long32 for plain
-        // Markdown (no frontmatter), while lossless JSON still uses short8.
-        let long_id_a = format!("ses_{}_43559", "a".repeat(510));
-        let long_id_b = format!("ses_{}_126408", "a".repeat(510));
-        let la = make_session(&long_id_a, "Same Title");
-        let lb = make_session(&long_id_b, "Same Title");
-        assert_eq!(readable_stem(&la).unwrap(), readable_stem(&lb).unwrap());
-        assert_eq!(
-            resolve_readable_stem(
-                &dir_sticky,
-                &la,
-                &format!("opencode://{long_id_a}"),
-                &format!("opencode://{long_id_a}"),
-                &json_checks,
-                false,
-            )
-            .unwrap(),
-            readable_stem(&la).unwrap()
-        );
-        let resolved_la = resolve_readable_stem(
-            &dir_sticky,
-            &la,
-            &format!("opencode://{long_id_a}"),
-            &format!("opencode://{long_id_a}"),
-            &md_checks,
-            false,
-        )
-        .unwrap();
-        let resolved_lb = resolve_readable_stem(
-            &dir_sticky,
-            &lb,
-            &format!("opencode://{long_id_b}"),
-            &format!("opencode://{long_id_b}"),
-            &md_checks,
-            false,
-        )
-        .unwrap();
-        assert_eq!(resolved_la, readable_stem_long(&la).unwrap());
-        assert_eq!(resolved_lb, readable_stem_long(&lb).unwrap());
-        assert_ne!(resolved_la, resolved_lb);
-
-        // ID-less raw log prefix on short8 must NOT claim ownership of another session.
-        assert!(!raw_file_belongs_to_session(
-            b"{\"type\":\"msg\",\"text\":\"hi\"}\n",
-            b"{\"type\":\"msg\",\"text\":\"hi\"}\n{\"type\":\"msg\",\"text\":\"more\"}\n",
-            "sess-b",
-            false,
-        ));
-        assert!(raw_file_belongs_to_session(
-            b"{\"type\":\"msg\",\"text\":\"hi\"}\n",
-            b"{\"type\":\"msg\",\"text\":\"hi\"}\n{\"type\":\"msg\",\"text\":\"more\"}\n",
-            "sess-b",
-            true,
-        ));
     }
 }

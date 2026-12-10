@@ -219,7 +219,7 @@ agent-dump config view
 两个参数均默认关闭（不改变既有导出行为），支持 `export` / URI 模式（整条会话与 `--message` 片段）、`--interactive` 和 `browse`。其中 `--frontmatter` 要求 `--format` 包含 `markdown`，`--readable-names` 要求至少包含一种文件导出格式（均支持与 `print` 组合，如 `--format print,markdown`）。在非导出模式（`mcp`、`list`、`search`、`head`、`read`、`read-prompt`、`collect`、`stats`、`providers`、`reindex`、`config` 及 `--message --json`）以及纯打印或不含 Markdown 的不适用组合下，都会明确报错拒绝。
 
 - **`--frontmatter`**：在导出的 Markdown 文件顶部写入安全 YAML 转义的 frontmatter（`---\n...\n---\n\n`），包含规范化 `uri`（`scheme://<id>`）、`provider`、`id`、`title`（非空时）、UTC ISO 8601 格式的 `created_at` / `updated_at`、已知的 `project` / `working_directory`、`model` 与精确 `message_count`（未知时省略）。`--message` 片段导出还会附带 `locator`、`range`（`"<start>-<end>"`）和 `status`（`"ok"` | `"partial"`）。
-- **`--readable-names`**：生成确定性且无碰撞的文件名 `<YYYY-MM-DD>-<slug>-<short8><后缀>`（基于本地 `created_at` 日期、最长 48 字符的 ASCII 小写标题 slug（为空时回退 `"session"`）以及 `session.id` 的 8 位 SHA-256 十六进制前缀；若两个不同会话发生 `short8` 前缀碰撞，或无 `--frontmatter` 的普通 Markdown 发生超 500 字符 URI 截断，则自动确定性扩展为 32 位 SHA-256 前缀消歧）。保留所有路径安全检查（禁止保留设备名、禁止符号链接、禁止写入 Provider 源目录）。
+- **`--readable-names`**：生成确定性且抗碰撞的文件名 `<YYYY-MM-DD>-<slug>~<hash16><后缀>`（基于本地 `created_at` 日期、最长 48 字符的 ASCII 小写标题 slug（为空时回退 `"session"`）以及 `session.id` 的 16 位（64-bit）SHA-256 十六进制前缀）。`~` 分隔符保证可读文件名与默认按会话 ID 导出的命名空间严格不相交，并保留所有路径安全检查（禁止保留设备名、禁止符号链接、禁止写入 Provider 源目录）。
 
 ```bash
 agent-dump export codex://SESSION_ID --format markdown --frontmatter --readable-names --output ~/Obsidian/AI-Sessions
@@ -415,7 +415,7 @@ deny = ["/path/to/private/project"] # 仅对 collect 生效的排除目录
 | `--format` | 逗号分隔：`json`、`markdown`（`md`）、`raw`、`print` | URI 为 `print`，`export <URI>` / 交互为 `json` |
 | `--output` | 导出根目录、`--emit-prompt` 路径或 `--emit-bundle` 目录 | 配置 `export.output` 或 `./sessions` |
 | `--frontmatter` | 在导出的 Markdown 文件顶部写入 YAML 元数据 frontmatter | 关闭 |
-| `--readable-names` | 使用 `<YYYY-MM-DD>-<slug>-<short8>` 可读导出文件名 | 关闭 |
+| `--readable-names` | 使用 `<YYYY-MM-DD>-<slug>~<hash16>` 可读导出文件名 | 关闭 |
 | `--summary` | 为 URI JSON 导出生成 AI 摘要（需配置且包含 `json`） | 关闭 |
 | `--json` | 向 stdout 输出机器可读 JSON 结构 | 关闭 |
 | `--locate` | 在 `search` 结果中包含消息定位符 | 关闭 |

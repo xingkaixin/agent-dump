@@ -219,7 +219,7 @@ Equivalent `agents://` query URI parameters: `agents://<path>?q=<terms>&provider
 Both flags are opt-in (default off, leaving existing exports unchanged) and work in `export` / URI mode (full sessions and `--message` excerpts), `--interactive`, and `browse`. `--frontmatter` requires `markdown` in `--format`, and `--readable-names` requires at least one file export format (both work alongside `print`, e.g. `--format print,markdown`). Both are rejected with a conflict diagnostic on non-export modes (`mcp`, `list`, `search`, `head`, `read`, `read-prompt`, `collect`, `stats`, `providers`, `reindex`, `config`, and `--message --json`) and on print-only or non-Markdown outputs where they do not apply.
 
 - **`--frontmatter`**: prepends a safely YAML-quoted frontmatter block (`---\n...\n---\n\n`) to exported Markdown files with `uri` (canonical `scheme://<id>`), `provider`, `id`, `title` (if non-empty), `created_at` / `updated_at` (UTC ISO 8601), `project` / `working_directory` (when known), `model` (when known), and `message_count` (exact integer when known). For `--message` Markdown excerpts, it also includes `locator`, `range` (`"<start>-<end>"`), and `status` (`"ok"` | `"partial"`).
-- **`--readable-names`**: writes deterministic, collision-free filenames `<YYYY-MM-DD>-<slug>-<short8><suffix>` using local `created_at` date, an ASCII lowercase title slug (capped at 48 chars, fallback `"session"`), and an 8-char SHA-256 prefix of `session.id` (automatically disambiguated to a 32-char SHA-256 prefix if two distinct sessions share the same `short8` prefix, or when plain Markdown without `--frontmatter` truncates a >500-character URI). All path safety guards (reserved names, no symlinks, outside Provider source directories) still apply.
+- **`--readable-names`**: writes deterministic, collision-resistant filenames `<YYYY-MM-DD>-<slug>~<hash16><suffix>` using local `created_at` date, an ASCII lowercase title slug (capped at 48 chars, fallback `"session"`), and a 16-char (64-bit) SHA-256 prefix of `session.id`. The `~` delimiter keeps readable filenames strictly disjoint from default session-ID exports, and all path safety guards (reserved names, no symlinks, outside Provider source directories) still apply.
 
 ```bash
 agent-dump export codex://SESSION_ID --format markdown --frontmatter --readable-names --output ~/Obsidian/AI-Sessions
@@ -415,7 +415,7 @@ deny = ["/path/to/private/project"] # collect-only directory exclusions
 | `--format` | Comma-separated: `json`, `markdown` (`md`), `raw`, `print` | URI `print`, `export <URI>` / interactive `json` |
 | `--output` | Export base directory, `--emit-prompt` path, or `--emit-bundle` directory | config `export.output` or `./sessions` |
 | `--frontmatter` | Prepend YAML metadata frontmatter to exported Markdown files | off |
-| `--readable-names` | Use `<YYYY-MM-DD>-<slug>-<short8>` export filenames | off |
+| `--readable-names` | Use `<YYYY-MM-DD>-<slug>~<hash16>` export filenames | off |
 | `--summary` | Add AI summary to URI JSON export (requires config and `json` format) | off |
 | `--json` | Machine-readable JSON envelope on stdout | off |
 | `--locate` | Include message locators in `search` results | off |

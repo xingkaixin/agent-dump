@@ -247,13 +247,13 @@ def test_readable_names_deterministic_collision_free_and_interactive(cli):
     json_files = sorted(path.name for path in out_dir.glob("*.json"))
     assert len(md_files) == 2 and len(json_files) == 2
 
-    short_a = hashlib.sha256(id_a.encode()).hexdigest()[:8]
-    short_b = hashlib.sha256(id_b.encode()).hexdigest()[:8]
-    assert short_a != short_b
+    hash_a = hashlib.sha256(id_a.encode()).hexdigest()[:16]
+    hash_b = hashlib.sha256(id_b.encode()).hexdigest()[:16]
+    assert hash_a != hash_b
     for name in md_files:
-        assert re.match(r"^\d{4}-\d{2}-\d{2}-fix-auth-timeout-retry-[0-9a-f]{8}\.md$", name), name
-    assert any(name.endswith(f"-{short_a}.md") for name in md_files)
-    assert any(name.endswith(f"-{short_b}.md") for name in md_files)
+        assert re.match(r"^\d{4}-\d{2}-\d{2}-fix-auth-timeout-retry~[0-9a-f]{16}\.md$", name), name
+    assert any(name.endswith(f"~{hash_a}.md") for name in md_files)
+    assert any(name.endswith(f"~{hash_b}.md") for name in md_files)
 
     # Interactive batch export honors both --frontmatter and --readable-names.
     batch = cli.run(
@@ -273,7 +273,7 @@ def test_readable_names_deterministic_collision_free_and_interactive(cli):
     assert batch.returncode == 0, batch.stdout + batch.stderr
     batch_files = list((cli.root / "batch" / "codex").glob("*.md"))
     assert len(batch_files) == 1
-    assert batch_files[0].name.endswith(f"-{short_a}.md")
+    assert batch_files[0].name.endswith(f"~{hash_a}.md")
     batch_meta, _ = _parse_frontmatter(batch_files[0].read_text(encoding="utf-8"))
     assert batch_meta["uri"] == f"codex://{id_a}"
 
@@ -297,20 +297,20 @@ def test_readable_names_deterministic_collision_free_and_interactive(cli):
     ex_files = list((cli.root / "readable-excerpts" / "codex").glob("*.md"))
     assert len(ex_files) == 1
     assert re.match(
-        rf"^\d{{4}}-\d{{2}}-\d{{2}}-fix-auth-timeout-retry-{short_b}\.messages-1-2\.md$",
+        rf"^\d{{4}}-\d{{2}}-\d{{2}}-fix-auth-timeout-retry~{hash_b}\.messages-1-2\.md$",
         ex_files[0].name,
     ), ex_files[0].name
     assert cli.fixtures.source_manifest(cli.root) == before
 
 
-def test_readable_names_disambiguates_real_short8_prefix_collisions(cli):
-    # Two distinct IDs that share the exact same 8-hex SHA-256 prefix (`d8d1b584`).
+def test_readable_names_handles_short8_collisions_growth_aliases_and_disjoint_namespace(cli):
+    # Two distinct IDs sharing the exact same 8-hex SHA-256 prefix (`d8d1b584`).
     id_a = "sess-coll-24891"
     id_b = "sess-coll-62922"
-    hash_a = hashlib.sha256(id_a.encode()).hexdigest()
-    hash_b = hashlib.sha256(id_b.encode()).hexdigest()
+    hash_a = hashlib.sha256(id_a.encode()).hexdigest()[:16]
+    hash_b = hashlib.sha256(id_b.encode()).hexdigest()[:16]
     assert hash_a[:8] == hash_b[:8] == "d8d1b584"
-    assert hash_a[:32] != hash_b[:32]
+    assert hash_a != hash_b
 
     same_title = "Same Collision Title"
     sessions_dir = cli.source.parent
@@ -324,7 +324,7 @@ def test_readable_names_disambiguates_real_short8_prefix_collisions(cli):
     )
     before = cli.fixtures.source_manifest(cli.root)
 
-    # Sequential single-session exports must NOT overwrite the earlier file.
+    # Sequential single-session exports keep both sessions distinct and idempotent.
     for sid in (id_a, id_b, id_a, id_b):
         res = cli.run(
             "export",
@@ -342,12 +342,12 @@ def test_readable_names_disambiguates_real_short8_prefix_collisions(cli):
     seq_md = sorted(seq_dir.glob("*.md"))
     seq_json = sorted(seq_dir.glob("*.json"))
     assert len(seq_md) == 2 and len(seq_json) == 2
-    assert any(path.name.endswith(f"-{hash_a[:8]}.md") for path in seq_md)
-    assert any(path.name.endswith(f"-{hash_b[:32]}.md") for path in seq_md)
+    assert any(path.name.endswith(f"~{hash_a}.md") for path in seq_md)
+    assert any(path.name.endswith(f"~{hash_b}.md") for path in seq_md)
     seq_ids = {_parse_frontmatter(path.read_text(encoding="utf-8"))[0]["id"] for path in seq_md}
     assert seq_ids == {id_a, id_b}
 
-    # Interactive batch export selecting both colliding sessions must export both cleanly.
+    # Interactive batch export followed by single-session re-export produces exact 2 files.
     batch = cli.run(
         "export",
         "-d",
@@ -363,15 +363,6 @@ def test_readable_names_disambiguates_real_short8_prefix_collisions(cli):
         stdin="1,2\n",
     )
     assert batch.returncode == 0, batch.stdout + batch.stderr
-    batch_md = sorted((cli.root / "batch-coll" / "codex").glob("*.md"))
-    assert len(batch_md) == 2
-    assert any(path.name.endswith(f"-{hash_a[:32]}.md") for path in batch_md)
-    assert any(path.name.endswith(f"-{hash_b[:32]}.md") for path in batch_md)
-    batch_ids = {_parse_frontmatter(path.read_text(encoding="utf-8"))[0]["id"] for path in batch_md}
-    assert batch_ids == {id_a, id_b}
-
-    # Re-exporting one session individually into the batch directory stays on its
-    # existing long32 filename instead of creating an extra short8 duplicate.
     single_after_batch = cli.run(
         "export",
         f"codex://{id_a}",
@@ -383,41 +374,28 @@ def test_readable_names_disambiguates_real_short8_prefix_collisions(cli):
         "batch-coll",
     )
     assert single_after_batch.returncode == 0, single_after_batch.stdout + single_after_batch.stderr
-    batch_md_after = sorted((cli.root / "batch-coll" / "codex").glob("*.md"))
-    assert len(batch_md_after) == 2
-    assert not any(path.name.endswith(f"-{hash_a[:8]}.md") for path in batch_md_after)
+    batch_md = sorted((cli.root / "batch-coll" / "codex").glob("*.md"))
+    assert len(batch_md) == 2
+    assert {_parse_frontmatter(path.read_text(encoding="utf-8"))[0]["id"] for path in batch_md} == {id_a, id_b}
     assert cli.fixtures.source_manifest(cli.root) == before
 
-    # Raw export re-exports cleanly in place as the same Codex session appends messages,
-    # while a colliding session disambiguates to long32 and also re-exports after growth.
+    # Raw/JSON/combined re-exports as a session grows stay on the exact same stem.
     rollout_a = sessions_dir / f"rollout-2026-01-15T12-00-00-{id_a}.jsonl"
-    rollout_b = sessions_dir / f"rollout-2026-01-15T12-00-00-{id_b}.jsonl"
     raw_dir = cli.root / "raw-coll" / "codex"
-    for step in range(3):
+    for step, fmt in enumerate(("raw", "json", "raw,json")):
         if step > 0:
             with rollout_a.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(message("user", f"appended-a-{step}")) + "\n")
-        res = cli.run("export", f"codex://{id_a}", "--format", "raw", "--readable-names", "--output", "raw-coll")
+        res = cli.run("export", f"codex://{id_a}", "--format", fmt, "--readable-names", "--output", "raw-coll")
         assert res.returncode == 0, res.stdout + res.stderr
-        raw_files = sorted(raw_dir.glob("*.raw.jsonl"))
-        assert len(raw_files) == 1
-        assert raw_files[0].name.endswith(f"-{hash_a[:8]}.raw.jsonl")
-    assert "appended-a-2" in (raw_dir / sorted(raw_dir.glob("*.raw.jsonl"))[0].name).read_text(encoding="utf-8")
+    assert len(list(raw_dir.glob("*.raw.jsonl"))) == 1
+    assert len(list(raw_dir.glob("*.json"))) == 1
+    assert next(raw_dir.glob("*.raw.jsonl")).name.endswith(f"~{hash_a}.raw.jsonl")
+    assert next(raw_dir.glob("*.json")).name.endswith(f"~{hash_a}.json")
+    assert "appended-a-2" in next(raw_dir.glob("*.raw.jsonl")).read_text(encoding="utf-8")
 
-    for step in range(2):
-        if step > 0:
-            with rollout_b.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(message("user", f"appended-b-{step}")) + "\n")
-        res = cli.run("export", f"codex://{id_b}", "--format", "raw", "--readable-names", "--output", "raw-coll")
-        assert res.returncode == 0, res.stdout + res.stderr
-    raw_files = sorted(raw_dir.glob("*.raw.jsonl"))
-    assert len(raw_files) == 2
-    assert any(path.name.endswith(f"-{hash_a[:8]}.raw.jsonl") for path in raw_files)
-    long_b_raw = next(path for path in raw_files if path.name.endswith(f"-{hash_b[:32]}.raw.jsonl"))
-    assert "appended-b-1" in long_b_raw.read_text(encoding="utf-8")
-
-    # Long (>500-char) IDs sharing short8 (`378b7d2f`) exported WITHOUT --frontmatter
-    # must not silently overwrite each other even though `- URI:` is truncated by safe_line.
+    # Long (>500-char) IDs sharing short8 (`378b7d2f`) stay distinct without --frontmatter
+    # and use the same ~<hash16> naming rule across Markdown and JSON.
     long_id_a = f"ses_{'a' * 510}_43559"
     long_id_b = f"ses_{'a' * 510}_126408"
     assert hashlib.sha256(long_id_a.encode()).hexdigest()[:8] == hashlib.sha256(long_id_b.encode()).hexdigest()[:8]
@@ -434,35 +412,21 @@ def test_readable_names_disambiguates_real_short8_prefix_collisions(cli):
             "export",
             f"codex://{sid}",
             "--format",
-            "markdown",
+            "json,markdown",
             "--readable-names",
             "--output",
             "long-plain",
         )
         assert res.returncode == 0, res.stdout + res.stderr
     long_md = sorted((cli.root / "long-plain" / "codex").glob("*.md"))
-    assert len(long_md) == 2
+    long_json = sorted((cli.root / "long-plain" / "codex").glob("*.json"))
+    assert len(long_md) == 2 and len(long_json) == 2
+    assert [p.stem for p in long_md] == [p.stem for p in long_json]
     contents = [path.read_text(encoding="utf-8") for path in long_md]
     assert any("long-body-a" in text for text in contents)
     assert any("long-body-b" in text for text in contents)
 
-    # Lossless JSON export of a >500-char ID still uses short8 when uncontested.
-    long_json_res = cli.run(
-        "export",
-        f"codex://{long_id_a}",
-        "--format",
-        "json",
-        "--readable-names",
-        "--output",
-        "long-json",
-    )
-    assert long_json_res.returncode == 0, long_json_res.stdout + long_json_res.stderr
-    long_json_files = sorted((cli.root / "long-json" / "codex").glob("*.json"))
-    assert len(long_json_files) == 1
-    assert long_json_files[0].name.endswith(f"-{hashlib.sha256(long_id_a.encode()).hexdigest()[:8]}.json")
-
-    # Alias URI >500 chars (canonical <=500 chars) exported twice without --frontmatter
-    # must stay idempotent without spawning a duplicate file.
+    # Exporting via >500-char alias URI then canonical URI writes the exact same single file.
     alias_id = f"ses_{'b' * 488}"
     assert len(f"codex://{alias_id}") <= 500
     assert len(f"codex://threads/{alias_id}") > 500
@@ -470,10 +434,10 @@ def test_readable_names_disambiguates_real_short8_prefix_collisions(cli):
         sessions_dir / "rollout-2026-01-15T12-00-00-alias-long.jsonl",
         [header(alias_id), message("user", "Alias Long URI"), message("assistant", "alias-body")],
     )
-    for _ in range(2):
+    for uri in (f"codex://threads/{alias_id}", f"codex://{alias_id}"):
         alias_res = cli.run(
             "export",
-            f"codex://threads/{alias_id}",
+            uri,
             "--format",
             "markdown",
             "--readable-names",
@@ -481,33 +445,31 @@ def test_readable_names_disambiguates_real_short8_prefix_collisions(cli):
             "alias-plain",
         )
         assert alias_res.returncode == 0, alias_res.stdout + alias_res.stderr
-    alias_md = sorted((cli.root / "alias-plain" / "codex").glob("*.md"))
-    assert len(alias_md) == 1
+    assert len(list((cli.root / "alias-plain" / "codex").glob("*.md"))) == 1
 
-    # Pre-existing foreign file whose name matches B's long32 stem (e.g. another
-    # session exported by literal ID) must NEVER be overwritten by B.
-    foreign_dir = cli.root / "foreign-long32" / "codex"
-    foreign_dir.mkdir(parents=True)
-    # Determine exact date prefix from seq-coll's existing long32 filename for id_b.
-    long_b_stem = next(p.stem for p in seq_md if p.name.endswith(f"-{hash_b[:32]}.md"))
-    foreign_file = foreign_dir / f"{long_b_stem}.md"
-    foreign_file.write_text(
-        f'---\nuri: "codex://{long_b_stem}"\nid: "{long_b_stem}"\n---\n\n# Session Dump\n\nforeign-sentinel\n',
-        encoding="utf-8",
+    # Disjoint namespace: a session whose literal ID equals B's readable stem exports
+    # under `~<sha256>` in default mode, so default and readable exports never collide.
+    b_stem = next(p.stem for p in seq_md if p.name.endswith(f"~{hash_b}.md"))
+    write_jsonl(
+        sessions_dir / "rollout-2026-01-15T12-00-00-literal-collision.jsonl",
+        [header(b_stem), message("user", "Foreign literal"), message("assistant", "foreign-sentinel")],
     )
-    res_b_free = cli.run(
+    default_res = cli.run("export", f"codex://{b_stem}", "--format", "markdown", "--output", "disjoint")
+    assert default_res.returncode == 0, default_res.stdout + default_res.stderr
+    readable_res = cli.run(
         "export",
         f"codex://{id_b}",
         "--format",
         "markdown",
-        "--frontmatter",
         "--readable-names",
         "--output",
-        "foreign-long32",
+        "disjoint",
     )
-    assert res_b_free.returncode == 0, res_b_free.stdout + res_b_free.stderr
-    assert "foreign-sentinel" in foreign_file.read_text(encoding="utf-8")
-    assert len(list(foreign_dir.glob("*.md"))) == 2
+    assert readable_res.returncode == 0, readable_res.stdout + readable_res.stderr
+    disjoint_files = sorted((cli.root / "disjoint" / "codex").glob("*.md"))
+    assert len(disjoint_files) == 2
+    assert any("foreign-sentinel" in p.read_text(encoding="utf-8") for p in disjoint_files)
+    assert any("unique-coll-b" in p.read_text(encoding="utf-8") for p in disjoint_files)
 
 
 def test_print_and_markdown_combined_preserves_frontmatter_and_readable_names(cli):
