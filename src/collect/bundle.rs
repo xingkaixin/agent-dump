@@ -112,6 +112,7 @@ pub fn prepare_output_dir(output: &Path) -> crate::Result<PathBuf> {
     Ok(abs)
 }
 
+#[cfg_attr(not(unix), allow(clippy::unnecessary_wraps))]
 fn check_private_dir_mode(path: &Path) -> crate::Result<()> {
     #[cfg(unix)]
     {
