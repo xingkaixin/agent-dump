@@ -257,7 +257,31 @@ fn scope(query: &Query, window: WindowScope, zh: bool) -> String {
             "READER_SCOPE_RANGE"
         }
     };
-    t(key, zh, &values)
+    let mut out = t(key, zh, &values);
+    if let Some(files) = &query.files {
+        out.push_str(" · file=");
+        out.push_str(&render::safe_line(
+            &files.iter().cloned().collect::<Vec<_>>().join(","),
+        ));
+    }
+    if let Some(models) = &query.models {
+        out.push_str(" · model=");
+        out.push_str(&render::safe_line(
+            &models.iter().cloned().collect::<Vec<_>>().join(","),
+        ));
+    }
+    if !query.has.is_empty() {
+        out.push_str(" · has=");
+        out.push_str(
+            &query
+                .has
+                .iter()
+                .map(|flag| flag.as_str())
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+    }
+    out
 }
 
 #[derive(Debug, PartialEq, Eq)]

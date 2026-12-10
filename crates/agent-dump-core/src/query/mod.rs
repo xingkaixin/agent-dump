@@ -30,12 +30,30 @@ impl TimeField {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum HasFlag {
+    Error,
+    Subagent,
+}
+
+impl HasFlag {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Subagent => "subagent",
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Query {
     pub providers: Option<BTreeSet<String>>,
     pub keyword: Option<String>,
     pub path: Option<PathBuf>,
     pub roles: Option<BTreeSet<String>>,
+    pub files: Option<BTreeSet<String>>,
+    pub models: Option<BTreeSet<String>>,
+    pub has: BTreeSet<HasFlag>,
     pub limit: Option<usize>,
     pub mode: Mode,
     pub time_field: TimeField,
@@ -97,6 +115,76 @@ fn roles(raw: &str, zh: bool) -> crate::Result<BTreeSet<String>> {
         return Err(error("QUERY_ERROR_EMPTY_ROLES", zh));
     }
     Ok(roles)
+}
+
+fn files(raw: &str, zh: bool) -> crate::Result<BTreeSet<String>> {
+    let files: BTreeSet<_> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace('\\', "/").to_lowercase())
+        .collect();
+    if files.is_empty() {
+        return Err(error("QUERY_ERROR_EMPTY_FILES", zh));
+    }
+    Ok(files)
+}
+
+fn models(raw: &str, zh: bool) -> crate::Result<BTreeSet<String>> {
+    let models: BTreeSet<_> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    if models.is_empty() {
+        return Err(error("QUERY_ERROR_EMPTY_MODELS", zh));
+    }
+    Ok(models)
+}
+
+fn has_flags(raw: &str, zh: bool) -> crate::Result<BTreeSet<HasFlag>> {
+    let items: Vec<_> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if items.is_empty() {
+        return Err(error("QUERY_ERROR_EMPTY_HAS", zh));
+    }
+    let mut flags = BTreeSet::new();
+    let mut unknown = BTreeSet::new();
+    for item in items {
+        match item.to_lowercase().as_str() {
+            "error" => {
+                flags.insert(HasFlag::Error);
+            }
+            "subagent" => {
+                flags.insert(HasFlag::Subagent);
+            }
+            other => {
+                unknown.insert(other.to_owned());
+            }
+        }
+    }
+    if !unknown.is_empty() {
+        return Err(t(
+            "QUERY_ERROR_UNKNOWN_HAS",
+            zh,
+            &[("value", unknown.into_iter().collect::<Vec<_>>().join(","))],
+        )
+        .into());
+    }
+    Ok(flags)
+}
+
+pub fn matches_any_substring(
+    haystacks: &[String],
+    needles: &BTreeSet<String>,
+) -> bool {
+    haystacks.iter().any(|value| {
+        needles.iter().any(|needle| value.contains(needle.as_str()))
+    })
 }
 
 fn limit(raw: &str, zh: bool) -> crate::Result<usize> {
@@ -206,12 +294,51 @@ fn structured(token: &str) -> bool {
     token.split_once(':').is_some_and(|(key, _)| {
         matches!(
             key.trim().to_lowercase().as_str(),
-            "provider" | "role" | "path" | "cwd" | "limit"
+            "provider"
+                | "role"
+                | "path"
+                | "cwd"
+                | "limit"
+                | "file"
+                | "model"
+                | "has"
         )
     })
 }
 
 impl Query {
+    pub fn has_facets(&self) -> bool {
+        self.files.is_some() || self.models.is_some() || !self.has.is_empty()
+    }
+
+    pub fn requires_error(&self) -> bool {
+        self.has.contains(&HasFlag::Error)
+    }
+
+    pub fn requires_subagent(&self) -> bool {
+        self.has.contains(&HasFlag::Subagent)
+    }
+
+    pub fn matches_facets(&self, facets: &transcript::SessionFacets) -> bool {
+        if self.requires_error() && !facets.has_error {
+            return false;
+        }
+        if self.requires_subagent() && !facets.has_subagent {
+            return false;
+        }
+        if let Some(files) = &self.files
+            && !matches_any_substring(&facets.files, files)
+        {
+            return false;
+        }
+        if let Some(models) = &self.models
+            && !matches_any_substring(&facets.models, models)
+        {
+            return false;
+        }
+        true
+    }
+
     pub fn parse(raw: &str, zh: bool) -> crate::Result<Self> {
         let raw = raw.trim_matches(whitespace);
         if raw.is_empty() {
@@ -235,6 +362,23 @@ impl Query {
                 match key.trim().to_lowercase().as_str() {
                     "provider" => query.providers = Some(providers(value, zh)?),
                     "role" => query.roles = Some(roles(value, zh)?),
+                    "file" => {
+                        let parsed = files(value, zh)?;
+                        query
+                            .files
+                            .get_or_insert_with(BTreeSet::new)
+                            .extend(parsed);
+                    }
+                    "model" => {
+                        let parsed = models(value, zh)?;
+                        query
+                            .models
+                            .get_or_insert_with(BTreeSet::new)
+                            .extend(parsed);
+                    }
+                    "has" => {
+                        query.has.extend(has_flags(value, zh)?);
+                    }
                     "path" | "cwd" => {
                         if query.path.is_some() {
                             return Err(error(
@@ -306,7 +450,17 @@ impl Query {
         let unknown = fields
             .keys()
             .filter(|k| {
-                !matches!(k.as_str(), "q" | "providers" | "roles" | "limit")
+                !matches!(
+                    k.as_str(),
+                    "q" | "providers"
+                        | "roles"
+                        | "limit"
+                        | "file"
+                        | "files"
+                        | "model"
+                        | "models"
+                        | "has"
+                )
             })
             .cloned()
             .collect::<Vec<_>>();
@@ -343,6 +497,33 @@ impl Query {
                 _ => unreachable!(),
             }
         }
+        for name in ["file", "files"] {
+            if let Some(values) = fields.get(name) {
+                for raw in values {
+                    let parsed = files(raw, zh)?;
+                    query
+                        .files
+                        .get_or_insert_with(BTreeSet::new)
+                        .extend(parsed);
+                }
+            }
+        }
+        for name in ["model", "models"] {
+            if let Some(values) = fields.get(name) {
+                for raw in values {
+                    let parsed = models(raw, zh)?;
+                    query
+                        .models
+                        .get_or_insert_with(BTreeSet::new)
+                        .extend(parsed);
+                }
+            }
+        }
+        if let Some(values) = fields.get("has") {
+            for raw in values {
+                query.has.extend(has_flags(raw, zh)?);
+            }
+        }
         Ok(query)
     }
     pub fn includes_path(&self, directory: &str) -> bool {
@@ -358,6 +539,9 @@ impl Query {
             && self.path.is_none()
             && self.providers.is_none()
             && self.roles.is_none()
+            && self.files.is_none()
+            && self.models.is_none()
+            && self.has.is_empty()
             && self.limit.is_none()
             && let Some(keyword) = &self.keyword
         {
@@ -391,6 +575,28 @@ impl Query {
             parts.push(format!(
                 "roles={}",
                 roles.iter().cloned().collect::<Vec<_>>().join(",")
+            ));
+        }
+        if let Some(files) = &self.files {
+            parts.push(format!(
+                "files={}",
+                files.iter().cloned().collect::<Vec<_>>().join(",")
+            ));
+        }
+        if let Some(models) = &self.models {
+            parts.push(format!(
+                "models={}",
+                models.iter().cloned().collect::<Vec<_>>().join(",")
+            ));
+        }
+        if !self.has.is_empty() {
+            parts.push(format!(
+                "has={}",
+                self.has
+                    .iter()
+                    .map(|flag| flag.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",")
             ));
         }
         if let Some(limit) = self.limit {
@@ -427,4 +633,73 @@ fn decode(raw: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&result).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_structured_file_model_and_has_filters() {
+        let query = Query::parse(
+            "panic file:'src\\Main.rs',Cargo.toml file:lib.rs \
+             model:Claude-Sonnet,gpt-5 has:error has:subagent",
+            false,
+        )
+        .unwrap();
+        assert_eq!(query.keyword.as_deref(), Some("panic"));
+        assert_eq!(
+            query.files,
+            Some(BTreeSet::from([
+                "cargo.toml".into(),
+                "lib.rs".into(),
+                "src/main.rs".into(),
+            ]))
+        );
+        assert_eq!(
+            query.models,
+            Some(BTreeSet::from(["claude-sonnet".into(), "gpt-5".into()]))
+        );
+        assert_eq!(
+            query.has,
+            BTreeSet::from([HasFlag::Error, HasFlag::Subagent])
+        );
+        assert!(query.has_facets());
+        let summary = query.summary(false);
+        assert!(summary.contains("files=cargo.toml,lib.rs,src/main.rs"));
+        assert!(summary.contains("models=claude-sonnet,gpt-5"));
+        assert!(summary.contains("has=error,subagent"));
+    }
+
+    #[test]
+    fn from_uri_parses_and_validates_structured_facets() {
+        let query = Query::from_uri(
+            "agents:///project?q=retry&file=src%5Capp.rs&files=Cargo.toml\
+             &model=claude&models=gpt-5&has=error&has=subagent",
+            false,
+        )
+        .unwrap();
+        assert_eq!(query.keyword.as_deref(), Some("retry"));
+        assert_eq!(
+            query.files,
+            Some(BTreeSet::from(["cargo.toml".into(), "src/app.rs".into()]))
+        );
+        assert_eq!(
+            query.models,
+            Some(BTreeSet::from(["claude".into(), "gpt-5".into()]))
+        );
+        assert_eq!(
+            query.has,
+            BTreeSet::from([HasFlag::Error, HasFlag::Subagent])
+        );
+
+        let err = Query::from_uri("agents:///project?has=error,nope", false)
+            .err()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            err,
+            "unknown has filter: nope (expected error or subagent)"
+        );
+    }
 }

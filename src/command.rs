@@ -109,6 +109,7 @@ fn candidates(args: &Args) -> Vec<(Mode, &'static str)> {
             || args.time_field.is_some()
             || args.since.is_some()
             || args.until.is_some()
+            || args.here
             || args.query.as_ref().is_some_and(|s| !s.is_empty()))
     {
         result.push((Mode::List, ""));
@@ -354,6 +355,7 @@ fn stderr_error(args: &Args, mode: Mode, zh: bool) -> Option<String> {
                 args.query.as_ref().is_some_and(|s| !s.is_empty()),
                 "--query",
             ),
+            (args.here, "--here"),
             (args.head, "--head"),
             (args.message.is_some(), "--message"),
             (args.locate, "--locate"),
@@ -391,6 +393,22 @@ fn stderr_error(args: &Args, mode: Mode, zh: bool) -> Option<String> {
                 &[("flag", flag.into()), ("options", conflicts.join(", "))],
             ));
         }
+    }
+    if args.here
+        && !matches!(
+            mode,
+            Mode::List
+                | Mode::Interactive
+                | Mode::Browse
+                | Mode::Stats
+                | Mode::Collect
+        )
+    {
+        return Some(i18n::t(
+            "HERE_MODE_ERROR",
+            zh,
+            &[("mode", mode_label(args, mode, zh))],
+        ));
     }
     if args.cursor.is_some() {
         let conflicts: Vec<_> = [
@@ -547,6 +565,7 @@ fn plan_error(args: &Args, mode: Mode, zh: bool) -> Option<String> {
                 (args.until.is_some(), "--until"),
                 (args.days.is_some(), "--days"),
                 (args.query.is_some(), "--query"),
+                (args.here, "--here"),
                 (query_uri, QUERY_URI),
             ] {
                 if present {
@@ -690,10 +709,19 @@ fn resolve_query(
     mode: Mode,
     zh: bool,
 ) -> std::result::Result<Option<query::Query>, String> {
-    let query_uri = args
+    let raw_query_uri = args
         .uri
         .as_deref()
-        .filter(|uri| uri.starts_with("agents://") && reads_query_uri(mode));
+        .filter(|uri| uri.starts_with("agents://"));
+    if args.here && raw_query_uri.is_some() {
+        return Err(diagnostics::Diagnostic::here_conflict(
+            &i18n::t("DIAG_HERE_WITH_QUERY_URI_DETAIL", zh, &[]),
+            raw_query_uri,
+            zh,
+        )
+        .render(zh));
+    }
+    let query_uri = raw_query_uri.filter(|_| reads_query_uri(mode));
     if query_uri.is_some() && args.query.is_some() {
         return Err(diagnostics::Diagnostic::query_error(
             &i18n::t("DIAG_QUERY_URI_WITH_Q_DETAIL", zh, &[]),
@@ -724,6 +752,26 @@ fn resolve_query(
         )
         .render(zh)
     })?;
+    if args.here {
+        if query.as_ref().is_some_and(|q| q.path.is_some()) {
+            return Err(diagnostics::Diagnostic::here_conflict(
+                &i18n::t("DIAG_HERE_WITH_PATH_DETAIL", zh, &[]),
+                None,
+                zh,
+            )
+            .render(zh));
+        }
+        let current = query::project_path(".").map_err(|error| {
+            diagnostics::Diagnostic::query_error(
+                &error.to_string(),
+                None,
+                false,
+                zh,
+            )
+            .render(zh)
+        })?;
+        query.get_or_insert_with(query::Query::default).path = Some(current);
+    }
     if args.time_field.as_deref() == Some("created") {
         query.get_or_insert_with(query::Query::default).time_field =
             query::TimeField::Created;

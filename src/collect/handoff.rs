@@ -24,13 +24,24 @@ pub fn handoff(
 ) -> crate::Result<String> {
     let now = Timestamp::now();
     let query = operation.query.as_ref().map(|q| {
-        json!({
-            "providers": q.providers,
-            "path": q.path.as_ref().map(|p| path_text(p)),
-            "roles": q.roles,
-            "keyword": q.keyword,
-            "limit": q.limit
-        })
+        let mut map = serde_json::Map::new();
+        map.insert("providers".into(), json!(q.providers));
+        map.insert("path".into(), json!(q.path.as_ref().map(|p| path_text(p))));
+        map.insert("roles".into(), json!(q.roles));
+        map.insert("keyword".into(), json!(q.keyword));
+        map.insert("limit".into(), json!(q.limit));
+        if let Some(files) = &q.files {
+            map.insert("files".into(), json!(files));
+        }
+        if let Some(models) = &q.models {
+            map.insert("models".into(), json!(models));
+        }
+        if !q.has.is_empty() {
+            let flags: Vec<&str> =
+                q.has.iter().map(|flag| flag.as_str()).collect();
+            map.insert("has".into(), json!(flags));
+        }
+        serde_json::Value::Object(map)
     });
     let context = json!({
         "generated_at": now.iso_local(),

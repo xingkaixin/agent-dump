@@ -28,7 +28,9 @@ pub fn select(
     let text =
         TextQuery::new(query.keyword.as_deref().unwrap_or(""), Mode::Terms);
     let mut selection = None;
-    if query.roles.is_none() && !text.literals.is_empty() && !groups.is_empty()
+    if query.roles.is_none()
+        && (!text.literals.is_empty() || query.has_facets())
+        && !groups.is_empty()
     {
         let result = indexed(groups, query, &text, zh, warnings);
         match result {
@@ -82,7 +84,7 @@ pub fn select(
             || query.time_field == crate::query::TimeField::Updated
         {
             time()
-        } else if indexed {
+        } else if indexed && !text.literals.is_empty() {
             a.group
                 .cmp(&b.group)
                 .then_with(|| b.rank.total_cmp(&a.rank))
@@ -139,7 +141,28 @@ fn indexed(
             }
         }
     }
-    let keys = positions.keys().cloned().collect();
+    let mut keys: HashSet<(String, String)> =
+        positions.keys().cloned().collect();
+    if query.has_facets() {
+        keys = index.filter_facets(query, &keys)?;
+        if keys.is_empty() {
+            return Ok(selection);
+        }
+    }
+    if text.literals.is_empty() {
+        for key in keys {
+            if let Some(&(group, session)) = positions.get(&key) {
+                let title = groups[group].sessions[session].title.clone();
+                selection.matches.push(Match {
+                    group,
+                    session,
+                    snippet: title,
+                    rank: 0.0,
+                });
+            }
+        }
+        return Ok(selection);
+    }
     for result in index.search(text, &keys)? {
         if let Some(&(group, session)) =
             positions.get(&(result.provider, result.id))
@@ -169,7 +192,10 @@ fn fallback(
             if !query.includes_path(&session.directory) {
                 continue;
             }
-            if text.literals.is_empty() && query.roles.is_none() {
+            if text.literals.is_empty()
+                && query.roles.is_none()
+                && !query.has_facets()
+            {
                 selection.matches.push(Match {
                     group: g,
                     session: s,
@@ -199,7 +225,9 @@ fn fallback(
                         Ok(())
                     },
                 )
-                .map(|data| evidence(&data, session, query, text));
+                .map(|data| {
+                    evidence(group.info.name, &data, session, query, text)
+                });
             (g, s, result, diagnostics)
         },
         |(g, s, result, diagnostics)| {
@@ -251,11 +279,23 @@ fn fallback(
 }
 
 fn evidence(
+    provider: &str,
     data: &SessionData,
     session: &Session,
     query: &Query,
     text: &TextQuery,
 ) -> Option<(String, f64)> {
+    if query.has_facets() {
+        let facets = crate::query::transcript::SessionFacets::extract(
+            provider, session, data,
+        );
+        if !query.matches_facets(&facets) {
+            return None;
+        }
+    }
+    if query.roles.is_none() && text.literals.is_empty() {
+        return Some((session.title.clone(), 0.0));
+    }
     if let Some(roles) = &query.roles {
         data.messages
             .iter()

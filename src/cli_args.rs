@@ -91,6 +91,8 @@ pub struct Args {
     #[arg(short = 'q', long = "query")]
     pub query: Option<String>,
     #[arg(long)]
+    pub here: bool,
+    #[arg(long)]
     pub no_metadata_summary: bool,
     #[arg(short = 'p', long, default_value_t = 20)]
     pub page_size: i64,
@@ -139,13 +141,14 @@ const SUBCOMMAND_HELP: &[SubcommandHelp] = &[
             ("--until <DATE>", "CLI_UNTIL_HELP"),
             ("--time-field <FIELD>", "CLI_TIME_FIELD_HELP"),
             ("-q, --query <QUERY>", "CLI_QUERY_HELP"),
+            ("--here", "CLI_HERE_HELP"),
             ("--json", "CLI_JSON_HELP"),
             ("--no-metadata-summary", "CLI_NO_METADATA_SUMMARY_HELP"),
         ],
         notes_key: "CLI_SUBCMD_LIST_NOTES",
         examples: &[
             "agent-dump list --since 2026-01-01 --until 2026-01-07 --json",
-            "agent-dump list -q \"provider:codex path:.\"",
+            "agent-dump list --here -q \"provider:codex has:error\"",
         ],
     },
     SubcommandHelp {
@@ -158,6 +161,7 @@ const SUBCOMMAND_HELP: &[SubcommandHelp] = &[
             ("--until <DATE>", "CLI_UNTIL_HELP"),
             ("--time-field <FIELD>", "CLI_TIME_FIELD_HELP"),
             ("-q, --query <QUERY>", "CLI_QUERY_HELP"),
+            ("--here", "CLI_HERE_HELP"),
             ("--locate", "CLI_LOCATE_HELP"),
             ("--json", "CLI_JSON_HELP"),
             ("--no-metadata-summary", "CLI_NO_METADATA_SUMMARY_HELP"),
@@ -165,7 +169,7 @@ const SUBCOMMAND_HELP: &[SubcommandHelp] = &[
         notes_key: "CLI_SUBCMD_SEARCH_NOTES",
         examples: &[
             "agent-dump search \"auth token\" --since 2026-01-01 --until 2026-01-31 --json",
-            "agent-dump search \"panic\" --locate -q \"provider:codex\"",
+            "agent-dump search \"panic\" --locate --here -q \"provider:codex\"",
         ],
     },
     SubcommandHelp {
@@ -178,6 +182,7 @@ const SUBCOMMAND_HELP: &[SubcommandHelp] = &[
             ("--until <DATE>", "CLI_UNTIL_HELP"),
             ("--time-field <FIELD>", "CLI_TIME_FIELD_HELP"),
             ("-q, --query <QUERY>", "CLI_QUERY_HELP"),
+            ("--here", "CLI_HERE_HELP"),
             ("--search <TERMS>", "CLI_SEARCH_HELP"),
             ("--format <FORMAT>", "CLI_FORMAT_HELP"),
             ("--output <DIR>", "CLI_OUTPUT_HELP"),
@@ -186,7 +191,7 @@ const SUBCOMMAND_HELP: &[SubcommandHelp] = &[
         notes_key: "CLI_SUBCMD_BROWSE_NOTES",
         examples: &[
             "agent-dump browse --since 2026-01-01 --until 2026-01-14",
-            "agent-dump browse -q \"provider:claude\" --output ./exports",
+            "agent-dump browse --here -q \"provider:claude\" --output ./exports",
         ],
     },
     SubcommandHelp {
@@ -205,6 +210,7 @@ const SUBCOMMAND_HELP: &[SubcommandHelp] = &[
             ("--until <DATE>", "CLI_UNTIL_HELP"),
             ("--time-field <FIELD>", "CLI_TIME_FIELD_HELP"),
             ("-q, --query <QUERY>", "CLI_QUERY_HELP"),
+            ("--here", "CLI_HERE_HELP"),
             ("--no-metadata-summary", "CLI_NO_METADATA_SUMMARY_HELP"),
         ],
         notes_key: "CLI_SUBCMD_EXPORT_NOTES",
@@ -268,6 +274,7 @@ const SUBCOMMAND_HELP: &[SubcommandHelp] = &[
             ("--until <DATE>", "CLI_UNTIL_HELP"),
             ("--collect-mode <MODE>", "CLI_COLLECT_MODE_HELP"),
             ("-q, --query <QUERY>", "CLI_QUERY_HELP"),
+            ("--here", "CLI_HERE_HELP"),
             ("--save <PATH>", "CLI_SAVE_HELP"),
             ("--dry-run", "CLI_DRY_RUN_HELP"),
             ("--emit-prompt", "CLI_EMIT_PROMPT_HELP"),
@@ -290,6 +297,7 @@ const SUBCOMMAND_HELP: &[SubcommandHelp] = &[
             ("--since <DATE>", "CLI_SINCE_HELP"),
             ("--until <DATE>", "CLI_UNTIL_HELP"),
             ("-q, --query <QUERY>", "CLI_QUERY_HELP"),
+            ("--here", "CLI_HERE_HELP"),
             ("--json", "CLI_JSON_HELP"),
         ],
         notes_key: "CLI_SUBCMD_STATS_NOTES",
@@ -549,6 +557,7 @@ pub fn command(zh: bool) -> clap::Command {
         ("no_metadata_summary", "NO_METADATA_SUMMARY"),
         ("page_size", "PAGE_SIZE"),
         ("query", "QUERY"),
+        ("here", "HERE"),
         ("search", "SEARCH"),
         ("reindex", "REINDEX"),
         ("mcp", "MCP"),
