@@ -1,7 +1,7 @@
 ---
 import heroBgAvif from "../assets/hero-bg.avif?url";
 import heroBgWebp from "../assets/hero-bg.webp?url";
-import { ui, type Locale } from "../lib/i18n";
+import { site, ui, type Locale } from "../lib/i18n";
 import { landing } from "../lib/landing";
 import Icon from "./Icon.astro";
 
@@ -11,7 +11,8 @@ interface Props {
 const { locale } = Astro.props;
 const t = ui[locale];
 const l = landing[locale];
-const quickCmd = "npx @agent-dump/cli list --days 7";
+const cliCmd = "npx @agent-dump/cli browse --days 7";
+const agentCmd = site.skillCommand;
 const hits = l.stage.hitsList;
 const firstHit = hits[0];
 const sources = [
@@ -47,37 +48,92 @@ const titleJoined = locale === "en" ? `${t.heroTitle} ` : t.heroTitle;
       <p class="hero-lede rise" style="animation-delay: 0.08s">
         {t.heroDescription}
       </p>
-      <div class="hero-acts rise" style="animation-delay: 0.16s">
+
+      <div class="hero-quick rise" style="animation-delay: 0.16s" data-hero-quick>
+        <div class="hero-modes" role="tablist" aria-label={l.hero.modeLabel}>
+          <button
+            type="button"
+            role="tab"
+            id="hero-mode-cli"
+            class="hero-mode"
+            aria-selected="true"
+            aria-controls="hero-quick-panel"
+            data-hero-mode="cli"
+            data-hero-cmd={cliCmd}
+            data-install-method="npx"
+          >
+            {l.hero.cliLabel}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            id="hero-mode-agent"
+            class="hero-mode"
+            aria-selected="false"
+            aria-controls="hero-quick-panel"
+            data-hero-mode="agent"
+            data-hero-cmd={agentCmd}
+            data-install-method="agent-skill"
+          >
+            {l.hero.agentLabel}
+          </button>
+        </div>
+
+        <div class="hero-acts">
+          <div
+            id="hero-quick-panel"
+            class="hero-cmd"
+            role="tabpanel"
+            aria-labelledby="hero-mode-cli"
+            data-hero-panel
+          >
+            <span class="hero-cmd-sig" aria-hidden="true">$</span>
+            <code data-hero-cmd-text>{cliCmd}</code>
+            <button
+              type="button"
+              class="hero-cmd-copy"
+              data-quick-copy={cliCmd}
+              data-install-method="npx"
+              data-copy-label={t.copy}
+              data-copied-label={t.copied}
+              aria-label={t.copy}
+            >
+              {t.copy}
+            </button>
+            <span role="status" aria-live="polite" class="sr-only" data-copy-status></span>
+          </div>
+          <a
+            href="#install"
+            class="btn btn-key"
+            data-umami-event="install-cta"
+            data-umami-event-location="hero"
+            data-umami-event-locale={t.htmlLang}
+          >
+            {t.ctaInstall}
+            <Icon name="arrowDown" />
+          </a>
+        </div>
+      </div>
+
+      <p class="hero-companion rise" style="animation-delay: 0.2s">
+        <span>{l.hero.companionLead}</span>
         <a
-          href="#install"
-          class="btn btn-key"
-          data-umami-event="install-cta"
+          href={site.codesesh}
+          target="_blank"
+          rel="noopener"
+          class="hero-companion-link"
+          data-umami-event="outbound-click"
+          data-umami-event-destination="CodeSesh"
           data-umami-event-location="hero"
           data-umami-event-locale={t.htmlLang}
         >
-          {t.ctaInstall}
-          <Icon name="arrowDown" />
+          {l.hero.companionAction}
+          <Icon name="arrowUpRight" small />
         </a>
-        <div class="hero-cmd">
-          <span class="hero-cmd-sig" aria-hidden="true">$</span>
-          <code>{quickCmd}</code>
-          <button
-            type="button"
-            class="hero-cmd-copy"
-            data-quick-copy={quickCmd}
-            data-install-method="npx"
-            data-copy-label={t.copy}
-            data-copied-label={t.copied}
-            aria-label={t.copy}
-          >
-            {t.copy}
-          </button>
-          <span role="status" aria-live="polite" class="sr-only" data-copy-status></span>
-        </div>
-      </div>
+      </p>
     </div>
 
-    <div class="hero-stage rise" style="animation-delay: 0.22s">
+    <div class="hero-stage rise" style="animation-delay: 0.24s">
       <div class="workbench" role="region" aria-label={l.stage.sample} data-hero-workbench>
         <div class="wb-bar">
           <div class="wb-left">
@@ -113,7 +169,12 @@ const titleJoined = locale === "en" ? `${t.heroTitle} ` : t.heroTitle;
                   aria-selected={index === 0 ? "true" : "false"}
                   data-hit-uri={hit.uri}
                   data-hit-loc={hit.loc.replace(" ", "-")}
+                  data-hit-msg-num={String(hit.msgNum)}
+                  data-hit-total={String(hit.totalMessages)}
+                  data-hit-locator={hit.locator}
+                  data-hit-cursor={hit.cursor}
                   data-hit-file={hit.file}
+                  data-hit-excerpt-file={hit.excerptFile}
                   data-hit-user={hit.user}
                   data-hit-assistant={hit.assistant}
                 >
@@ -130,26 +191,120 @@ const titleJoined = locale === "en" ? `${t.heroTitle} ` : t.heroTitle;
           </div>
 
           <div class="wb-output" aria-live="polite">
+            <div class="wb-out-tabs" role="tablist" aria-label={l.stage.output}>
+              <button
+                type="button"
+                role="tab"
+                id="wb-tab-markdown"
+                class="wb-out-tab"
+                aria-selected="true"
+                aria-controls="wb-pane-markdown"
+                data-wb-mode="markdown"
+              >
+                {l.stage.outputModes.markdown}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                id="wb-tab-json"
+                class="wb-out-tab"
+                aria-selected="false"
+                aria-controls="wb-pane-json"
+                data-wb-mode="json"
+              >
+                {l.stage.outputModes.json}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                id="wb-tab-excerpt"
+                class="wb-out-tab"
+                aria-selected="false"
+                aria-controls="wb-pane-excerpt"
+                data-wb-mode="excerpt"
+              >
+                {l.stage.outputModes.excerpt}
+              </button>
+            </div>
+
             <div class="wb-out-head">
-              <span class="tam">export · markdown</span>
+              <span class="tam" data-wb-mode-tag>export · markdown</span>
               <strong data-wb-uri>{firstHit.uri}</strong>
             </div>
-            <div class="wb-out-doc">
-              <div class="wb-out-meta" data-wb-source>
-                source: {firstHit.uri}#{firstHit.loc.replace(" ", "-")}
+
+            <div
+              id="wb-pane-markdown"
+              class="wb-out-pane"
+              role="tabpanel"
+              aria-labelledby="wb-tab-markdown"
+              data-wb-pane="markdown"
+            >
+              <div class="wb-out-doc">
+                <div class="wb-out-meta" data-wb-source>
+                  source: {firstHit.uri}#{firstHit.loc.replace(" ", "-")}
+                </div>
+                <p>
+                  <strong>User:</strong>{" "}
+                  <span data-wb-user>{firstHit.user}</span>
+                </p>
+                <p>
+                  <strong>Assistant:</strong>{" "}
+                  <span data-wb-assistant>{firstHit.assistant}</span>
+                </p>
               </div>
-              <p>
-                <strong>User:</strong>{" "}
-                <span data-wb-user>{firstHit.user}</span>
-              </p>
-              <p>
-                <strong>Assistant:</strong>{" "}
-                <span data-wb-assistant>{firstHit.assistant}</span>
-              </p>
+              <div class="wb-out-foot">
+                <Icon name="check" small />
+                <span>{l.stage.written} <span data-wb-file>{firstHit.file}</span></span>
+              </div>
             </div>
-            <div class="wb-out-foot">
-              <Icon name="check" small />
-              <span>{l.stage.written} <span data-wb-file>{firstHit.file}</span></span>
+
+            <div
+              id="wb-pane-json"
+              class="wb-out-pane"
+              role="tabpanel"
+              aria-labelledby="wb-tab-json"
+              data-wb-pane="json"
+              hidden
+            >
+              <pre class="wb-out-code"><code>{`{\n  `}<span class="tm">"schema_version"</span>: <span class="tam">1</span>{`,\n  `}<span class="tm">"kind"</span>: <span class="tok">"read"</span>{`,\n  `}<span class="tm">"status"</span>: <span class="tok">"ok"</span>{`,\n  `}<span class="tm">"has_more"</span>: <span class="tam">true</span>{`,\n  `}<span class="tm">"data"</span>{`: {\n    `}<span class="tm">"uri"</span>: <span class="tok">"<span data-wb-json-uri>{firstHit.uri}</span>"</span>{`,\n    `}<span class="tm">"total_messages"</span>: <span class="tam" data-wb-json-total>{firstHit.totalMessages}</span>{`,\n    `}<span class="tm">"messages"</span>{`: [ … ],\n    `}<span class="tm">"next_cursor"</span>: <span class="tok">"<span data-wb-json-cursor>{firstHit.cursor}</span>"</span>{`\n  }\n}`}</code></pre>
+              <div class="wb-out-foot">
+                <Icon name="check" small />
+                <span>{l.stage.jsonFooter}</span>
+              </div>
+            </div>
+
+            <div
+              id="wb-pane-excerpt"
+              class="wb-out-pane"
+              role="tabpanel"
+              aria-labelledby="wb-tab-excerpt"
+              data-wb-pane="excerpt"
+              hidden
+            >
+              <div class="wb-out-doc">
+                <div class="wb-out-cite">
+                  <span data-wb-excerpt-source>
+                    source: {firstHit.uri}#{firstHit.loc.replace(" ", "-")}
+                  </span>
+                  <span class="wb-out-locator">
+                    --message <span data-wb-excerpt-locator>{firstHit.locator}</span> --before 1 --after 1
+                  </span>
+                </div>
+                <p>
+                  <span class="wb-out-msg-tag" data-wb-excerpt-m1>msg {firstHit.msgNum}</span>{" "}
+                  <strong>User:</strong>{" "}
+                  <span data-wb-excerpt-user>{firstHit.user}</span>
+                </p>
+                <p>
+                  <span class="wb-out-msg-tag" data-wb-excerpt-m2>msg {firstHit.msgNum + 1}</span>{" "}
+                  <strong>Assistant:</strong>{" "}
+                  <span data-wb-excerpt-assistant>{firstHit.assistant}</span>
+                </p>
+              </div>
+              <div class="wb-out-foot">
+                <Icon name="check" small />
+                <span>{l.stage.excerptFooter} <span data-wb-excerpt-file>{firstHit.excerptFile}</span></span>
+              </div>
             </div>
           </div>
         </div>
@@ -162,60 +317,158 @@ const titleJoined = locale === "en" ? `${t.heroTitle} ` : t.heroTitle;
   import { copyText } from "../lib/clipboard";
   import { trackEvent } from "../lib/analytics";
 
-  for (const btn of document.querySelectorAll<HTMLButtonElement>("[data-quick-copy]")) {
-    let timer = 0;
-    btn.addEventListener("click", async () => {
-      const text = btn.dataset.quickCopy ?? "";
-      const copyLabel = btn.dataset.copyLabel ?? "Copy";
-      const copiedLabel = btn.dataset.copiedLabel ?? "Copied";
-      try {
-        if (!(await copyText(text))) return;
-        btn.textContent = copiedLabel;
-        btn.classList.add("ok");
-        btn.setAttribute("aria-label", copiedLabel);
-        const status = btn.nextElementSibling;
-        if (status?.hasAttribute("data-copy-status")) {
-          status.textContent = copiedLabel;
-        }
-        window.clearTimeout(timer);
-        timer = window.setTimeout(() => {
-          btn.textContent = copyLabel;
-          btn.classList.remove("ok");
-          btn.setAttribute("aria-label", copyLabel);
-          if (status?.hasAttribute("data-copy-status")) {
-            status.textContent = "";
-          }
-        }, 1600);
-        const method = btn.dataset.installMethod;
-        if (method) trackEvent("install-copy", { method, location: "hero" });
-      } catch {
-        /* clipboard unavailable */
-      }
+  function bindTablistArrows(tabs: HTMLButtonElement[]) {
+    tabs.forEach((tab, idx) => {
+      tab.addEventListener("keydown", (event) => {
+        if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
+        event.preventDefault();
+        const delta = event.key === "ArrowRight" ? 1 : -1;
+        const next = tabs[(idx + delta + tabs.length) % tabs.length];
+        next.focus();
+        next.click();
+      });
     });
   }
 
+  for (const quick of document.querySelectorAll<HTMLElement>("[data-hero-quick]")) {
+    const modeTabs = Array.from(quick.querySelectorAll<HTMLButtonElement>("[data-hero-mode]"));
+    const panel = quick.querySelector<HTMLElement>("[data-hero-panel]");
+    const cmdText = quick.querySelector<HTMLElement>("[data-hero-cmd-text]");
+    const copyBtn = quick.querySelector<HTMLButtonElement>("[data-quick-copy]");
+    const status = quick.querySelector<HTMLElement>("[data-copy-status]");
+    let timer = 0;
+
+    const resetCopyState = () => {
+      if (!copyBtn) return;
+      const copyLabel = copyBtn.dataset.copyLabel ?? "Copy";
+      window.clearTimeout(timer);
+      copyBtn.textContent = copyLabel;
+      copyBtn.classList.remove("ok");
+      copyBtn.setAttribute("aria-label", copyLabel);
+      if (status) status.textContent = "";
+    };
+
+    for (const tab of modeTabs) {
+      tab.addEventListener("click", () => {
+        for (const other of modeTabs) {
+          other.setAttribute("aria-selected", String(other === tab));
+        }
+        const cmd = tab.dataset.heroCmd ?? "";
+        const method = tab.dataset.installMethod ?? "";
+        if (panel) panel.setAttribute("aria-labelledby", tab.id);
+        if (cmdText) cmdText.textContent = cmd;
+        if (copyBtn) {
+          copyBtn.dataset.quickCopy = cmd;
+          copyBtn.dataset.installMethod = method;
+          resetCopyState();
+        }
+      });
+    }
+    bindTablistArrows(modeTabs);
+
+    if (copyBtn) {
+      copyBtn.addEventListener("click", async () => {
+        const text = copyBtn.dataset.quickCopy ?? "";
+        const copiedLabel = copyBtn.dataset.copiedLabel ?? "Copied";
+        try {
+          if (!(await copyText(text))) return;
+          copyBtn.textContent = copiedLabel;
+          copyBtn.classList.add("ok");
+          copyBtn.setAttribute("aria-label", copiedLabel);
+          if (status) status.textContent = copiedLabel;
+          window.clearTimeout(timer);
+          timer = window.setTimeout(resetCopyState, 1600);
+          const method = copyBtn.dataset.installMethod;
+          if (method) trackEvent("install-copy", { method, location: "hero" });
+        } catch {
+          /* clipboard unavailable */
+        }
+      });
+    }
+  }
+
   for (const wb of document.querySelectorAll<HTMLElement>("[data-hero-workbench]")) {
-    const tabs = Array.from(wb.querySelectorAll<HTMLButtonElement>("[data-hit-uri]"));
+    const hitTabs = Array.from(wb.querySelectorAll<HTMLButtonElement>("[data-hit-uri]"));
+    const modeTabs = Array.from(wb.querySelectorAll<HTMLButtonElement>("[data-wb-mode]"));
+    const panes = Array.from(wb.querySelectorAll<HTMLElement>("[data-wb-pane]"));
+    const modeTagEl = wb.querySelector<HTMLElement>("[data-wb-mode-tag]");
     const uriEl = wb.querySelector<HTMLElement>("[data-wb-uri]");
     const srcEl = wb.querySelector<HTMLElement>("[data-wb-source]");
     const userEl = wb.querySelector<HTMLElement>("[data-wb-user]");
     const asstEl = wb.querySelector<HTMLElement>("[data-wb-assistant]");
     const fileEl = wb.querySelector<HTMLElement>("[data-wb-file]");
+    const jsonUriEl = wb.querySelector<HTMLElement>("[data-wb-json-uri]");
+    const jsonTotalEl = wb.querySelector<HTMLElement>("[data-wb-json-total]");
+    const jsonCursorEl = wb.querySelector<HTMLElement>("[data-wb-json-cursor]");
+    const excerptSrcEl = wb.querySelector<HTMLElement>("[data-wb-excerpt-source]");
+    const excerptLocEl = wb.querySelector<HTMLElement>("[data-wb-excerpt-locator]");
+    const excerptM1El = wb.querySelector<HTMLElement>("[data-wb-excerpt-m1]");
+    const excerptM2El = wb.querySelector<HTMLElement>("[data-wb-excerpt-m2]");
+    const excerptUserEl = wb.querySelector<HTMLElement>("[data-wb-excerpt-user]");
+    const excerptAsstEl = wb.querySelector<HTMLElement>("[data-wb-excerpt-assistant]");
+    const excerptFileEl = wb.querySelector<HTMLElement>("[data-wb-excerpt-file]");
 
-    for (const tab of tabs) {
+    let activeMode = "markdown";
+    let activeLocator = hitTabs[0]?.dataset.hitLocator ?? "";
+
+    const syncModeTag = () => {
+      if (!modeTagEl) return;
+      if (activeMode === "json") {
+        modeTagEl.textContent = "read --json";
+      } else if (activeMode === "excerpt") {
+        modeTagEl.textContent = `--message ${activeLocator}`;
+      } else {
+        modeTagEl.textContent = "export · markdown";
+      }
+    };
+
+    for (const tab of modeTabs) {
       tab.addEventListener("click", () => {
-        for (const other of tabs) {
+        activeMode = tab.dataset.wbMode ?? "markdown";
+        for (const other of modeTabs) {
+          other.setAttribute("aria-selected", String(other === tab));
+        }
+        for (const pane of panes) {
+          pane.hidden = pane.dataset.wbPane !== activeMode;
+        }
+        syncModeTag();
+      });
+    }
+    bindTablistArrows(modeTabs);
+
+    for (const tab of hitTabs) {
+      tab.addEventListener("click", () => {
+        for (const other of hitTabs) {
           const active = other === tab;
           other.classList.toggle("selected", active);
           other.setAttribute("aria-selected", String(active));
         }
         const uri = tab.dataset.hitUri ?? "";
         const loc = tab.dataset.hitLoc ?? "";
+        const msgNum = Number(tab.dataset.hitMsgNum ?? "1");
+        const total = tab.dataset.hitTotal ?? "";
+        const locator = tab.dataset.hitLocator ?? "";
+        const cursor = tab.dataset.hitCursor ?? "";
+        const user = tab.dataset.hitUser ?? "";
+        const assistant = tab.dataset.hitAssistant ?? "";
+        activeLocator = locator;
+
         if (uriEl) uriEl.textContent = uri;
         if (srcEl) srcEl.textContent = `source: ${uri}#${loc}`;
-        if (userEl) userEl.textContent = tab.dataset.hitUser ?? "";
-        if (asstEl) asstEl.textContent = tab.dataset.hitAssistant ?? "";
+        if (userEl) userEl.textContent = user;
+        if (asstEl) asstEl.textContent = assistant;
         if (fileEl) fileEl.textContent = tab.dataset.hitFile ?? "";
+        if (jsonUriEl) jsonUriEl.textContent = uri;
+        if (jsonTotalEl) jsonTotalEl.textContent = total;
+        if (jsonCursorEl) jsonCursorEl.textContent = cursor;
+        if (excerptSrcEl) excerptSrcEl.textContent = `source: ${uri}#${loc}`;
+        if (excerptLocEl) excerptLocEl.textContent = locator;
+        if (excerptM1El) excerptM1El.textContent = `msg ${msgNum}`;
+        if (excerptM2El) excerptM2El.textContent = `msg ${msgNum + 1}`;
+        if (excerptUserEl) excerptUserEl.textContent = user;
+        if (excerptAsstEl) excerptAsstEl.textContent = assistant;
+        if (excerptFileEl) excerptFileEl.textContent = tab.dataset.hitExcerptFile ?? "";
+        syncModeTag();
       });
     }
   }
