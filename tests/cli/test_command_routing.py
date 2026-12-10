@@ -218,6 +218,36 @@ def test_subcommand_help_is_focused_and_localized(
     assert all(absent_opt not in flag for flag in zh_flags), zh_flags
 
 
+@pytest.mark.parametrize(
+    ("subcommand", "has_here"),
+    [
+        ("list", True),
+        ("search", True),
+        ("browse", True),
+        ("export", True),
+        ("collect", True),
+        ("stats", True),
+        ("head", False),
+        ("read", False),
+        ("read-prompt", False),
+        ("providers", False),
+        ("config", False),
+        ("reindex", False),
+        ("shortcut", False),
+    ],
+)
+def test_here_help_presence_by_subcommand(cli: CliFixture, subcommand: str, has_here: bool) -> None:
+    en = cli.run(subcommand, "--help", "--lang", "en")
+    assert en.returncode == 0 and not en.stderr
+    en_flags = _option_flags(en.stdout, "Options:")
+    assert ("--here" in en_flags) is has_here, (subcommand, en_flags)
+
+    zh = cli.run(subcommand, "--help", "--lang", "zh")
+    assert zh.returncode == 0 and not zh.stderr
+    zh_flags = _option_flags(zh.stdout, "选项:")
+    assert ("--here" in zh_flags) is has_here, (subcommand, zh_flags)
+
+
 def test_global_help_is_preserved(cli: CliFixture) -> None:
     result = cli.run("--help", "--lang", "en")
     assert result.returncode == 0 and not result.stderr

@@ -152,6 +152,27 @@ impl Diagnostic {
             ..Self::default()
         }
     }
+    pub fn here_conflict(detail: &str, uri: Option<&str>, zh: bool) -> Self {
+        Self {
+            summary: crate::output::i18n::t(
+                "DIAG_QUERY_COMBINATION_INVALID",
+                zh,
+                &[],
+            ),
+            uri: uri.map(|raw| ParsedUri {
+                raw: raw.into(),
+                scheme: None,
+                id: None,
+            }),
+            details: vec![detail.into()],
+            next_steps: vec![crate::output::i18n::t(
+                "DIAG_STEP_DROP_HERE",
+                zh,
+                &[],
+            )],
+            ..Self::default()
+        }
+    }
     pub fn unexpected(
         error: &(dyn std::error::Error + 'static),
         zh: bool,
