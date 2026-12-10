@@ -15,6 +15,57 @@ const cliCmd = "npx @agent-dump/cli browse --days 7";
 const agentCmd = site.skillCommand;
 const hits = l.stage.hitsList;
 const firstHit = hits[0];
+const providerDirFromUri = (uri: string) => {
+  const [scheme, id = ""] = uri.split("://");
+  const dir = scheme === "claude" ? "claudecode" : scheme;
+  return { dir, id };
+};
+const excerptFileFor = (uri: string, msgNum: number) => {
+  const { dir, id } = providerDirFromUri(uri);
+  return `./excerpts/${dir}/${id}.messages-${msgNum}-${msgNum + 1}.md`;
+};
+const readJsonFor = (hit: (typeof hits)[number]) => {
+  const chars = [...hit.user].length;
+  return JSON.stringify(
+    {
+      schema_version: 1,
+      kind: "read",
+      status: "ok",
+      has_more: false,
+      data: {
+        uri: hit.uri,
+        revision: hit.revision,
+        total_messages: hit.totalMessages,
+        options: {
+          limit: 20,
+          max_chars: 12000,
+          order: "asc",
+          role: "user",
+          keyword: "auth timeout",
+          details: false,
+        },
+        messages: [
+          {
+            position: hit.msgNum,
+            locator: `${hit.revision}:${hit.msgNum}`,
+            role: "user",
+            text: hit.user,
+            start: 0,
+            end: chars,
+            total_chars: chars,
+            truncated: false,
+          },
+        ],
+        next_cursor: null,
+      },
+    },
+    null,
+    2,
+  );
+};
+const firstLocator = `${firstHit.revision}:${firstHit.msgNum}`;
+const firstExcerptFile = excerptFileFor(firstHit.uri, firstHit.msgNum);
+const firstReadJson = readJsonFor(firstHit);
 const sources = [
   { name: "Claude Code", count: "142", active: true },
   { name: "Codex", count: "96", active: true },
@@ -57,6 +108,7 @@ const titleJoined = locale === "en" ? `${t.heroTitle} ` : t.heroTitle;
             id="hero-mode-cli"
             class="hero-mode"
             aria-selected="true"
+            tabindex="0"
             aria-controls="hero-quick-panel"
             data-hero-mode="cli"
             data-hero-cmd={cliCmd}
@@ -70,6 +122,7 @@ const titleJoined = locale === "en" ? `${t.heroTitle} ` : t.heroTitle;
             id="hero-mode-agent"
             class="hero-mode"
             aria-selected="false"
+            tabindex="-1"
             aria-controls="hero-quick-panel"
             data-hero-mode="agent"
             data-hero-cmd={agentCmd}
@@ -158,7 +211,7 @@ const titleJoined = locale === "en" ? `${t.heroTitle} ` : t.heroTitle;
           <div class="wb-shell">
             <div class="wb-cmd">
               <span class="tok" aria-hidden="true">$</span>
-              <span>agent-dump search "auth timeout" --days 30</span>
+              <span>agent-dump search "auth timeout" --locate --days 30</span>
             </div>
             <div class="wb-hits" role="tablist" aria-label={l.stage.sample}>
               {hits.map((hit, index) => (
@@ -167,20 +220,19 @@ const titleJoined = locale === "en" ? `${t.heroTitle} ` : t.heroTitle;
                   role="tab"
                   class:list={["wb-hit", index === 0 && "selected"]}
                   aria-selected={index === 0 ? "true" : "false"}
+                  tabindex={index === 0 ? "0" : "-1"}
                   data-hit-uri={hit.uri}
-                  data-hit-loc={hit.loc.replace(" ", "-")}
                   data-hit-msg-num={String(hit.msgNum)}
                   data-hit-total={String(hit.totalMessages)}
-                  data-hit-locator={hit.locator}
-                  data-hit-cursor={hit.cursor}
+                  data-hit-revision={hit.revision}
                   data-hit-file={hit.file}
-                  data-hit-excerpt-file={hit.excerptFile}
+                  data-hit-excerpt-file={excerptFileFor(hit.uri, hit.msgNum)}
                   data-hit-user={hit.user}
                   data-hit-assistant={hit.assistant}
                 >
                   <span class="wb-hit-uri">
                     <span>{hit.uri}</span>
-                    <span class="wb-hit-meta">{hit.loc} · {hit.age}</span>
+                    <span class="wb-hit-meta">msg {hit.msgNum} · {hit.age}</span>
                   </span>
                   <span class="wb-hit-snip">
                     {hit.lead}<mark>{hit.match}</mark>{hit.tail}
@@ -198,6 +250,7 @@ const titleJoined = locale === "en" ? `${t.heroTitle} ` : t.heroTitle;
                 id="wb-tab-markdown"
                 class="wb-out-tab"
                 aria-selected="true"
+                tabindex="0"
                 aria-controls="wb-pane-markdown"
                 data-wb-mode="markdown"
               >
@@ -209,6 +262,7 @@ const titleJoined = locale === "en" ? `${t.heroTitle} ` : t.heroTitle;
                 id="wb-tab-json"
                 class="wb-out-tab"
                 aria-selected="false"
+                tabindex="-1"
                 aria-controls="wb-pane-json"
                 data-wb-mode="json"
               >
@@ -220,6 +274,7 @@ const titleJoined = locale === "en" ? `${t.heroTitle} ` : t.heroTitle;
                 id="wb-tab-excerpt"
                 class="wb-out-tab"
                 aria-selected="false"
+                tabindex="-1"
                 aria-controls="wb-pane-excerpt"
                 data-wb-mode="excerpt"
               >
@@ -236,12 +291,13 @@ const titleJoined = locale === "en" ? `${t.heroTitle} ` : t.heroTitle;
               id="wb-pane-markdown"
               class="wb-out-pane"
               role="tabpanel"
+              tabindex="0"
               aria-labelledby="wb-tab-markdown"
               data-wb-pane="markdown"
             >
               <div class="wb-out-doc">
                 <div class="wb-out-meta" data-wb-source>
-                  source: {firstHit.uri}#{firstHit.loc.replace(" ", "-")}
+                  source: {firstHit.uri}#msg-{firstHit.msgNum}
                 </div>
                 <p>
                   <strong>User:</strong>{" "}
@@ -262,11 +318,12 @@ const titleJoined = locale === "en" ? `${t.heroTitle} ` : t.heroTitle;
               id="wb-pane-json"
               class="wb-out-pane"
               role="tabpanel"
+              tabindex="0"
               aria-labelledby="wb-tab-json"
               data-wb-pane="json"
               hidden
             >
-              <pre class="wb-out-code"><code>{`{\n  `}<span class="tm">"schema_version"</span>: <span class="tam">1</span>{`,\n  `}<span class="tm">"kind"</span>: <span class="tok">"read"</span>{`,\n  `}<span class="tm">"status"</span>: <span class="tok">"ok"</span>{`,\n  `}<span class="tm">"has_more"</span>: <span class="tam">true</span>{`,\n  `}<span class="tm">"data"</span>{`: {\n    `}<span class="tm">"uri"</span>: <span class="tok">"<span data-wb-json-uri>{firstHit.uri}</span>"</span>{`,\n    `}<span class="tm">"total_messages"</span>: <span class="tam" data-wb-json-total>{firstHit.totalMessages}</span>{`,\n    `}<span class="tm">"messages"</span>{`: [ … ],\n    `}<span class="tm">"next_cursor"</span>: <span class="tok">"<span data-wb-json-cursor>{firstHit.cursor}</span>"</span>{`\n  }\n}`}</code></pre>
+              <pre class="wb-out-code"><code data-wb-json-code>{firstReadJson}</code></pre>
               <div class="wb-out-foot">
                 <Icon name="check" small />
                 <span>{l.stage.jsonFooter}</span>
@@ -277,6 +334,7 @@ const titleJoined = locale === "en" ? `${t.heroTitle} ` : t.heroTitle;
               id="wb-pane-excerpt"
               class="wb-out-pane"
               role="tabpanel"
+              tabindex="0"
               aria-labelledby="wb-tab-excerpt"
               data-wb-pane="excerpt"
               hidden
@@ -284,10 +342,10 @@ const titleJoined = locale === "en" ? `${t.heroTitle} ` : t.heroTitle;
               <div class="wb-out-doc">
                 <div class="wb-out-cite">
                   <span data-wb-excerpt-source>
-                    source: {firstHit.uri}#{firstHit.loc.replace(" ", "-")}
+                    source: {firstHit.uri}#msg-{firstHit.msgNum}
                   </span>
                   <span class="wb-out-locator">
-                    --message <span data-wb-excerpt-locator>{firstHit.locator}</span> --before 1 --after 1
+                    --message <span data-wb-excerpt-locator>{firstLocator}</span> --before 0 --after 1 --format markdown --output ./excerpts
                   </span>
                 </div>
                 <p>
@@ -303,7 +361,7 @@ const titleJoined = locale === "en" ? `${t.heroTitle} ` : t.heroTitle;
               </div>
               <div class="wb-out-foot">
                 <Icon name="check" small />
-                <span>{l.stage.excerptFooter} <span data-wb-excerpt-file>{firstHit.excerptFile}</span></span>
+                <span>{l.stage.excerptFooter} <span data-wb-excerpt-file>{firstExcerptFile}</span></span>
               </div>
             </div>
           </div>
@@ -317,12 +375,14 @@ const titleJoined = locale === "en" ? `${t.heroTitle} ` : t.heroTitle;
   import { copyText } from "../lib/clipboard";
   import { trackEvent } from "../lib/analytics";
 
-  function bindTablistArrows(tabs: HTMLButtonElement[]) {
+  function bindTablistArrows(tabs: HTMLButtonElement[], vertical = false) {
+    const nextKey = vertical ? "ArrowDown" : "ArrowRight";
+    const prevKey = vertical ? "ArrowUp" : "ArrowLeft";
     tabs.forEach((tab, idx) => {
       tab.addEventListener("keydown", (event) => {
-        if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
+        if (event.key !== nextKey && event.key !== prevKey) return;
         event.preventDefault();
-        const delta = event.key === "ArrowRight" ? 1 : -1;
+        const delta = event.key === nextKey ? 1 : -1;
         const next = tabs[(idx + delta + tabs.length) % tabs.length];
         next.focus();
         next.click();
@@ -351,7 +411,9 @@ const titleJoined = locale === "en" ? `${t.heroTitle} ` : t.heroTitle;
     for (const tab of modeTabs) {
       tab.addEventListener("click", () => {
         for (const other of modeTabs) {
-          other.setAttribute("aria-selected", String(other === tab));
+          const active = other === tab;
+          other.setAttribute("aria-selected", String(active));
+          other.tabIndex = active ? 0 : -1;
         }
         const cmd = tab.dataset.heroCmd ?? "";
         const method = tab.dataset.installMethod ?? "";
@@ -397,9 +459,7 @@ const titleJoined = locale === "en" ? `${t.heroTitle} ` : t.heroTitle;
     const userEl = wb.querySelector<HTMLElement>("[data-wb-user]");
     const asstEl = wb.querySelector<HTMLElement>("[data-wb-assistant]");
     const fileEl = wb.querySelector<HTMLElement>("[data-wb-file]");
-    const jsonUriEl = wb.querySelector<HTMLElement>("[data-wb-json-uri]");
-    const jsonTotalEl = wb.querySelector<HTMLElement>("[data-wb-json-total]");
-    const jsonCursorEl = wb.querySelector<HTMLElement>("[data-wb-json-cursor]");
+    const jsonCodeEl = wb.querySelector<HTMLElement>("[data-wb-json-code]");
     const excerptSrcEl = wb.querySelector<HTMLElement>("[data-wb-excerpt-source]");
     const excerptLocEl = wb.querySelector<HTMLElement>("[data-wb-excerpt-locator]");
     const excerptM1El = wb.querySelector<HTMLElement>("[data-wb-excerpt-m1]");
@@ -409,14 +469,19 @@ const titleJoined = locale === "en" ? `${t.heroTitle} ` : t.heroTitle;
     const excerptFileEl = wb.querySelector<HTMLElement>("[data-wb-excerpt-file]");
 
     let activeMode = "markdown";
-    let activeLocator = hitTabs[0]?.dataset.hitLocator ?? "";
+    let activeLocator = hitTabs[0]
+      ? `${hitTabs[0].dataset.hitRevision ?? ""}:${hitTabs[0].dataset.hitMsgNum ?? "1"}`
+      : "";
 
     const syncModeTag = () => {
       if (!modeTagEl) return;
       if (activeMode === "json") {
         modeTagEl.textContent = "read --json";
       } else if (activeMode === "excerpt") {
-        modeTagEl.textContent = `--message ${activeLocator}`;
+        const shortLoc = activeLocator.length > 16
+          ? `${activeLocator.slice(0, 8)}…:${activeLocator.split(":")[1] ?? ""}`
+          : activeLocator;
+        modeTagEl.textContent = `--message ${shortLoc}`;
       } else {
         modeTagEl.textContent = "export · markdown";
       }
@@ -426,7 +491,9 @@ const titleJoined = locale === "en" ? `${t.heroTitle} ` : t.heroTitle;
       tab.addEventListener("click", () => {
         activeMode = tab.dataset.wbMode ?? "markdown";
         for (const other of modeTabs) {
-          other.setAttribute("aria-selected", String(other === tab));
+          const active = other === tab;
+          other.setAttribute("aria-selected", String(active));
+          other.tabIndex = active ? 0 : -1;
         }
         for (const pane of panes) {
           pane.hidden = pane.dataset.wbPane !== activeMode;
@@ -442,26 +509,62 @@ const titleJoined = locale === "en" ? `${t.heroTitle} ` : t.heroTitle;
           const active = other === tab;
           other.classList.toggle("selected", active);
           other.setAttribute("aria-selected", String(active));
+          other.tabIndex = active ? 0 : -1;
         }
         const uri = tab.dataset.hitUri ?? "";
-        const loc = tab.dataset.hitLoc ?? "";
         const msgNum = Number(tab.dataset.hitMsgNum ?? "1");
-        const total = tab.dataset.hitTotal ?? "";
-        const locator = tab.dataset.hitLocator ?? "";
-        const cursor = tab.dataset.hitCursor ?? "";
+        const total = Number(tab.dataset.hitTotal ?? "0");
+        const revision = tab.dataset.hitRevision ?? "";
+        const locator = `${revision}:${msgNum}`;
         const user = tab.dataset.hitUser ?? "";
         const assistant = tab.dataset.hitAssistant ?? "";
+        const chars = [...user].length;
         activeLocator = locator;
 
         if (uriEl) uriEl.textContent = uri;
-        if (srcEl) srcEl.textContent = `source: ${uri}#${loc}`;
+        if (srcEl) srcEl.textContent = `source: ${uri}#msg-${msgNum}`;
         if (userEl) userEl.textContent = user;
         if (asstEl) asstEl.textContent = assistant;
         if (fileEl) fileEl.textContent = tab.dataset.hitFile ?? "";
-        if (jsonUriEl) jsonUriEl.textContent = uri;
-        if (jsonTotalEl) jsonTotalEl.textContent = total;
-        if (jsonCursorEl) jsonCursorEl.textContent = cursor;
-        if (excerptSrcEl) excerptSrcEl.textContent = `source: ${uri}#${loc}`;
+        if (jsonCodeEl) {
+          jsonCodeEl.textContent = JSON.stringify(
+            {
+              schema_version: 1,
+              kind: "read",
+              status: "ok",
+              has_more: false,
+              data: {
+                uri,
+                revision,
+                total_messages: total,
+                options: {
+                  limit: 20,
+                  max_chars: 12000,
+                  order: "asc",
+                  role: "user",
+                  keyword: "auth timeout",
+                  details: false,
+                },
+                messages: [
+                  {
+                    position: msgNum,
+                    locator,
+                    role: "user",
+                    text: user,
+                    start: 0,
+                    end: chars,
+                    total_chars: chars,
+                    truncated: false,
+                  },
+                ],
+                next_cursor: null,
+              },
+            },
+            null,
+            2,
+          );
+        }
+        if (excerptSrcEl) excerptSrcEl.textContent = `source: ${uri}#msg-${msgNum}`;
         if (excerptLocEl) excerptLocEl.textContent = locator;
         if (excerptM1El) excerptM1El.textContent = `msg ${msgNum}`;
         if (excerptM2El) excerptM2El.textContent = `msg ${msgNum + 1}`;
@@ -471,5 +574,6 @@ const titleJoined = locale === "en" ? `${t.heroTitle} ` : t.heroTitle;
         syncModeTag();
       });
     }
+    bindTablistArrows(hitTabs, true);
   }
 </script>

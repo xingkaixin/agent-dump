@@ -88,17 +88,43 @@ for (const locale of locales) {
     await wb.getByRole("tab", { name: "JSON", exact: true }).click();
     const jsonPane = wb.locator('[data-wb-pane="json"]');
     await expect(jsonPane).toBeVisible();
-    await expect(jsonPane).toContainText('"schema_version": 1');
-    await expect(jsonPane).toContainText('"status": "ok"');
-    await expect(jsonPane).toContainText('"has_more": true');
-    await expect(jsonPane).toContainText('"next_cursor"');
-    await expect(jsonPane).toContainText("claude://7f3c91");
+    const parsedJson = JSON.parse(
+      (await jsonPane.locator("[data-wb-json-code]").textContent()) ?? "",
+    );
+    expect(parsedJson).toMatchObject({
+      schema_version: 1,
+      kind: "read",
+      status: "ok",
+      has_more: false,
+      data: {
+        uri: "claude://7f3c91",
+        total_messages: 26,
+        next_cursor: null,
+      },
+    });
+    expect(parsedJson.data.revision).toMatch(/^[0-9a-f]{64}$/);
+    expect(parsedJson.data.options).toMatchObject({
+      order: "asc",
+      role: "user",
+      keyword: "auth timeout",
+    });
+    expect(parsedJson.data.messages[0]).toMatchObject({
+      position: 14,
+      locator: `${parsedJson.data.revision}:14`,
+      role: "user",
+      truncated: false,
+    });
 
     await wb.getByRole("tab", { name: locale.excerptTabLabel, exact: true }).click();
     const excerptPane = wb.locator('[data-wb-pane="excerpt"]');
     await expect(excerptPane).toBeVisible();
     await expect(excerptPane).toContainText("source: claude://7f3c91#msg-14");
-    await expect(excerptPane).toContainText("--message rev2:14");
+    await expect(excerptPane).toContainText(
+      `--message ${parsedJson.data.revision}:14 --before 0 --after 1 --format markdown --output ./excerpts`,
+    );
+    await expect(excerptPane).toContainText(
+      "./excerpts/claudecode/7f3c91.messages-14-15.md",
+    );
 
     const install = page.locator("#install");
     for (const [label, command] of [

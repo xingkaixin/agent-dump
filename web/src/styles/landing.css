@@ -488,7 +488,8 @@
   border: 1px solid var(--t-line);
   font: 12px/1.65 var(--mono);
   color: var(--t-fg);
-  overflow-x: auto;
+  max-height: 240px;
+  overflow: auto;
   white-space: pre;
 }
 .wb-out-cite {

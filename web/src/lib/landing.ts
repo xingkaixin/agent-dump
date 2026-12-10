@@ -30,17 +30,14 @@ export type LandingCopy = {
     excerptFooter: string;
     hitsList: {
       uri: string;
-      loc: string;
       msgNum: number;
       totalMessages: number;
-      locator: string;
-      cursor: string;
+      revision: string;
       age: string;
       lead: string;
       match: string;
       tail: string;
       file: string;
-      excerptFile: string;
       user: string;
       assistant: string;
     }[];
@@ -139,49 +136,43 @@ export const landing: Record<Locale, LandingCopy> = {
       hitsList: [
         {
           uri: "codex://019a7c2e",
-          loc: "msg 3",
           msgNum: 3,
           totalMessages: 38,
-          locator: "rev1:3",
-          cursor: "r1.7b2275…",
+          revision:
+            "4a8f1c2e9b0d7a6f3e5c1b8a4d2f9e0c7b6a5d4e3f2a1c0b9e8d7f6a5c4b3a2e",
           age: "2d ago",
           lead: "Gateway timeout config: hold off on raising ",
           match: "auth timeout",
           tail: ", failures cluster around token refresh.",
           file: "./sessions/codex/019a7c2e.md",
-          excerptFile: "./excerpts/codex-019a7c2e.md",
           user: "Upstream returns 504 now and then. Raise auth timeout from 30s to 60s?",
           assistant: "Not yet. Logs show timeouts cluster around token refresh. Reuse the HTTP pool and trace upstream latency first.",
         },
         {
           uri: "claude://7f3c91",
-          loc: "msg 14",
           msgNum: 14,
           totalMessages: 26,
-          locator: "rev2:14",
-          cursor: "r1.9f4a12…",
+          revision:
+            "8c2e5a91f4d06b3a7e1c9d2f5a8b4e0c6d3f1a9b7c2e4d8f0a1b3c5d7e9f2a4c",
           age: "5d ago",
           lead: "Fix login timeout retry: ",
           match: "auth timeout",
           tail: " triggers backoff after 30s; wire up cancellation context.",
           file: "./sessions/claude/7f3c91.md",
-          excerptFile: "./excerpts/claude-7f3c91.md",
           user: "Login retries pile up when the auth upstream stalls past 30s.",
           assistant: "Pass the request AbortSignal into the retry loop so canceled logins stop immediately after auth timeout.",
         },
         {
           uri: "opencode://5c4b3a",
-          loc: "msg 1",
           msgNum: 1,
           totalMessages: 19,
-          locator: "rev1:1",
-          cursor: "r1.3c8e04…",
+          revision:
+            "2f6b9d1e4a8c3f7b0d5e2a9c6f1b8d4e3a7c5f0b9d2e6a4c8f1b3d5e7a9c0f2b",
           age: "9d ago",
           lead: "Session refresh logic: compare upstream 504 logs against local ",
           match: "auth timeout",
           tail: " thresholds.",
           file: "./sessions/opencode/5c4b3a.md",
-          excerptFile: "./excerpts/opencode-5c4b3a.md",
           user: "Can we check if local auth timeout is shorter than the gateway idle window?",
           assistant: "Yes: client auth timeout is 30s while gateway refresh sits at 45s. Aligning both removes the spurious retries.",
         },
@@ -331,49 +322,43 @@ export const landing: Record<Locale, LandingCopy> = {
       hitsList: [
         {
           uri: "codex://019a7c2e",
-          loc: "msg 3",
           msgNum: 3,
           totalMessages: 38,
-          locator: "rev1:3",
-          cursor: "r1.7b2275…",
+          revision:
+            "4a8f1c2e9b0d7a6f3e5c1b8a4d2f9e0c7b6a5d4e3f2a1c0b9e8d7f6a5c4b3a2e",
           age: "2 天前",
           lead: "网关超时配置梳理：先别提高 ",
           match: "auth timeout",
           tail: "，超时集中在 token 刷新阶段。",
           file: "./sessions/codex/019a7c2e.md",
-          excerptFile: "./excerpts/codex-019a7c2e.md",
           user: "上游偶发 504，auth timeout 要不要从 30s 提到 60s？",
           assistant: "先别改。日志显示超时集中在 token 刷新那一步，优先复用连接池并记录上游延迟。",
         },
         {
           uri: "claude://7f3c91",
-          loc: "msg 14",
           msgNum: 14,
           totalMessages: 26,
-          locator: "rev2:14",
-          cursor: "r1.9f4a12…",
+          revision:
+            "8c2e5a91f4d06b3a7e1c9d2f5a8b4e0c6d3f1a9b7c2e4d8f0a1b3c5d7e9f2a4c",
           age: "5 天前",
           lead: "修复登录超时重试：",
           match: "auth timeout",
           tail: " 在 30s 后触发退避，需补齐取消信号。",
           file: "./sessions/claude/7f3c91.md",
-          excerptFile: "./excerpts/claude-7f3c91.md",
           user: "鉴权上游超过 30s 无响应时，登录重试会一直堆积。",
           assistant: "把请求的取消信号透传进重试循环，触发 auth timeout 后立即终止已取消的登录尝试。",
         },
         {
           uri: "opencode://5c4b3a",
-          loc: "msg 1",
           msgNum: 1,
           totalMessages: 19,
-          locator: "rev1:1",
-          cursor: "r1.3c8e04…",
+          revision:
+            "2f6b9d1e4a8c3f7b0d5e2a9c6f1b8d4e3a7c5f0b9d2e6a4c8f1b3d5e7a9c0f2b",
           age: "9 天前",
           lead: "会话刷新逻辑：对比上游 504 日志与本地 ",
           match: "auth timeout",
           tail: " 阈值。",
           file: "./sessions/opencode/5c4b3a.md",
-          excerptFile: "./excerpts/opencode-5c4b3a.md",
           user: "帮我确认本地 auth timeout 是否比网关空闲窗口更短？",
           assistant: "是的，客户端 auth timeout 为 30s，网关刷新窗口是 45s，对齐阈值后即可消除误重试。",
         },
@@ -519,49 +504,43 @@ export const landing: Record<Locale, LandingCopy> = {
       hitsList: [
         {
           uri: "codex://019a7c2e",
-          loc: "msg 3",
           msgNum: 3,
           totalMessages: 38,
-          locator: "rev1:3",
-          cursor: "r1.7b2275…",
+          revision:
+            "4a8f1c2e9b0d7a6f3e5c1b8a4d2f9e0c7b6a5d4e3f2a1c0b9e8d7f6a5c4b3a2e",
           age: "2 日前",
           lead: "ゲートウェイ設定確認：",
           match: "auth timeout",
           tail: " を上げる前にトークン更新時の遅延を確認。",
           file: "./sessions/codex/019a7c2e.md",
-          excerptFile: "./excerpts/codex-019a7c2e.md",
           user: "上流でときどき 504。auth timeout を 30 秒から 60 秒に上げる？",
           assistant: "まだ変えないで。ログではトークン更新の段階でタイムアウトが集中しています。接続再利用を先に確認しましょう。",
         },
         {
           uri: "claude://7f3c91",
-          loc: "msg 14",
           msgNum: 14,
           totalMessages: 26,
-          locator: "rev2:14",
-          cursor: "r1.9f4a12…",
+          revision:
+            "8c2e5a91f4d06b3a7e1c9d2f5a8b4e0c6d3f1a9b7c2e4d8f0a1b3c5d7e9f2a4c",
           age: "5 日前",
           lead: "ログイン再試行の修正：",
           match: "auth timeout",
           tail: " は 30 秒後にバックオフするため中断信号を伝播。",
           file: "./sessions/claude/7f3c91.md",
-          excerptFile: "./excerpts/claude-7f3c91.md",
           user: "認証の上流が 30 秒止まるとログイン再試行が積み上がります。",
           assistant: "再試行ループに中断シグナルを渡し、auth timeout 後にキャンセル済み要求を即座に止めます。",
         },
         {
           uri: "opencode://5c4b3a",
-          loc: "msg 1",
           msgNum: 1,
           totalMessages: 19,
-          locator: "rev1:1",
-          cursor: "r1.3c8e04…",
+          revision:
+            "2f6b9d1e4a8c3f7b0d5e2a9c6f1b8d4e3a7c5f0b9d2e6a4c8f1b3d5e7a9c0f2b",
           age: "9 日前",
           lead: "セッション更新ロジック：504 ログとローカルの ",
           match: "auth timeout",
           tail: " 閾値を比較。",
           file: "./sessions/opencode/5c4b3a.md",
-          excerptFile: "./excerpts/opencode-5c4b3a.md",
           user: "ローカルの auth timeout がゲートウェイの待機時間より短いか確認できますか？",
           assistant: "はい。クライアントは 30 秒、ゲートウェイ更新は 45 秒でした。揃えると不要な再試行が消えます。",
         },
