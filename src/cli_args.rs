@@ -68,6 +68,8 @@ pub struct Args {
     pub dry_run: bool,
     #[arg(long)]
     pub emit_prompt: bool,
+    #[arg(long)]
+    pub emit_bundle: bool,
     #[arg(long, value_name = "FILE")]
     pub verify_manifest: Option<PathBuf>,
     #[arg(long)]
@@ -271,6 +273,7 @@ const SUBCOMMAND_HELP: &[SubcommandHelp] = &[
             ("--save <PATH>", "CLI_SAVE_HELP"),
             ("--dry-run", "CLI_DRY_RUN_HELP"),
             ("--emit-prompt", "CLI_EMIT_PROMPT_HELP"),
+            ("--emit-bundle", "CLI_EMIT_BUNDLE_HELP"),
             ("--output <PATH>", "CLI_OUTPUT_HELP"),
             ("--verify-manifest <FILE>", "CLI_VERIFY_MANIFEST_HELP"),
             ("--json", "CLI_JSON_HELP"),
@@ -278,6 +281,7 @@ const SUBCOMMAND_HELP: &[SubcommandHelp] = &[
         notes_key: "CLI_SUBCMD_COLLECT_NOTES",
         examples: &[
             "agent-dump collect --since 2026-01-01 --until 2026-01-07 --dry-run",
+            "agent-dump collect --since 2026-01-01 --emit-bundle --output ./bundle --save ./report.md",
             "agent-dump collect --since 2026-01-01 --emit-prompt --output ./prompt.txt",
         ],
     },
@@ -521,6 +525,7 @@ pub fn command(zh: bool) -> clap::Command {
         ("collect_mode", "COLLECT_MODE"),
         ("dry_run", "DRY_RUN"),
         ("emit_prompt", "EMIT_PROMPT"),
+        ("emit_bundle", "EMIT_BUNDLE"),
         ("verify_manifest", "VERIFY_MANIFEST"),
         ("stats", "STATS"),
         ("providers", "PROVIDERS"),

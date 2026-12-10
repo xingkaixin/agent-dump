@@ -1,5 +1,7 @@
+use crate::collect::bundle;
 use crate::collect::log::Logger;
 use crate::collect::model::{Action, Entry, Group, Mode, Operation};
+use crate::collect::sessions::ExtractMode;
 use agent_dump_core::config::{
     AiConfig, CollectConfig, Config, collect_ai_error, validate_ai,
 };
@@ -189,7 +191,9 @@ pub fn run(
     out: &mut impl Write,
     warnings: &mut impl Write,
 ) -> crate::Result<bool> {
-    let emit = matches!(operation.action, Action::EmitPrompt);
+    let emit_prompt = matches!(operation.action, Action::EmitPrompt);
+    let emit_bundle = matches!(operation.action, Action::EmitBundle);
+    let emit = emit_prompt || emit_bundle;
     let (since, until) = match crate::date_input::collect_range(
         operation.since.as_deref(),
         operation.until.as_deref(),
@@ -207,7 +211,7 @@ pub fn run(
     };
     let collect = config.collect();
     let prompt_target = match operation.output.as_deref() {
-        Some(output) if emit => {
+        Some(output) if emit_prompt => {
             match prepare_prompt_output(output, since, until) {
                 Ok(abs) => Some((output, abs)),
                 Err(error) => {
@@ -215,6 +219,16 @@ pub fn run(
                 }
             }
         }
+        _ => None,
+    };
+    let bundle_target = match operation.output.as_deref() {
+        Some(output) if emit_bundle => match bundle::prepare_output_dir(output)
+        {
+            Ok(abs) => Some((output, abs)),
+            Err(error) => {
+                return fail_prompt_write(&error, emit, zh, out, warnings);
+            }
+        },
         _ => None,
     };
     progress(
@@ -240,12 +254,17 @@ pub fn run(
     } else {
         None
     };
+    let extract_mode = match operation.action {
+        Action::EmitPrompt => ExtractMode::Presence,
+        Action::EmitBundle => ExtractMode::Bundle,
+        Action::DryRun | Action::Execute => ExtractMode::Chunks,
+    };
     let (mut entries, read_failed) =
         match crate::collect::sessions::read_entries(
             &scan,
             &positions,
             &(since..=until),
-            !emit,
+            extract_mode,
             zh,
             warnings,
             logger.as_ref(),
@@ -282,12 +301,40 @@ pub fn run(
             out,
             warnings,
         )?;
-        return Ok(read_failed.is_empty()
+        let ok = read_failed.is_empty()
             && query_failures == 0
-            && scan.failed_providers.is_empty());
+            && scan.failed_providers.is_empty();
+        if emit_bundle && operation.json && ok {
+            let report_path =
+                path_text(&project_path(&path_text(&output_path))?);
+            serde_json::to_writer(
+                &mut *out,
+                &json!({
+                    "schema_version": 1,
+                    "kind": "collect_bundle",
+                    "status": "ok",
+                    "data": {
+                        "bundle_dir": serde_json::Value::Null,
+                        "manifest_path": serde_json::Value::Null,
+                        "instructions_path": serde_json::Value::Null,
+                        "report_path": report_path,
+                        "mode": operation.mode.name(),
+                        "since": since.to_string(),
+                        "until": until.to_string(),
+                        "session_count": 0,
+                        "unit_count": 0,
+                        "discovery_failed_count": 0,
+                        "query_read_failed_count": 0,
+                        "date_read_failed_count": 0
+                    }
+                }),
+            )?;
+            writeln!(out)?;
+        }
+        return Ok(ok);
     }
     retain_eligible(operation, &scan, &mut positions, &mut entries);
-    if emit {
+    if emit_prompt {
         let prompt = crate::collect::handoff::handoff(
             operation,
             &scan,
@@ -322,6 +369,71 @@ pub fn run(
             )?;
         } else {
             writeln!(out, "{prompt}")?;
+        }
+        return Ok(true);
+    }
+    if emit_bundle {
+        let (raw_dir, abs_dir) = bundle_target
+            .expect("bundle target is required and validated before collect");
+        let summary = match bundle::write_bundle(
+            operation,
+            &scan,
+            &entries,
+            since,
+            until,
+            &bundle::Target {
+                raw_dir,
+                abs_dir: &abs_dir,
+                report_path: &output_path,
+            },
+            &crate::collect::handoff::Gaps {
+                query_failures,
+                read_failed: &read_failed,
+            },
+        ) {
+            Ok(summary) => summary,
+            Err(error) => {
+                return fail_prompt_write(&error, emit, zh, out, warnings);
+            }
+        };
+        if operation.json {
+            serde_json::to_writer(
+                &mut *out,
+                &json!({
+                    "schema_version": 1,
+                    "kind": "collect_bundle",
+                    "status": summary.status,
+                    "data": {
+                        "bundle_dir": path_text(&summary.bundle_dir),
+                        "manifest_path": path_text(&summary.manifest_path),
+                        "instructions_path": path_text(&summary.instructions_path),
+                        "report_path": summary.report_path,
+                        "mode": operation.mode.name(),
+                        "since": since.to_string(),
+                        "until": until.to_string(),
+                        "session_count": summary.session_count,
+                        "unit_count": summary.unit_count,
+                        "discovery_failed_count": summary.discovery_failed_count,
+                        "query_read_failed_count": summary.query_read_failed_count,
+                        "date_read_failed_count": summary.date_read_failed_count
+                    }
+                }),
+            )?;
+            writeln!(out)?;
+        } else {
+            writeln!(
+                out,
+                "{}",
+                terminal(
+                    "COLLECT_BUNDLE_SAVED",
+                    zh,
+                    &[
+                        ("path", path_text(&summary.bundle_dir)),
+                        ("sessions", summary.session_count.to_string()),
+                        ("units", summary.unit_count.to_string()),
+                    ],
+                )
+            )?;
         }
         return Ok(true);
     }
@@ -454,7 +566,8 @@ fn load_config(
     out: &mut impl Write,
     warnings: &mut impl Write,
 ) -> crate::Result<Option<(Config, Option<AiConfig>)>> {
-    let emit = matches!(operation.action, Action::EmitPrompt);
+    let emit =
+        matches!(operation.action, Action::EmitPrompt | Action::EmitBundle);
     let config = match Config::load().and_then(|config| {
         config.validate_collect()?;
         Ok(config)
@@ -508,7 +621,8 @@ fn discover(
             .as_ref()
             .is_none_or(|q| q.providers.is_none())
     {
-        let emit = matches!(operation.action, Action::EmitPrompt);
+        let emit =
+            matches!(operation.action, Action::EmitPrompt | Action::EmitBundle);
         report(&t("NO_AGENTS_FOUND", zh, &[]), emit, out, warnings)?;
         return Ok(None);
     }

@@ -126,6 +126,7 @@ pub fn run(args: Args, out: &mut impl Write) -> Result<bool> {
     let zh = chinese(args.lang.as_deref());
     let mut plan_stderr = io::stderr();
     let plan_out: &mut dyn Write = if args.emit_prompt
+        || args.emit_bundle
         || args.json
         || args.read
         || args.read_prompt
@@ -227,6 +228,8 @@ fn mode_label(args: &Args, mode: Mode, zh: bool) -> String {
         Mode::Collect => {
             if args.emit_prompt {
                 "--collect --emit-prompt"
+            } else if args.emit_bundle {
+                "--collect --emit-bundle"
             } else if args.dry_run {
                 "--collect --dry-run"
             } else if args.verify_manifest.is_some() {
@@ -361,6 +364,7 @@ fn stderr_error(args: &Args, mode: Mode, zh: bool) -> Option<String> {
             (args.format.is_some(), "--format"),
             (args.output.is_some(), "--output"),
             (args.emit_prompt, "--emit-prompt"),
+            (args.emit_bundle, "--emit-bundle"),
             (args.dry_run, "--dry-run"),
             (args.verify_manifest.is_some(), "--verify-manifest"),
             (args.read_prompt && args.since.is_some(), "--since"),
@@ -435,7 +439,8 @@ fn stderr_error(args: &Args, mode: Mode, zh: bool) -> Option<String> {
         && !matches!(mode, Mode::List | Mode::Stats | Mode::Providers)
         && !(mode == Mode::Uri
             && (args.message.is_some() || args.read || args.head))
-        && !(mode == Mode::Collect && args.verify_manifest.is_some())
+        && !(mode == Mode::Collect
+            && (args.verify_manifest.is_some() || args.emit_bundle))
     {
         return Some(if mode == Mode::Help {
             i18n::t("JSON_MODE_ERROR", zh, &[])
@@ -512,6 +517,9 @@ fn plan_error(args: &Args, mode: Mode, zh: bool) -> Option<String> {
     if args.emit_prompt && mode != Mode::Collect {
         return Some(i18n::t("EMIT_PROMPT_REQUIRES_COLLECT", zh, &[]));
     }
+    if args.emit_bundle && mode != Mode::Collect {
+        return Some(i18n::t("EMIT_BUNDLE_REQUIRES_COLLECT", zh, &[]));
+    }
     if args.verify_manifest.is_some() && mode != Mode::Collect {
         return Some(i18n::t("VERIFY_MANIFEST_REQUIRES_COLLECT", zh, &[]));
     }
@@ -540,6 +548,7 @@ fn plan_error(args: &Args, mode: Mode, zh: bool) -> Option<String> {
             let mut conflicts = Vec::new();
             for (present, label) in [
                 (args.emit_prompt, "--emit-prompt"),
+                (args.emit_bundle, "--emit-bundle"),
                 (args.dry_run, "--dry-run"),
                 (args.output.is_some(), "--output"),
                 (args.save.is_some(), "--save"),
@@ -566,7 +575,28 @@ fn plan_error(args: &Args, mode: Mode, zh: bool) -> Option<String> {
                 ));
             }
         }
-        if args.output.is_some() && !args.emit_prompt {
+        if args.emit_bundle && (args.emit_prompt || args.dry_run) {
+            let conflicts: Vec<_> = [
+                (args.emit_prompt, "--emit-prompt"),
+                (args.dry_run, "--dry-run"),
+            ]
+            .into_iter()
+            .filter_map(|(present, label)| present.then_some(label))
+            .collect();
+            return Some(i18n::t(
+                "COLLECT_EMIT_BUNDLE_CONFLICT",
+                zh,
+                &[("options", conflicts.join(", "))],
+            ));
+        }
+        if args.emit_bundle && args.output.is_none() {
+            return Some(i18n::t(
+                "COLLECT_EMIT_BUNDLE_REQUIRES_OUTPUT",
+                zh,
+                &[],
+            ));
+        }
+        if args.output.is_some() && !args.emit_prompt && !args.emit_bundle {
             return Some(i18n::t(
                 "COLLECT_OUTPUT_REQUIRES_EMIT_PROMPT",
                 zh,
@@ -778,11 +808,14 @@ fn dispatch(
                     mode: args.collect_mode,
                     action: if args.emit_prompt {
                         collect_model::Action::EmitPrompt
+                    } else if args.emit_bundle {
+                        collect_model::Action::EmitBundle
                     } else if args.dry_run {
                         collect_model::Action::DryRun
                     } else {
                         collect_model::Action::Execute
                     },
+                    json: args.json,
                     query,
                 },
                 zh,

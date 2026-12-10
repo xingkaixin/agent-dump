@@ -1,6 +1,16 @@
+use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hash = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        let _ = write!(hash, "{byte:02x}");
+    }
+    hash
+}
 
 pub fn sync(file: &fs::File) -> std::io::Result<()> {
     // Match Python's os.fsync; Apple's std::fs::File::sync_all uses F_FULLFSYNC.
@@ -39,7 +49,7 @@ pub fn ensure_directory(path: &Path) -> crate::Result<()> {
     }
 }
 
-pub fn write_text(path: &Path, text: &str) -> crate::Result<()> {
+pub fn write_bytes(path: &Path, bytes: &[u8]) -> crate::Result<()> {
     let directory = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -54,9 +64,7 @@ pub fn write_text(path: &Path, text: &str) -> crate::Result<()> {
         .suffix(".tmp")
         .rand_bytes(8)
         .tempfile_in(directory)?;
-    #[cfg(windows)]
-    let text = &text.replace('\n', "\r\n");
-    temporary.write_all(text.as_bytes())?;
+    temporary.write_all(bytes)?;
     sync(temporary.as_file())?;
     temporary.persist(path).map_err(|error| {
         crate::storage::source_io::Error::rename(
@@ -66,4 +74,10 @@ pub fn write_text(path: &Path, text: &str) -> crate::Result<()> {
         )
     })?;
     Ok(())
+}
+
+pub fn write_text(path: &Path, text: &str) -> crate::Result<()> {
+    #[cfg(windows)]
+    let text = &text.replace('\n', "\r\n");
+    write_bytes(path, text.as_bytes())
 }

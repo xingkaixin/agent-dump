@@ -29,6 +29,7 @@ pub enum Action {
     Execute,
     DryRun,
     EmitPrompt,
+    EmitBundle,
 }
 
 pub struct Operation {
@@ -39,7 +40,15 @@ pub struct Operation {
     pub output: Option<PathBuf>,
     pub mode: Mode,
     pub action: Action,
+    pub json: bool,
     pub query: Option<Query>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BundleMessage {
+    pub position: usize,
+    pub role: String,
+    pub text: String,
 }
 
 #[derive(Clone)]
@@ -67,6 +76,7 @@ pub struct Entry {
     pub session: Session,
     pub provider: &'static ProviderInfo,
     pub chunks: Vec<Vec<Event>>,
+    pub messages: Vec<BundleMessage>,
 }
 impl Entry {
     pub fn uri(&self) -> String {
