@@ -2310,6 +2310,35 @@ fn compact_time(time: &str, tight: bool) -> &str {
     }
 }
 
+fn take_prefix(chars: &[char], max: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0;
+    for &ch in chars {
+        let w = ch.width().unwrap_or(0);
+        if used + w > max {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out
+}
+
+fn take_suffix(chars: &[char], max: usize) -> String {
+    let mut kept = Vec::new();
+    let mut used = 0;
+    for &ch in chars.iter().rev() {
+        let w = ch.width().unwrap_or(0);
+        if used + w > max {
+            break;
+        }
+        kept.push(ch);
+        used += w;
+    }
+    kept.reverse();
+    kept.into_iter().collect()
+}
+
 fn fit_model(model: &str, max: usize) -> String {
     if model.width() <= max {
         return model.to_owned();
@@ -2318,49 +2347,56 @@ fn fit_model(model: &str, max: usize) -> String {
         return "…".repeat(max);
     }
     let chars: Vec<char> = model.chars().collect();
-    let Some(last_digit) = chars.iter().rposition(char::is_ascii_digit) else {
+    let Some(first_digit) = chars.iter().position(char::is_ascii_digit) else {
         return fit(model, max);
     };
-    let through_digits = &chars[..=last_digit];
-    let through_width: usize = through_digits
+    let last_digit = chars
+        .iter()
+        .rposition(char::is_ascii_digit)
+        .unwrap_or(first_digit);
+    let tail_len = chars.len() - last_digit - 1;
+    let through_width: usize = chars[..=last_digit]
         .iter()
         .map(|ch| ch.width().unwrap_or(0))
         .sum();
-    if through_width < max {
-        // Right truncation preserves every digit in the model name (e.g.
-        // `gpt-5.1-codex` -> `gpt-5.1…`), so keep the natural prefix.
+    // If right truncation keeps every digit plus at least two variant chars
+    // (when a post-digit variant exists), prefer the natural prefix.
+    if tail_len > 0 && through_width + tail_len.min(2) < max {
         return fit(model, max);
     }
-    // Right truncation would clip version digits; middle-elide through the
-    // last digit so suffixes like `-4-5` vs `-4-6` stay visible.
+    if first_digit == 0 {
+        return fit(model, max);
+    }
+    let head = &chars[..first_digit];
+    let suffix = &chars[first_digit..];
+    let suffix_width: usize =
+        suffix.iter().map(|ch| ch.width().unwrap_or(0)).sum();
     let keep = max - 1;
-    let tail_budget = keep.div_ceil(2).clamp(3, 4).min(keep);
-    let mut tail_chars = Vec::new();
-    let mut tail_width = 0;
-    for &ch in through_digits.iter().rev() {
-        let w = ch.width().unwrap_or(0);
-        if tail_width + w > tail_budget {
-            break;
-        }
-        tail_chars.push(ch);
-        tail_width += w;
+    if suffix_width <= keep {
+        let mut out = take_prefix(head, keep - suffix_width);
+        out.push('…');
+        out.extend(suffix);
+        return out;
     }
-    tail_chars.reverse();
-    let head_budget = keep.saturating_sub(tail_width);
-    let mut out = String::new();
-    let mut head_width = 0;
-    for &ch in
-        &through_digits[..through_digits.len().saturating_sub(tail_chars.len())]
-    {
-        let w = ch.width().unwrap_or(0);
-        if head_width + w > head_budget {
-            break;
-        }
-        out.push(ch);
-        head_width += w;
+    if tail_len == 0 {
+        return format!("…{}", take_suffix(&chars, keep));
     }
+    if max <= 3 {
+        return format!("…{}", take_prefix(suffix, keep));
+    }
+    // Both family prefix and post-digit variant overflow: anchor on the
+    // version span and variant prefix so siblings stay distinct.
+    let ver_width: usize = chars[first_digit..=last_digit]
+        .iter()
+        .map(|ch| ch.width().unwrap_or(0))
+        .sum();
+    let inner = max - 2;
+    let head_budget = inner.saturating_sub(ver_width + 2).min(2);
+    let suffix_budget = inner.saturating_sub(head_budget);
+    let mut out = take_prefix(head, head_budget);
     out.push('…');
-    out.extend(tail_chars);
+    out.push_str(&take_prefix(suffix, suffix_budget));
+    out.push('…');
     out
 }
 
@@ -3472,6 +3508,32 @@ mod tests {
         assert!(oc.width() <= 16, "{oc:?}");
         assert!(oc.contains("Open"), "{oc:?}");
         assert!(oc.contains("gpt-5.4"), "{oc:?}");
+
+        // 22-col narrow list (avail=18): same-version variants (`flash` vs `pro`)
+        // and same-variant versions (`2.5` vs `2.6`) both remain distinct.
+        let g25f = format_entry_meta(
+            &make("Gemini CLI", "gemini-2.5-flash", "payments-infrastructure"),
+            10,
+            18,
+        );
+        let g25p = format_entry_meta(
+            &make("Gemini CLI", "gemini-2.5-pro", "payments-infrastructure"),
+            10,
+            18,
+        );
+        let g26p = format_entry_meta(
+            &make("Gemini CLI", "gemini-2.6-pro", "payments-infrastructure"),
+            10,
+            18,
+        );
+        assert_ne!(g25f, g25p);
+        assert_ne!(g25p, g26p);
+        assert!(g25f.width() <= 18 && g25p.width() <= 18 && g26p.width() <= 18);
+        assert!(
+            g25f.contains("2.5-f") && g25p.contains("2.5-p"),
+            "{g25f:?} / {g25p:?}"
+        );
+        assert!(g26p.contains("2.6-p"), "{g26p:?}");
 
         // 140-col split list width (avail=46): both truncated long workspaces
         // and short workspaces that fit verbatim stay visible.
