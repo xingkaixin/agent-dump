@@ -1209,24 +1209,20 @@ impl SearchIndex {
             }
             return Ok(matched);
         }
-        let keys_vec: Vec<_> = keys.iter().collect();
-        for batch in keys_vec.chunks(400) {
-            let filters =
-                vec!["(s.agent = ? AND s.session_id = ?)"; batch.len()]
-                    .join(" OR ");
-            let sql = format!(
-                "SELECT s.agent, s.session_id, f.files_json, f.models_json \
-                 FROM index_state s JOIN session_facets f ON f.fts_rowid = \
-                 s.fts_rowid WHERE ({filters}){facet_clause}"
-            );
-            let mut statement = self.connection.prepare(&sql)?;
-            let mut rows = statement.query(rusqlite::params_from_iter(
-                batch.iter().flat_map(|(provider, id)| [provider, id]),
-            ))?;
-            while let Some(row) = rows.next()? {
-                if row_matches(row)? {
-                    matched.insert((row.get(0)?, row.get(1)?));
-                }
+        let filters =
+            vec!["(s.agent = ? AND s.session_id = ?)"; keys.len()].join(" OR ");
+        let sql = format!(
+            "SELECT s.agent, s.session_id, f.files_json, f.models_json \
+             FROM index_state s JOIN session_facets f ON f.fts_rowid = \
+             s.fts_rowid WHERE ({filters}){facet_clause}"
+        );
+        let mut statement = self.connection.prepare(&sql)?;
+        let mut rows = statement.query(rusqlite::params_from_iter(
+            keys.iter().flat_map(|(provider, id)| [provider, id]),
+        ))?;
+        while let Some(row) = rows.next()? {
+            if row_matches(row)? {
+                matched.insert((row.get(0)?, row.get(1)?));
             }
         }
         Ok(matched)

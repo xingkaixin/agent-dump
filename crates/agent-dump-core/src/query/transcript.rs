@@ -17,14 +17,34 @@ impl SessionFacets {
         let mut files = BTreeSet::new();
         let mut models = BTreeSet::new();
         let mut has_error = false;
-        let mut has_subagent =
-            session.subtargets.iter().any(|s| !s.trim().is_empty());
+        let legacy_sqlite = session
+            .source_metadata
+            .get("schema")
+            .and_then(Value::as_str)
+            == Some("legacy");
+        let mut has_subagent = if legacy_sqlite {
+            for target in &session.subtargets {
+                record_path(target, &mut files);
+            }
+            false
+        } else {
+            session.subtargets.iter().any(|s| !s.trim().is_empty())
+        };
 
         record_model(&session.model, &mut models);
 
         for message in &data.messages {
             if let Some(model) = &message.model {
                 collect_models_from_value(model, &mut models);
+            }
+            if !has_error
+                && message
+                    .metadata
+                    .as_ref()
+                    .and_then(|meta| meta.get("error"))
+                    .is_some_and(value_is_error)
+            {
+                has_error = true;
             }
             if !has_subagent
                 && message
@@ -39,12 +59,7 @@ impl SessionFacets {
                     if !has_error && tool_has_error(tool) {
                         has_error = true;
                     }
-                    if !has_subagent
-                        && tool
-                            .subagent_id
-                            .as_deref()
-                            .is_some_and(|s| !s.trim().is_empty())
-                    {
+                    if !has_subagent && tool_has_subagent(tool) {
                         has_subagent = true;
                     }
                     extract_tool_files(tool, &mut files);
@@ -59,6 +74,27 @@ impl SessionFacets {
             has_subagent,
         }
     }
+}
+
+fn tool_has_subagent(tool: &ToolPart) -> bool {
+    if tool
+        .subagent_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return true;
+    }
+    if matches!(tool.tool.as_str(), "task" | "subagent")
+        && let Some(metadata) = tool.state.get("metadata")
+    {
+        return ["sessionId", "sessionID"].into_iter().any(|key| {
+            metadata
+                .get(key)
+                .and_then(Value::as_str)
+                .is_some_and(|id| !id.trim().is_empty())
+        });
+    }
+    false
 }
 
 fn record_model(raw: &str, out: &mut BTreeSet<String>) {
@@ -123,7 +159,31 @@ fn tool_has_error(tool: &ToolPart) -> bool {
     if tool.state.get("is_error").and_then(Value::as_bool) == Some(true) {
         return true;
     }
-    tool.state.get("error").is_some_and(value_is_error)
+    if tool.state.get("error").is_some_and(value_is_error) {
+        return true;
+    }
+    tool.state
+        .get("output")
+        .and_then(Value::as_str)
+        .is_some_and(output_reports_nonzero_exit)
+}
+
+fn output_reports_nonzero_exit(output: &str) -> bool {
+    // Codex exec_command writes a header block ending at `Output:`; inspect
+    // only the header so body text mentioning exit codes does not false-hit.
+    for line in output.lines().take(12) {
+        let trimmed = line.trim();
+        if trimmed == "Output:" {
+            break;
+        }
+        if let Some(rest) = trimmed.strip_prefix("Process exited with code ")
+            && let Some(code_str) = rest.split_whitespace().next()
+            && let Ok(code) = code_str.parse::<i64>()
+        {
+            return code != 0;
+        }
+    }
+    false
 }
 
 fn normalized_key(key: &str) -> String {
@@ -157,12 +217,6 @@ fn is_path_key(key: &str) -> bool {
             | "absolutepath"
             | "abspath"
             | "notebookpath"
-            | "workdir"
-            | "workingdir"
-            | "workingdirectory"
-            | "cwd"
-            | "dir"
-            | "directory"
     )
 }
 
@@ -567,7 +621,6 @@ mod tests {
         assert_eq!(
             facets.files,
             vec![
-                "/repo/sub".to_owned(),
                 "c:/repo/src/main.rs".to_owned(),
                 "docs/a.md".to_owned(),
                 "docs/b.md".to_owned(),
@@ -575,6 +628,81 @@ mod tests {
                 "src/lib.rs".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn session_facets_handles_legacy_subtargets_v2_metadata_and_codex_exit() {
+        let mut legacy = Session::new(
+            "s-legacy".into(),
+            "legacy".into(),
+            std::path::PathBuf::from("/tmp/opencode.db"),
+            Timestamp::UNIX_EPOCH,
+            Timestamp::UNIX_EPOCH,
+        );
+        legacy.subtargets = vec!["first.py".into(), "second.py".into()];
+        legacy.source_metadata = json!({"schema": "legacy"});
+        let legacy_data =
+            legacy.payload(Vec::new(), crate::session::Stats::default());
+        let legacy_facets = SessionFacets::extract(&legacy, &legacy_data);
+        assert!(!legacy_facets.has_subagent);
+        assert_eq!(
+            legacy_facets.files,
+            vec!["first.py".to_owned(), "second.py".to_owned()]
+        );
+
+        let session = Session::new(
+            "s-v2".into(),
+            "v2".into(),
+            std::path::PathBuf::from("/tmp/s2.jsonl"),
+            Timestamp::UNIX_EPOCH,
+            Timestamp::UNIX_EPOCH,
+        );
+        let mut msg = Message::new("m1".into(), "assistant", 1, Vec::new());
+        msg.metadata = Some(
+            json!({"error": {"name": "APIError", "message": "rate limit"}})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        msg.parts = vec![
+            Part::tool(
+                "task",
+                "c1",
+                json!({
+                    "status": "completed",
+                    "metadata": {"sessionId": "child-1"}
+                }),
+                1,
+            ),
+            Part::tool(
+                "exec_command",
+                "c2",
+                json!({
+                    "status": "completed",
+                    "output": "Chunk ID: abc\nWall time: 0.1s\nProcess exited with code 1\nOutput:\nfailed"
+                }),
+                2,
+            ),
+        ];
+        let data = session.payload(vec![msg], crate::session::Stats::default());
+        let facets = SessionFacets::extract(&session, &data);
+        assert!(facets.has_error);
+        assert!(facets.has_subagent);
+
+        let mut codex_msg =
+            Message::new("m2".into(), "assistant", 2, Vec::new());
+        codex_msg.parts = vec![Part::tool(
+            "exec_command",
+            "c3",
+            json!({
+                "status": "completed",
+                "output": "Process exited with code 2\nOutput:\nboom"
+            }),
+            2,
+        )];
+        let codex_data =
+            session.payload(vec![codex_msg], crate::session::Stats::default());
+        assert!(SessionFacets::extract(&session, &codex_data).has_error);
     }
 
     #[test]

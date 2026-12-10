@@ -7,6 +7,7 @@ from urllib.parse import quote
 
 from cli_fixture import IDENTITY, STAMP, header, message, record, write_jsonl
 import pytest
+import sqlite_fixture
 
 
 @pytest.mark.parametrize(
@@ -344,6 +345,12 @@ def test_structured_facets_index_fallback_uri_and_collect_handoff_parity(cli):
         (["list", "--here", "-q", "cwd:."], "zh", "stdout", "--here 不能与 --query 中的 path:/cwd: 同时使用"),
         (["list", "--here", "agents://."], "en", "stdout", "--here cannot be combined with an agents:// query URI"),
         (["list", "--here", "agents://.", "--json"], "zh", "stderr", "--here 不能与 agents:// 查询 URI 同时使用"),
+        (
+            ["stats", "--here", "agents:///other/repo"],
+            "en",
+            "stdout",
+            "--here cannot be combined with an agents:// query URI",
+        ),
         (["--providers", "--here"], "en", "stderr", "--here cannot be used with --providers"),
         (["--reindex", "--here"], "en", "stderr", "--here cannot be used with --reindex"),
         ([f"codex://{IDENTITY}", "--here"], "en", "stderr", "--here cannot be used with session URI export"),
@@ -361,3 +368,15 @@ def test_here_conflicts_fail_cleanly(cli, args, lang, stream, needle):
     assert result.returncode == 1, result.stdout + result.stderr
     assert needle in getattr(result, stream)
     assert not (result.stderr if stream == "stdout" else result.stdout)
+
+
+def test_legacy_opencode_summary_files_match_file_not_subagent(cli):
+    sqlite_fixture.create_legacy(cli)
+
+    by_file = cli.run("list", "-q", "provider:opencode file:first.py", "--days", "36500", "--json")
+    assert by_file.returncode == 0, by_file.stderr
+    assert [item["uri"] for item in json.loads(by_file.stdout)["data"]] == ["opencode://ses_old"]
+
+    by_subagent = cli.run("list", "-q", "provider:opencode has:subagent", "--days", "36500", "--json")
+    assert by_subagent.returncode == 0, by_subagent.stderr
+    assert json.loads(by_subagent.stdout)["data"] == []

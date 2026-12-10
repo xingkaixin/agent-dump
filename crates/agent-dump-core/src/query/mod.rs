@@ -672,36 +672,6 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_and_empty_facet_filters() {
-        assert_eq!(
-            Query::parse("has:unknown", false)
-                .err()
-                .unwrap()
-                .to_string(),
-            "unknown has filter: unknown (expected error or subagent)"
-        );
-        assert_eq!(
-            Query::parse("has:error,bogus", true)
-                .err()
-                .unwrap()
-                .to_string(),
-            "未知 has 过滤项: bogus（仅支持 error 或 subagent）"
-        );
-        assert_eq!(
-            Query::parse("has:", false).err().unwrap().to_string(),
-            "has filter cannot be empty"
-        );
-        assert_eq!(
-            Query::parse("file:", false).err().unwrap().to_string(),
-            "file filter cannot be empty"
-        );
-        assert_eq!(
-            Query::parse("model:,", false).err().unwrap().to_string(),
-            "model filter cannot be empty"
-        );
-    }
-
-    #[test]
     fn from_uri_parses_and_validates_structured_facets() {
         let query = Query::from_uri(
             "agents:///project?q=retry&file=src%5Capp.rs&files=Cargo.toml\

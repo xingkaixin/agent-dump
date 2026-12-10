@@ -709,23 +709,24 @@ fn resolve_query(
     mode: Mode,
     zh: bool,
 ) -> std::result::Result<Option<query::Query>, String> {
-    let query_uri = args
+    let raw_query_uri = args
         .uri
         .as_deref()
-        .filter(|uri| uri.starts_with("agents://") && reads_query_uri(mode));
+        .filter(|uri| uri.starts_with("agents://"));
+    if args.here && raw_query_uri.is_some() {
+        return Err(diagnostics::Diagnostic::here_conflict(
+            &i18n::t("DIAG_HERE_WITH_QUERY_URI_DETAIL", zh, &[]),
+            raw_query_uri,
+            zh,
+        )
+        .render(zh));
+    }
+    let query_uri = raw_query_uri.filter(|_| reads_query_uri(mode));
     if query_uri.is_some() && args.query.is_some() {
         return Err(diagnostics::Diagnostic::query_error(
             &i18n::t("DIAG_QUERY_URI_WITH_Q_DETAIL", zh, &[]),
             query_uri,
             true,
-            zh,
-        )
-        .render(zh));
-    }
-    if args.here && query_uri.is_some() {
-        return Err(diagnostics::Diagnostic::here_conflict(
-            &i18n::t("DIAG_HERE_WITH_QUERY_URI_DETAIL", zh, &[]),
-            query_uri,
             zh,
         )
         .render(zh));
