@@ -2317,14 +2317,27 @@ fn fit_model(model: &str, max: usize) -> String {
     if max <= 1 {
         return "…".repeat(max);
     }
-    // Preserve the version suffix (e.g. `-4-5` vs `-4-6`, `5.4` vs `5.5`)
-    // via middle elision instead of clipping the right end off.
     let chars: Vec<char> = model.chars().collect();
+    let Some(last_digit) = chars.iter().rposition(char::is_ascii_digit) else {
+        return fit(model, max);
+    };
+    let through_digits = &chars[..=last_digit];
+    let through_width: usize = through_digits
+        .iter()
+        .map(|ch| ch.width().unwrap_or(0))
+        .sum();
+    if through_width < max {
+        // Right truncation preserves every digit in the model name (e.g.
+        // `gpt-5.1-codex` -> `gpt-5.1…`), so keep the natural prefix.
+        return fit(model, max);
+    }
+    // Right truncation would clip version digits; middle-elide through the
+    // last digit so suffixes like `-4-5` vs `-4-6` stay visible.
     let keep = max - 1;
-    let tail_budget = (keep.div_ceil(2)).clamp(3, 5).min(keep);
+    let tail_budget = keep.div_ceil(2).clamp(3, 4).min(keep);
     let mut tail_chars = Vec::new();
     let mut tail_width = 0;
-    for &ch in chars.iter().rev() {
+    for &ch in through_digits.iter().rev() {
         let w = ch.width().unwrap_or(0);
         if tail_width + w > tail_budget {
             break;
@@ -2336,7 +2349,9 @@ fn fit_model(model: &str, max: usize) -> String {
     let head_budget = keep.saturating_sub(tail_width);
     let mut out = String::new();
     let mut head_width = 0;
-    for &ch in &chars[..chars.len().saturating_sub(tail_chars.len())] {
+    for &ch in
+        &through_digits[..through_digits.len().saturating_sub(tail_chars.len())]
+    {
         let w = ch.width().unwrap_or(0);
         if head_width + w > head_budget {
             break;
@@ -2355,10 +2370,16 @@ fn append_place(base: String, place: &str, avail: usize) -> String {
     }
     let sep = " · ";
     let used = base.width() + sep.width();
-    if used + 3 > avail {
+    if used >= avail {
         return base;
     }
     let room = avail - used;
+    if place.width() <= room {
+        return format!("{base}{sep}{place}");
+    }
+    if room < 3 {
+        return base;
+    }
     format!("{base}{sep}{}", fit(place, room))
 }
 
@@ -2415,8 +2436,19 @@ fn format_entry_meta(entry: &Entry, provider: usize, avail: usize) -> String {
             return append_place(base, &entry.place, avail);
         }
     }
+    if sep.width() + entry.model.width() + 3 <= avail {
+        let prov_room = avail - sep.width() - entry.model.width();
+        let short_prov = fit(&entry.provider, prov_room);
+        let base = format!("{short_prov}{sep}{}", entry.model);
+        return append_place(base, &entry.place, avail);
+    }
     // Still tight: give the model enough room for a distinguishing suffix.
-    for prefix in &candidates[2..] {
+    let tight_prefixes = [
+        candidates[2].clone(),
+        candidates[3].clone(),
+        fit(&entry.provider, 5),
+    ];
+    for prefix in &tight_prefixes {
         let prefix_sep = prefix.width() + sep.width();
         if prefix_sep + 6 <= avail {
             let room = avail - prefix_sep;
@@ -3394,7 +3426,10 @@ mod tests {
             "{s45:?} / {s46:?}"
         );
 
-        // 20-col narrow list (avail=16): gpt-5.4 vs gpt-5.5 stay distinct.
+        // 20-col narrow list (avail=16): version digits stay distinct for
+        // suffix versions (`gpt-5.4` vs `gpt-5.5`) and mid-name versions
+        // (`gpt-5.1-codex` vs `gpt-5.2-codex`), and longer provider names
+        // shorten rather than disappearing next to a full model name.
         let g54 = format_entry_meta(
             &make("Codex", "gpt-5.4", "payments-infrastructure"),
             5,
@@ -3412,7 +3447,34 @@ mod tests {
             "{g54:?} / {g55:?}"
         );
 
-        // 140-col split list width (avail=46): truncated workspace stays visible.
+        let c51 = format_entry_meta(
+            &make("Codex", "gpt-5.1-codex", "payments-infrastructure"),
+            5,
+            16,
+        );
+        let c52 = format_entry_meta(
+            &make("Codex", "gpt-5.2-codex", "payments-infrastructure"),
+            5,
+            16,
+        );
+        assert_ne!(c51, c52);
+        assert!(c51.width() <= 16 && c52.width() <= 16, "{c51:?} / {c52:?}");
+        assert!(
+            c51.contains("5.1") && c52.contains("5.2"),
+            "{c51:?} / {c52:?}"
+        );
+
+        let oc = format_entry_meta(
+            &make("OpenCode", "gpt-5.4", "payments-infrastructure"),
+            8,
+            16,
+        );
+        assert!(oc.width() <= 16, "{oc:?}");
+        assert!(oc.contains("Open"), "{oc:?}");
+        assert!(oc.contains("gpt-5.4"), "{oc:?}");
+
+        // 140-col split list width (avail=46): both truncated long workspaces
+        // and short workspaces that fit verbatim stay visible.
         let wide = format_entry_meta(
             &make("Codex", "gpt-5.4", "payments-infrastructure"),
             5,
@@ -3421,6 +3483,11 @@ mod tests {
         assert!(wide.width() <= 46, "{wide:?}");
         assert!(wide.contains("gpt-5.4"), "{wide:?}");
         assert!(wide.contains("payment"), "{wide:?}");
+
+        let short_place =
+            format_entry_meta(&make("Codex", "gpt-5.4-codex", "go"), 5, 46);
+        assert!(short_place.width() <= 46, "{short_place:?}");
+        assert!(short_place.ends_with(" · go"), "{short_place:?}");
     }
 
     #[test]
