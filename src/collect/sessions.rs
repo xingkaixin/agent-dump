@@ -71,6 +71,7 @@ pub fn read_entries(
             (group, session, result, diagnostics)
         },
         |(group, session, result, diagnostics)| {
+            let had_diagnostics = !diagnostics.is_empty();
             for diagnostic in diagnostics {
                 writeln!(
                     warnings,
@@ -91,6 +92,12 @@ pub fn read_entries(
                     }
                 }
                 Ok(Extracted::Bundle(dates)) => {
+                    if had_diagnostics {
+                        failed.push(format!(
+                            "{}://{}",
+                            group.info.scheme, session.id
+                        ));
+                    }
                     for (date, messages) in dates {
                         entries.push(Entry {
                             date,

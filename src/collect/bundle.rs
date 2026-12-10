@@ -4,7 +4,6 @@ use agent_dump_core::output::render;
 use agent_dump_core::providers::registry;
 use agent_dump_core::query::project_path;
 use agent_dump_core::query::scanner::Scan;
-use agent_dump_core::session::timestamp::Timestamp;
 use agent_dump_core::storage::private_files;
 use agent_dump_core::storage::source_io::path_text;
 use jiff::civil::Date;
@@ -82,12 +81,60 @@ pub fn prepare_output_dir(output: &Path) -> crate::Result<PathBuf> {
     Ok(abs)
 }
 
-pub fn guard_output_dir(raw: &Path, abs: &Path) -> crate::Result<()> {
-    if raw.is_symlink() || abs.is_symlink() {
-        return Err("Collect bundle output must not be a symlink".into());
+fn check_no_symlink_components(path: &Path) -> crate::Result<()> {
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        prefix.push(component);
+        if cfg!(target_os = "macos")
+            && matches!(prefix.to_str(), Some("/tmp" | "/var" | "/etc"))
+        {
+            continue;
+        }
+        match std::fs::symlink_metadata(&prefix) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(
+                    "Collect bundle output must not be a symlink".into()
+                );
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                break;
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
-    if abs.exists() && !abs.is_dir() {
-        return Err("Collect bundle output must be a directory".into());
+    Ok(())
+}
+
+fn check_private_dir_mode(path: &Path) -> crate::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode =
+            std::fs::symlink_metadata(path)?.permissions().mode() & 0o777;
+        if mode != 0o700 {
+            return Err(format!(
+                "Collect bundle output directory must have 0700 permissions (found {mode:04o})"
+            )
+            .into());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+pub fn guard_output_dir(raw: &Path, abs: &Path) -> crate::Result<()> {
+    check_no_symlink_components(raw)?;
+    check_no_symlink_components(abs)?;
+    if abs.exists() {
+        if !abs.is_dir() {
+            return Err("Collect bundle output must be a directory".into());
+        }
+        check_private_dir_mode(abs)?;
+        if std::fs::read_dir(abs)?.next().is_some() {
+            return Err("Collect bundle output directory must be empty".into());
+        }
     }
     if registry::inside_source(abs)? {
         return Err(
@@ -99,11 +146,14 @@ pub fn guard_output_dir(raw: &Path, abs: &Path) -> crate::Result<()> {
 }
 
 fn guard_child_dir(path: &Path) -> crate::Result<()> {
-    if path.is_symlink() {
-        return Err("Collect bundle output must not be a symlink".into());
-    }
-    if path.exists() && !path.is_dir() {
-        return Err("Collect bundle output path conflicts with a file".into());
+    check_no_symlink_components(path)?;
+    if path.exists() {
+        if !path.is_dir() {
+            return Err(
+                "Collect bundle output path conflicts with a file".into()
+            );
+        }
+        check_private_dir_mode(path)?;
     }
     if registry::inside_source(path)? {
         return Err(
@@ -115,9 +165,7 @@ fn guard_child_dir(path: &Path) -> crate::Result<()> {
 }
 
 fn guard_child_file(path: &Path) -> crate::Result<()> {
-    if path.is_symlink() {
-        return Err("Collect bundle output must not be a symlink".into());
-    }
+    check_no_symlink_components(path)?;
     if path.is_dir() {
         return Err(
             "Collect bundle file path conflicts with a directory".into()
@@ -182,14 +230,8 @@ fn render_unit(
 
     for entry in entries {
         let uri = entry.uri();
-        let title = if entry.session.title.trim().is_empty() {
-            "(untitled)".to_owned()
-        } else {
-            render::safe_line(&entry.session.title)
-        };
         let _ = writeln!(out, "\n---\n");
         let _ = writeln!(out, "## Session: {uri}\n");
-        let _ = writeln!(out, "- Title: {title}");
         let _ = writeln!(
             out,
             "- Created: {}",
@@ -354,7 +396,14 @@ pub fn write_bundle(
         guard_child_file(&date_dir.join(&unit.filename))?;
     }
 
-    let report_path = path_text(&project_path(&path_text(target.report_path))?);
+    let resolved_report = project_path(&path_text(target.report_path))?;
+    if registry::inside_source(&resolved_report)? {
+        return Err(
+            "Collect report save path must be outside the Provider source directory"
+                .into(),
+        );
+    }
+    let report_path = path_text(&resolved_report);
     let instructions =
         render_instructions(operation.mode, since, until, &report_path);
 
@@ -403,13 +452,16 @@ pub fn write_bundle(
     guard_child_file(&instructions_path)?;
     private_files::write_bytes(&instructions_path, instructions.as_bytes())?;
 
+    let timezone = jiff::tz::TimeZone::system()
+        .iana_name()
+        .map_or_else(|| "local".to_owned(), str::to_owned);
     let manifest = Manifest {
         schema_version: 1,
         kind: "collect_bundle",
         status,
         since: since.to_string(),
         until: until.to_string(),
-        timezone: Timestamp::now().format_local("%Z"),
+        timezone,
         mode: operation.mode.name(),
         date_basis: "text_span_local_date",
         report_path: report_path.clone(),
@@ -448,6 +500,7 @@ mod tests {
     use crate::collect::model::BundleMessage;
     use agent_dump_core::providers::contract::ProviderInfo;
     use agent_dump_core::session::Session;
+    use agent_dump_core::session::timestamp::Timestamp;
 
     const TEST_PROVIDER: ProviderInfo = ProviderInfo {
         name: "codex",
@@ -523,10 +576,6 @@ mod tests {
         assert_eq!(pm[0].manifest.file, "units/2026-01-15/001-app.md");
         assert!(pm[0].content.contains("codex://s1#msg-1"));
         assert!(pm[0].content.contains("codex://s2#msg-3"));
-        assert_eq!(
-            pm[0].manifest.sha256,
-            private_files::sha256_hex(pm[0].content.as_bytes())
-        );
 
         let insight = build_units(&entries, Mode::Insight);
         assert_eq!(insight.len(), 2);

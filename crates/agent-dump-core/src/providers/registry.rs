@@ -287,19 +287,66 @@ pub fn search_roots() -> crate::Result<Vec<String>> {
     Ok(roots)
 }
 
-pub fn inside_source(path: &std::path::Path) -> crate::Result<bool> {
-    let resolve = |path: &std::path::Path| {
-        // An absolute path keeps project_path from expanding a literal `~`.
+fn canonicalize_with_tail(
+    path: &std::path::Path,
+) -> crate::Result<std::path::PathBuf> {
+    let abs = std::path::absolute(path)?;
+    let mut existing = abs.as_path();
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            break;
+        };
+        existing = parent;
+    }
+    let mut resolved = std::fs::canonicalize(existing).unwrap_or_else(|_| {
         crate::query::project_path(&crate::storage::source_io::path_text(
-            &std::path::absolute(path)?,
+            existing,
         ))
-    };
-    let target = resolve(path)?;
+        .unwrap_or_else(|_| existing.to_path_buf())
+    });
+    for part in tail.into_iter().rev() {
+        resolved.push(part);
+    }
+    Ok(resolved)
+}
+
+fn path_within(target: &std::path::Path, root: &std::path::Path) -> bool {
+    if target.starts_with(root) {
+        return true;
+    }
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        let mut target_parts = target.components();
+        for root_part in root.components() {
+            let Some(target_part) = target_parts.next() else {
+                return false;
+            };
+            let r = root_part.as_os_str().to_string_lossy();
+            let t = target_part.as_os_str().to_string_lossy();
+            if !r.eq_ignore_ascii_case(&t) {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        false
+    }
+}
+
+pub fn inside_source(path: &std::path::Path) -> crate::Result<bool> {
+    let target = canonicalize_with_tail(path)?;
     Ok(all().iter().any(|registration| {
         (registration.open)()
             .and_then(|mut provider| {
                 for root in provider.protected_roots()? {
-                    if target.starts_with(resolve(&root)?) {
+                    if path_within(&target, &canonicalize_with_tail(&root)?) {
                         return Ok(true);
                     }
                 }

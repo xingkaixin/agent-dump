@@ -54,7 +54,8 @@ agent-dump collect --since 2026-01-01 --until 2026-01-07 \
   --emit-bundle --output ./bundle --save ./report.md --json
 ```
 
-- Read `<DIR>/INSTRUCTIONS.md` and `<DIR>/manifest.json`, then read each pre-sliced file in `units[].file` directly (`<uri>#msg-<N>` locators preserved).
+- Read `data.manifest_path` and `data.instructions_path` from the JSON response; if `data.manifest_path` is `null` (0 matching candidates), stop cleanly without reading any prior directory contents.
+- Otherwise read `INSTRUCTIONS.md` and `manifest.json` from those returned paths, then read each pre-sliced file in `units[].file` directly (`<uri>#msg-<N>` locators preserved).
 - Check `manifest.json` `status` and `*_failed_count` / `date_read_failed_sessions`; note coverage gaps in the report written to `report_path`.
 - Use `--collect-mode insight` for per-session insights (default is `pm`).
 - Legacy handoff alternative when a single prompt file is preferred:

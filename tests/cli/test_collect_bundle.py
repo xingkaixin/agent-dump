@@ -296,6 +296,23 @@ def test_emit_bundle_rejects_source_dir_regular_file_and_symlinks(cli: CliFixtur
     assert "Failed to write collect output" in source_fail.stderr
     assert not in_source.exists()
 
+    # Case-insensitive source path check on macOS/Windows and --save inside source check
+    save_in_source = cli.root / "sources" / "codex" / "report.md"
+    save_fail = cli.run(
+        *ARGS,
+        "--emit-bundle",
+        "--output",
+        str(cli.root / "clean-bundle"),
+        "--save",
+        str(save_in_source),
+        "--lang",
+        "en",
+    )
+    assert save_fail.returncode == 1
+    assert not save_fail.stdout
+    assert "outside the Provider source directory" in save_fail.stderr
+    assert not (cli.root / "clean-bundle").exists()
+
     regular_file = cli.root / "existing-file.txt"
     regular_file.write_text("keep", encoding="utf-8")
     file_fail = cli.run(*ARGS, "--emit-bundle", "--output", str(regular_file), "--lang", "en")
@@ -305,24 +322,67 @@ def test_emit_bundle_rejects_source_dir_regular_file_and_symlinks(cli: CliFixtur
     assert regular_file.read_text(encoding="utf-8") == "keep"
 
     real_dir = cli.root / "real-target"
-    real_dir.mkdir()
+    real_dir.mkdir(mode=0o700)
     symlink_dir = cli.root / "bundle-link"
     symlink_dir.symlink_to(real_dir)
-    link_fail = cli.run(*ARGS, "--emit-bundle", "--output", str(symlink_dir), "--lang", "en")
-    assert link_fail.returncode == 1
-    assert not link_fail.stdout
-    assert "symlink" in link_fail.stderr
+    for bad_target in [str(symlink_dir), f"{symlink_dir}/", str(symlink_dir / "nested")]:
+        link_fail = cli.run(*ARGS, "--emit-bundle", "--output", bad_target, "--lang", "en")
+        assert link_fail.returncode == 1
+        assert not link_fail.stdout
+        assert "symlink" in link_fail.stderr
     assert not any(real_dir.iterdir())
 
-    sentinel = cli.root / "sentinel.json"
-    sentinel.write_text("preserve", encoding="utf-8")
-    nested_dir = cli.root / "nested-link-dir"
-    nested_dir.mkdir()
-    (nested_dir / "manifest.json").symlink_to(sentinel)
-    nested_fail = cli.run(*ARGS, "--emit-bundle", "--output", str(nested_dir), "--lang", "en")
-    assert nested_fail.returncode == 1
-    assert not nested_fail.stdout
-    assert "symlink" in nested_fail.stderr
-    assert sentinel.read_text(encoding="utf-8") == "preserve"
-    assert not (nested_dir / "units").exists()
+    # Pre-existing 0755 directory is rejected
+    permissive_dir = cli.root / "permissive-dir"
+    permissive_dir.mkdir(mode=0o755)
+    permissive_dir.chmod(0o755)
+    perm_fail = cli.run(*ARGS, "--emit-bundle", "--output", str(permissive_dir), "--lang", "en")
+    assert perm_fail.returncode == 1
+    assert not perm_fail.stdout
+    assert "0700" in perm_fail.stderr
+
+    # Non-empty 0700 directory is rejected so stale units cannot linger
+    nonempty_dir = cli.root / "nonempty-dir"
+    nonempty_dir.mkdir(mode=0o700)
+    nonempty_dir.chmod(0o700)
+    (nonempty_dir / "stale.md").write_text("old", encoding="utf-8")
+    nonempty_fail = cli.run(*ARGS, "--emit-bundle", "--output", str(nonempty_dir), "--lang", "en")
+    assert nonempty_fail.returncode == 1
+    assert not nonempty_fail.stdout
+    assert "empty" in nonempty_fail.stderr
     assert cli.fixtures.source_manifest(cli.root) == before
+
+
+def test_emit_bundle_marks_partial_on_corrupt_jsonl_record_and_omits_out_of_range_title(cli: CliFixture) -> None:
+    only_session(cli)
+    lines = [
+        json.dumps(header()),
+        json.dumps(message("user", "OUT_OF_RANGE_JAN14_SECRET", stamp="2026-01-14T10:00:00Z")),
+        "{broken json line",
+        json.dumps(message("user", "IN_RANGE_JAN15_WORK", stamp="2026-01-15T10:00:00Z")),
+    ]
+    cli.source.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    out_dir = cli.root / "bundle-partial"
+    res = cli.run(
+        "--collect",
+        "--since",
+        "2026-01-15",
+        "--until",
+        "2026-01-15",
+        "-q",
+        "provider:codex",
+        "--emit-bundle",
+        "--output",
+        str(out_dir),
+        "--json",
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["status"] == "partial"
+    assert manifest["date_read_failed_count"] == 1
+    assert f"codex://{IDENTITY}" in manifest["date_read_failed_sessions"]
+    assert len(manifest["units"]) == 1
+    unit_text = (out_dir / manifest["units"][0]["file"]).read_text(encoding="utf-8")
+    assert "IN_RANGE_JAN15_WORK" in unit_text
+    assert "OUT_OF_RANGE_JAN14_SECRET" not in unit_text
