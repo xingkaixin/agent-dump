@@ -3,6 +3,8 @@
 import hashlib
 import json
 import re
+import shutil
+import subprocess
 
 from cli_fixture import IDENTITY, header, message, write_jsonl
 import pytest
@@ -11,14 +13,27 @@ import pytest
 def _parse_frontmatter(markdown: str) -> tuple[dict[str, object], str]:
     assert markdown.startswith("---\n"), markdown[:120]
     raw_meta, body = markdown[4:].split("\n---\n\n", 1)
-    parsed: dict[str, object] = {}
+    if ruby := shutil.which("ruby"):
+        # Verify the emitted YAML frontmatter parses with a real YAML 1.2 parser (Psych/libyaml).
+        proc = subprocess.run(  # noqa: S603
+            [ruby, "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.safe_load(STDIN.read))"],
+            input=f"---\n{raw_meta}\n---\n",
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        parsed = json.loads(proc.stdout)
+        assert isinstance(parsed, dict)
+        return parsed, body
+    parsed_fallback: dict[str, object] = {}
     for line in raw_meta.splitlines():
         key, raw_value = line.split(": ", 1)
         if raw_value.startswith('"'):
-            parsed[key] = json.loads(raw_value)
+            parsed_fallback[key] = json.loads(raw_value)
         else:
-            parsed[key] = int(raw_value)
-    return parsed, body
+            parsed_fallback[key] = int(raw_value)
+    return parsed_fallback, body
 
 
 @pytest.mark.parametrize("blocked", [(".json",), (".json", ".md", ".raw.jsonl")])
@@ -99,9 +114,10 @@ def test_default_markdown_export_has_no_frontmatter_and_keeps_id_filename(cli):
 
 def test_frontmatter_full_session_and_excerpt_markdown(cli):
     session_id = "019c213e-c251-73a3-af66-0000000000ff"
-    tricky_title = 'Fix: "auth" --- injected: true \\path'
+    tricky_title = 'Fix: "auth" --- injected: true \ufffe\\path'
+    spaced_cwd = "/work/My  Project"
     records = [
-        header(session_id),
+        header(session_id, cwd=spaced_cwd),
         message("user", tricky_title),
         message("assistant", "Resolved needle-fm-ok"),
     ]
@@ -124,7 +140,9 @@ def test_frontmatter_full_session_and_excerpt_markdown(cli):
     json_path = cli.root / "exports" / "codex" / f"{session_id}.json"
     assert json.loads(json_path.read_text(encoding="utf-8"))["id"] == session_id
 
-    meta, body = _parse_frontmatter(md_path.read_text(encoding="utf-8"))
+    raw_markdown = md_path.read_text(encoding="utf-8")
+    assert "\ufffe" not in raw_markdown.split("\n---\n\n", 1)[0]
+    meta, body = _parse_frontmatter(raw_markdown)
     assert body.startswith("# Session Dump\n")
     assert meta["uri"] == f"codex://{session_id}"
     assert meta["provider"] == "codex"
@@ -132,7 +150,7 @@ def test_frontmatter_full_session_and_excerpt_markdown(cli):
     assert meta["title"] == tricky_title
     assert str(meta["created_at"]).endswith("+00:00")
     assert str(meta["updated_at"]).endswith("+00:00")
-    assert meta["working_directory"] == "/project"
+    assert meta["working_directory"] == spaced_cwd
     assert meta["message_count"] == 2
     assert "locator" not in meta and "range" not in meta and "status" not in meta
 
@@ -283,3 +301,94 @@ def test_readable_names_deterministic_collision_free_and_interactive(cli):
         ex_files[0].name,
     ), ex_files[0].name
     assert cli.fixtures.source_manifest(cli.root) == before
+
+
+def test_readable_names_disambiguates_real_short8_prefix_collisions(cli):
+    # Two distinct IDs that share the exact same 8-hex SHA-256 prefix (`d8d1b584`).
+    id_a = "sess-coll-24891"
+    id_b = "sess-coll-62922"
+    hash_a = hashlib.sha256(id_a.encode()).hexdigest()
+    hash_b = hashlib.sha256(id_b.encode()).hexdigest()
+    assert hash_a[:8] == hash_b[:8] == "d8d1b584"
+    assert hash_a[:32] != hash_b[:32]
+
+    same_title = "Same Collision Title"
+    sessions_dir = cli.source.parent
+    write_jsonl(
+        sessions_dir / f"rollout-2026-01-15T12-00-00-{id_a}.jsonl",
+        [header(id_a), message("user", same_title), message("assistant", "unique-coll-a")],
+    )
+    write_jsonl(
+        sessions_dir / f"rollout-2026-01-15T12-00-00-{id_b}.jsonl",
+        [header(id_b), message("user", same_title), message("assistant", "unique-coll-b")],
+    )
+    before = cli.fixtures.source_manifest(cli.root)
+
+    # Sequential single-session exports must NOT overwrite the earlier file.
+    for sid in (id_a, id_b, id_a, id_b):
+        res = cli.run(
+            "export",
+            f"codex://{sid}",
+            "--format",
+            "json,markdown",
+            "--frontmatter",
+            "--readable-names",
+            "--output",
+            "seq-coll",
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+
+    seq_dir = cli.root / "seq-coll" / "codex"
+    seq_md = sorted(seq_dir.glob("*.md"))
+    seq_json = sorted(seq_dir.glob("*.json"))
+    assert len(seq_md) == 2 and len(seq_json) == 2
+    assert any(path.name.endswith(f"-{hash_a[:8]}.md") for path in seq_md)
+    assert any(path.name.endswith(f"-{hash_b[:32]}.md") for path in seq_md)
+    seq_ids = {_parse_frontmatter(path.read_text(encoding="utf-8"))[0]["id"] for path in seq_md}
+    assert seq_ids == {id_a, id_b}
+
+    # Interactive batch export selecting both colliding sessions must export both cleanly.
+    batch = cli.run(
+        "export",
+        "-d",
+        "36500",
+        "-q",
+        "provider:codex Same Collision Title",
+        "--format",
+        "markdown",
+        "--frontmatter",
+        "--readable-names",
+        "--output",
+        "batch-coll",
+        stdin="1,2\n",
+    )
+    assert batch.returncode == 0, batch.stdout + batch.stderr
+    batch_md = sorted((cli.root / "batch-coll" / "codex").glob("*.md"))
+    assert len(batch_md) == 2
+    assert any(path.name.endswith(f"-{hash_a[:32]}.md") for path in batch_md)
+    assert any(path.name.endswith(f"-{hash_b[:32]}.md") for path in batch_md)
+    batch_ids = {_parse_frontmatter(path.read_text(encoding="utf-8"))[0]["id"] for path in batch_md}
+    assert batch_ids == {id_a, id_b}
+    assert cli.fixtures.source_manifest(cli.root) == before
+
+
+def test_print_and_markdown_combined_preserves_frontmatter_and_readable_names(cli):
+    cli.write([header(), message("user", "Combined print md"), message("assistant", "Answer body")])
+    res = cli.run(
+        "export",
+        f"codex://{IDENTITY}",
+        "--format",
+        "print,markdown",
+        "--frontmatter",
+        "--readable-names",
+        "--output",
+        "combined",
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "# Session Dump\n" in res.stdout
+    assert "Answer body" in res.stdout
+    md_files = list((cli.root / "combined" / "codex").glob("*.md"))
+    assert len(md_files) == 1
+    meta, body = _parse_frontmatter(md_files[0].read_text(encoding="utf-8"))
+    assert meta["uri"] == f"codex://{IDENTITY}"
+    assert "Answer body" in body

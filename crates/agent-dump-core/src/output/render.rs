@@ -681,27 +681,40 @@ pub struct ExcerptFrontmatter<'a> {
     pub incomplete: bool,
 }
 
-fn yaml_quote_clean(clean: &str) -> String {
-    let mut out = String::with_capacity(clean.len() + 2);
+pub(crate) fn yaml_quote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
-    for ch in clean.chars() {
+    for ch in value.chars() {
+        let code = u32::from(ch);
         match ch {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
-            '\u{2028}' => out.push_str("\\u2028"),
-            '\u{2029}' => out.push_str("\\u2029"),
-            c if c.is_control() => {
-                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control()
+                || matches!(
+                    c,
+                    '\u{61c}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{2028}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{feff}'
+                        | '\u{fffe}'
+                        | '\u{ffff}'
+                ) =>
+            {
+                let _ = write!(out, "\\u{code:04x}");
+            }
+            _ if (code & 0xFFFE) == 0xFFFE => {
+                let _ = write!(out, "\\U{code:08x}");
             }
             c => out.push(c),
         }
     }
     out.push('"');
     out
-}
-
-fn yaml_string(value: &str) -> String {
-    yaml_quote_clean(&safe_line(value))
 }
 
 pub fn frontmatter(
@@ -711,49 +724,46 @@ pub fn frontmatter(
     excerpt: Option<&ExcerptFrontmatter<'_>>,
 ) -> String {
     let mut out = String::from("---\n");
-    writeln!(out, "uri: {}", yaml_string(uri)).unwrap();
-    writeln!(out, "provider: {}", yaml_string(provider)).unwrap();
-    writeln!(out, "id: {}", yaml_string(&session.id)).unwrap();
-    let title = safe_line(&session.title);
-    if !title.is_empty() {
-        writeln!(out, "title: {}", yaml_quote_clean(&title)).unwrap();
+    writeln!(out, "uri: {}", yaml_quote(uri)).unwrap();
+    writeln!(out, "provider: {}", yaml_quote(provider)).unwrap();
+    writeln!(out, "id: {}", yaml_quote(&session.id)).unwrap();
+    if !session.title.trim().is_empty() {
+        writeln!(out, "title: {}", yaml_quote(&session.title)).unwrap();
     }
     writeln!(
         out,
         "created_at: {}",
-        yaml_string(&session.created_at.iso_utc())
+        yaml_quote(&session.created_at.iso_utc())
     )
     .unwrap();
     writeln!(
         out,
         "updated_at: {}",
-        yaml_string(&session.updated_at.iso_utc())
+        yaml_quote(&session.updated_at.iso_utc())
     )
     .unwrap();
-    if let Some(project) = session.project.as_deref() {
-        let clean = safe_line(project);
-        if !clean.is_empty() {
-            writeln!(out, "project: {}", yaml_quote_clean(&clean)).unwrap();
-        }
+    if let Some(project) = session.project.as_deref()
+        && !project.trim().is_empty()
+    {
+        writeln!(out, "project: {}", yaml_quote(project)).unwrap();
     }
-    let cwd = safe_line(&session.working_directory());
-    if !cwd.is_empty() {
-        writeln!(out, "working_directory: {}", yaml_quote_clean(&cwd)).unwrap();
+    let cwd = session.working_directory();
+    if !cwd.trim().is_empty() {
+        writeln!(out, "working_directory: {}", yaml_quote(&cwd)).unwrap();
     }
-    let model = safe_line(&session.model);
-    if !model.is_empty() {
-        writeln!(out, "model: {}", yaml_quote_clean(&model)).unwrap();
+    if !session.model.trim().is_empty() {
+        writeln!(out, "model: {}", yaml_quote(&session.model)).unwrap();
     }
     if let Some(count) = session.message_count {
         writeln!(out, "message_count: {count}").unwrap();
     }
     if let Some(excerpt) = excerpt {
-        writeln!(out, "locator: {}", yaml_string(excerpt.locator)).unwrap();
+        writeln!(out, "locator: {}", yaml_quote(excerpt.locator)).unwrap();
         let range =
             format!("{}-{}", excerpt.range.start + 1, excerpt.range.end);
-        writeln!(out, "range: {}", yaml_quote_clean(&range)).unwrap();
+        writeln!(out, "range: {}", yaml_quote(&range)).unwrap();
         let status = if excerpt.incomplete { "partial" } else { "ok" };
-        writeln!(out, "status: {}", yaml_quote_clean(status)).unwrap();
+        writeln!(out, "status: {}", yaml_quote(status)).unwrap();
     }
     out.push_str("---\n\n");
     out
@@ -790,15 +800,19 @@ mod tests {
 
     #[test]
     fn frontmatter_quotes_and_escapes_strings_safely() {
-        let session = sample_session();
-        let fm = frontmatter("codex://sess-123", "codex", &session, None);
+        let mut session = sample_session();
+        session.directory = "/work/My  Project".into();
+        let long_id = "id-".to_owned() + &"x".repeat(520);
+        session.id.clone_from(&long_id);
+        let uri = format!("codex://{long_id}");
+        let fm = frontmatter(&uri, "codex", &session, None);
         assert!(fm.starts_with("---\n"));
         assert!(fm.ends_with("---\n\n"));
-        assert!(fm.contains("uri: \"codex://sess-123\"\n"));
+        assert!(fm.contains(&format!("uri: \"{uri}\"\n")));
         assert!(fm.contains("provider: \"codex\"\n"));
-        assert!(fm.contains("id: \"sess-123\"\n"));
+        assert!(fm.contains(&format!("id: \"{long_id}\"\n")));
         assert!(fm.contains(
-            "title: \"Fix: \\\"auth\\\" --- injected: true [31m\\\\path\"\n"
+            "title: \"Fix: \\\"auth\\\"\\n---\\ninjected: true\\u001b[31m\\\\path\"\n"
         ));
         assert!(
             fm.contains("created_at: \"2026-01-15T10:00:00.000000+00:00\"\n")
@@ -807,7 +821,7 @@ mod tests {
             fm.contains("updated_at: \"2026-01-15T12:30:00.000000+00:00\"\n")
         );
         assert!(fm.contains("project: \"proj-alpha\"\n"));
-        assert!(fm.contains("working_directory: \"/workspace/my:app\"\n"));
+        assert!(fm.contains("working_directory: \"/work/My  Project\"\n"));
         assert!(fm.contains("model: \"gpt-5.2\"\n"));
         assert!(fm.contains("message_count: 7\n"));
         assert!(!fm.contains("locator:"));
@@ -833,9 +847,11 @@ mod tests {
     }
 
     #[test]
-    fn frontmatter_includes_excerpt_metadata_and_escapes_line_separators() {
+    fn frontmatter_includes_excerpt_metadata_and_escapes_nonprintable_yaml() {
         let mut session = sample_session();
-        session.title = "line1\u{2028}line2\u{2029}end".into();
+        session.title =
+            "line1\u{2028}line2\u{2029}nonchar\u{fffe}\u{ffff}\u{1fffe}end"
+                .into();
         let excerpt = ExcerptFrontmatter {
             locator: "rev123:4",
             range: 1..6,
@@ -843,11 +859,11 @@ mod tests {
         };
         let fm =
             frontmatter("codex://sess-123", "codex", &session, Some(&excerpt));
-        assert!(fm.contains("title: \"line1 line2 end\"\n"));
-        assert_eq!(
-            yaml_quote_clean("line1\u{2028}line2\u{2029}end"),
-            "\"line1\\u2028line2\\u2029end\""
-        );
+        assert!(fm.contains(
+            "title: \"line1\\u2028line2\\u2029nonchar\\ufffe\\uffff\\U0001fffeend\"\n"
+        ));
+        assert!(!fm.contains('\u{fffe}'));
+        assert!(!fm.contains('\u{ffff}'));
         assert!(fm.contains("locator: \"rev123:4\"\n"));
         assert!(fm.contains("range: \"2-6\"\n"));
         assert!(fm.contains("status: \"partial\"\n"));

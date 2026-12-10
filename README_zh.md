@@ -216,10 +216,10 @@ agent-dump config view
 
 ### 友好 Markdown 导出（`--frontmatter` 与 `--readable-names`）
 
-两个参数均默认关闭（不改变既有导出行为），支持 `export` / URI 模式（整条会话与 `--message` 片段）、`--interactive` 和 `browse`；在非导出模式（`mcp`、`list`、`search`、`head`、`read`、`read-prompt`、`collect`、`stats`、`providers`、`reindex`、`config` 及 `--message --json`）下会明确报错拒绝。
+两个参数均默认关闭（不改变既有导出行为），支持 `export` / URI 模式（整条会话与 `--message` 片段）、`--interactive` 和 `browse`。其中 `--frontmatter` 要求 `--format` 包含 `markdown`，`--readable-names` 要求至少包含一种文件导出格式（均支持与 `print` 组合，如 `--format print,markdown`）。在非导出模式（`mcp`、`list`、`search`、`head`、`read`、`read-prompt`、`collect`、`stats`、`providers`、`reindex`、`config` 及 `--message --json`）以及纯打印或不含 Markdown 的不适用组合下，都会明确报错拒绝。
 
 - **`--frontmatter`**：在导出的 Markdown 文件顶部写入安全 YAML 转义的 frontmatter（`---\n...\n---\n\n`），包含规范化 `uri`（`scheme://<id>`）、`provider`、`id`、`title`（非空时）、UTC ISO 8601 格式的 `created_at` / `updated_at`、已知的 `project` / `working_directory`、`model` 与精确 `message_count`（未知时省略）。`--message` 片段导出还会附带 `locator`、`range`（`"<start>-<end>"`）和 `status`（`"ok"` | `"partial"`）。
-- **`--readable-names`**：生成确定性且无碰撞的文件名 `<YYYY-MM-DD>-<slug>-<short8><后缀>`（基于本地 `created_at` 日期、最长 48 字符的 ASCII 小写标题 slug（为空时回退 `"session"`）以及 `session.id` 的 8 位 SHA-256 十六进制前缀）。保留所有路径安全检查（禁止保留设备名、禁止符号链接、禁止写入 Provider 源目录）。
+- **`--readable-names`**：生成确定性且无碰撞的文件名 `<YYYY-MM-DD>-<slug>-<short8><后缀>`（基于本地 `created_at` 日期、最长 48 字符的 ASCII 小写标题 slug（为空时回退 `"session"`）以及 `session.id` 的 8 位 SHA-256 十六进制前缀；若两个不同会话发生 `short8` 前缀碰撞，自动确定性扩展为 32 位 SHA-256 前缀消歧）。保留所有路径安全检查（禁止保留设备名、禁止符号链接、禁止写入 Provider 源目录）。
 
 ```bash
 agent-dump export codex://SESSION_ID --format markdown --frontmatter --readable-names --output ~/Obsidian/AI-Sessions
@@ -229,8 +229,8 @@ agent-dump export codex://SESSION_ID --format markdown --frontmatter --readable-
 
 `agent-dump mcp` 启动严格只读的本地 stdio MCP 服务器，通过 stdin/stdout 以按行分隔的 JSON-RPC 2.0 通信（诊断仅输出到 stderr），暴露 5 个只读工具：
 
-- `list_sessions` — 列出候选会话（支持 `days`/`since`/`until`、`time_field`、`provider`、`path`、`role`、`file`、`model`、`has`、`query`、`limit`）
-- `search_sessions` — 全文检索（可选 `locate: true` 返回消息定位符）
+- `list_sessions` — 列出候选会话（参数：`days`/`since`/`until`、`time_field`、`provider`、`path`、`query`、`limit`；`role:`、`file:`、`model:`、`has:` 等结构化条件通过 `query` 传入，例如 `{"query": "role:user has:error"}`）
+- `search_sessions` — 全文检索（参数：`terms`，可选 `days`/`since`/`until`、`time_field`、`provider`、`path`、`query`、`limit`，以及 `locate: true` 返回消息定位符）
 - `head_session` — 获取单条会话轻量元数据
 - `read_session_page` — 有界游标分页读取正文（`limit`、`max_chars`、`order`、`role`、`match`、`since`、`until`、`details`、`cursor`）
 - `get_message_context` — 读取消息定位符前后上下文（`before`、`after`）
@@ -348,7 +348,7 @@ agent-dump browse --search "database lock" --format markdown --frontmatter --rea
 - `s`：在当前范围搜索会话 · `/`：会话内字面查找 · `c`：清空搜索词（保留其他筛选）· `n`/`N`：下一条/上一条命中。
 - `Enter`（正文区）：展开或收起当前焦点块的工具详情（折叠态以紧凑 `✓`/`✗`/`·` 状态摘要行显示）· `t`：切换全部块的工具详情。
 - `y`：复制会话 URI（OSC 52）· `Y`：复制当前消息或摘录正文（OSC 52）· `C`：复制带 `source: <uri>#msg-<start>-<end>` 出处头的 Markdown 摘录（OSC 52）。
-- `.`：切换当前目录（`--here`）筛选 · `p`：循环切换来源筛选 · `d`：循环切换天数窗口（`7` → `30` → `90` → `365`；指定 `--since`/`--until` 时固定）· `f`：切换 `has:error` 筛选 · `r`：原地刷新并清缓存。
+- `.`：切换当前目录（`--here`）筛选（查询已固定其他 `path:`/`cwd:` 时不可切换）· `p`：循环切换来源筛选 · `d`：循环切换天数窗口（`7` → `30` → `90` → `365`，包含启动时指定的自定义 `--days`；指定 `--since`/`--until` 时固定）· `f`：切换 `has:error` 筛选 · `r`：原地刷新并清缓存。
 - `x`：预览命中消息及前后各 3 条（`+`/`-` 调半径，`x`/`Esc` 退出预览）。
 - `空格`：标记批量导出会话 · `e`：导出预览范围、已标记会话或当前会话（遵循 `--format`、`--output`、`--frontmatter`、`--readable-names`，默认 `json`，不支持 `print`）。
 - `?`：查看帮助与当前范围 · `q`/`Esc`/`Ctrl-C`：退出。

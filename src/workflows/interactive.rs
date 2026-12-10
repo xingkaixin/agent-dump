@@ -274,6 +274,7 @@ struct Batch<'a> {
     operation: &'a Operation,
     configured: &'a str,
     collisions: HashSet<(usize, usize)>,
+    disambiguated: HashSet<usize>,
     output_dirs: HashMap<usize, Result<export::OutputDir, String>>,
     cache: Option<SessionDataCache>,
     needs_raw: bool,
@@ -292,6 +293,7 @@ impl Batch<'_> {
             operation,
             configured,
             ref collisions,
+            ref disambiguated,
             ref output_dirs,
             ref cache,
             needs_raw,
@@ -350,6 +352,38 @@ impl Batch<'_> {
                     .and_then(|r| r.as_ref().ok())
                     .map(std::ops::Deref::deref)
             });
+        let force_long = disambiguated.contains(&position);
+        let export_options = operation.export;
+        let session_export = export::SessionExport {
+            provider: group.provider.as_ref(),
+            provider_name: group.info.name,
+            canonical_uri: &uri,
+            session,
+            uri: &uri,
+            data: prepared,
+            raw: &raw,
+            options: export_options,
+        };
+        let resolved_stem: crate::Result<String> = match output_dirs.get(&g) {
+            Some(Ok(dir)) => {
+                session_export.resolve_stem(dir, &operation.formats, force_long)
+            }
+            Some(Err(message)) => Err(message.clone().into()),
+            None => {
+                let base = export::output_base(
+                    operation.output.as_deref(),
+                    configured,
+                )
+                .join(group.info.name);
+                export::OutputDir::prepare(&base).and_then(|dir| {
+                    session_export.resolve_stem(
+                        &dir,
+                        &operation.formats,
+                        force_long,
+                    )
+                })
+            }
+        };
         for (f, &format) in operation.formats.iter().enumerate() {
             if collisions.contains(&(position, f)) {
                 let base = export::output_base(
@@ -357,12 +391,13 @@ impl Batch<'_> {
                     configured,
                 )
                 .join(group.info.name);
-                let path = export::target(
+                let path = export::target_with_disambiguation(
                     session,
                     &base,
                     format,
                     raw.as_ref().ok(),
                     operation.export.readable_names,
+                    force_long,
                 )?;
                 let error = ProviderError::Cause {
                     kind: "ExportPathCollisionError",
@@ -409,38 +444,38 @@ impl Batch<'_> {
                 )?;
                 continue;
             }
-            let export_options = operation.export;
-            let export_result = match output_dirs.get(&g) {
-                Some(Ok(dir)) => (export::SessionExport {
-                    provider: group.provider.as_ref(),
-                    provider_name: group.info.name,
-                    canonical_uri: &uri,
-                    session,
-                    uri: &uri,
-                    data: prepared,
-                    raw: &raw,
-                    options: export_options,
-                })
-                .write_to(dir, format, None),
-                Some(Err(message)) => Err(message.clone().into()),
-                None => {
+            let export_result = match (&resolved_stem, output_dirs.get(&g)) {
+                (Ok(stem), Some(Ok(dir))) => {
+                    session_export.write_to_with_stem(dir, format, None, stem)
+                }
+                (Ok(stem), None) => {
                     let base = export::output_base(
                         operation.output.as_deref(),
                         configured,
                     )
                     .join(group.info.name);
-                    (export::SessionExport {
-                        provider: group.provider.as_ref(),
-                        provider_name: group.info.name,
-                        canonical_uri: &uri,
-                        session,
-                        uri: &uri,
-                        data: prepared,
-                        raw: &raw,
-                        options: export_options,
+                    export::OutputDir::prepare(&base).and_then(|dir| {
+                        session_export
+                            .write_to_with_stem(&dir, format, None, stem)
                     })
-                    .write(format, &base, None)
                 }
+                (Err(error), _) => {
+                    write!(
+                        written.out,
+                        "{}",
+                        Diagnostic::read_failed(
+                            error.as_ref(),
+                            render_search_roots(
+                                group.info,
+                                group.provider.as_ref()
+                            ),
+                            zh
+                        )
+                        .render(zh)
+                    )?;
+                    continue;
+                }
+                (_, Some(Err(message))) => Err(message.clone().into()),
             };
             match export_result {
                 Ok(path) => {
@@ -505,64 +540,91 @@ pub fn export(
         HashMap::new();
     let mut output_dirs: HashMap<usize, Result<export::OutputDir, String>> =
         HashMap::new();
-    let mut targets: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
     let output_root =
         export::output_base(operation.output.as_deref(), configured);
-    for (position, &(g, index)) in picks.iter().enumerate() {
+    for &(g, _) in picks {
         let group = &groups[g];
-        let (base, absolute_base, folded_prefix) = match base_dirs.entry(g) {
-            std::collections::hash_map::Entry::Occupied(entry) => {
-                entry.into_mut()
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            base_dirs.entry(g)
+        {
+            let base = output_root.join(group.info.name);
+            let absolute = project_path(&path_text(&base))?;
+            let mut prefix = path_text(&absolute);
+            if !prefix.ends_with('/') {
+                prefix.push('/');
             }
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let base = output_root.join(group.info.name);
-                let absolute = project_path(&path_text(&base))?;
-                let mut prefix = path_text(&absolute);
-                if !prefix.ends_with('/') {
-                    prefix.push('/');
+            let normalized: String = prefix.nfc().collect();
+            let folded = caseless::default_case_fold_str(&normalized);
+            output_dirs.insert(
+                g,
+                export::OutputDir::prepare(&base)
+                    .map_err(|error| error.to_string()),
+            );
+            entry.insert((base, absolute, folded));
+        }
+    }
+    let collect_targets = |disambiguated: &HashSet<usize>| {
+        let mut targets: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+        for (position, &(g, index)) in picks.iter().enumerate() {
+            let group = &groups[g];
+            let (base, absolute_base, folded_prefix) = &base_dirs[&g];
+            let session = &group.sessions[index];
+            let raw = needs_raw.then(|| group.provider.raw_export(session));
+            let force_long = disambiguated.contains(&position);
+            for (f, &format) in operation.formats.iter().enumerate() {
+                let raw_ref = raw.as_ref().and_then(|r| r.as_ref().ok());
+                if let Ok(path) = export::target_with_disambiguation(
+                    session,
+                    base,
+                    format,
+                    raw_ref,
+                    operation.export.readable_names,
+                    force_long,
+                ) {
+                    let file_name = path.file_name().unwrap();
+                    let key = if let Some(name_str) = file_name.to_str()
+                        && name_str.bytes().all(|b| {
+                            b.is_ascii_lowercase()
+                                || b.is_ascii_digit()
+                                || matches!(b, b'_' | b'-' | b'.' | b'~')
+                        }) {
+                        let mut combined = String::with_capacity(
+                            folded_prefix.len() + name_str.len(),
+                        );
+                        combined.push_str(folded_prefix);
+                        combined.push_str(name_str);
+                        combined
+                    } else {
+                        let absolute = absolute_base.join(file_name);
+                        let normalized: String =
+                            path_text(&absolute).nfc().collect();
+                        caseless::default_case_fold_str(&normalized)
+                    };
+                    targets.entry(key).or_default().push((position, f));
                 }
-                let normalized: String = prefix.nfc().collect();
-                let folded = caseless::default_case_fold_str(&normalized);
-                output_dirs.insert(
-                    g,
-                    export::OutputDir::prepare(&base)
-                        .map_err(|error| error.to_string()),
-                );
-                entry.insert((base, absolute, folded))
             }
-        };
-        let session = &group.sessions[index];
-        let raw = needs_raw.then(|| group.provider.raw_export(session));
-        for (f, &format) in operation.formats.iter().enumerate() {
-            let raw_ref = raw.as_ref().and_then(|r| r.as_ref().ok());
-            if let Ok(path) = export::target(
-                session,
-                base,
-                format,
-                raw_ref,
-                operation.export.readable_names,
-            ) {
-                let file_name = path.file_name().unwrap();
-                let key = if let Some(name_str) = file_name.to_str()
-                    && name_str.bytes().all(|b| {
-                        b.is_ascii_lowercase()
-                            || b.is_ascii_digit()
-                            || matches!(b, b'_' | b'-' | b'.' | b'~')
-                    }) {
-                    let mut combined = String::with_capacity(
-                        folded_prefix.len() + name_str.len(),
-                    );
-                    combined.push_str(folded_prefix);
-                    combined.push_str(name_str);
-                    combined
-                } else {
-                    let absolute = absolute_base.join(file_name);
-                    let normalized: String =
-                        path_text(&absolute).nfc().collect();
-                    caseless::default_case_fold_str(&normalized)
-                };
-                targets.entry(key).or_default().push((position, f));
+        }
+        targets
+    };
+    let mut disambiguated = HashSet::new();
+    let mut targets = collect_targets(&disambiguated);
+    if operation.export.readable_names {
+        for entries in targets.values().filter(|v| v.len() > 1) {
+            let distinct_ids: HashSet<&str> = entries
+                .iter()
+                .map(|&(pos, _)| {
+                    let (g, index) = picks[pos];
+                    groups[g].sessions[index].id.as_str()
+                })
+                .collect();
+            if distinct_ids.len() > 1 {
+                for &(pos, _) in entries {
+                    disambiguated.insert(pos);
+                }
             }
+        }
+        if !disambiguated.is_empty() {
+            targets = collect_targets(&disambiguated);
         }
     }
     let collisions: HashSet<_> = targets
@@ -576,6 +638,7 @@ pub fn export(
         operation,
         configured,
         collisions,
+        disambiguated,
         output_dirs,
         cache,
         needs_raw,

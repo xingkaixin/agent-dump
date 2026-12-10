@@ -475,6 +475,42 @@ def test_export_friendly_help_presence_by_subcommand(
             "stderr",
             "--frontmatter, --readable-names 不能与 --list 同时使用；仅支持会话导出、--interactive 或 --browse 模式。",
         ),
+        (
+            ["export", URI, "--format", "print", "--frontmatter", "--readable-names"],
+            "en",
+            "stderr",
+            "--frontmatter, --readable-names cannot be used with print-only output; specify a file export format (for example: --format markdown).",
+        ),
+        (
+            [URI, "--message", "abc:1", "--frontmatter"],
+            "en",
+            "stderr",
+            "--frontmatter cannot be used with print-only output; specify a file export format (for example: --format markdown).",
+        ),
+        (
+            [URI, "--message", "abc:1", "--format", "json", "--frontmatter"],
+            "en",
+            "stderr",
+            "--frontmatter requires markdown in --format (for example: --format markdown or --format json,markdown).",
+        ),
+        (
+            ["export", URI, "--frontmatter"],
+            "en",
+            "stderr",
+            "--frontmatter requires markdown in --format (for example: --format markdown or --format json,markdown).",
+        ),
+        (
+            ["export", URI, "--frontmatter"],
+            "zh",
+            "stderr",
+            "--frontmatter 需要 --format 包含 markdown（例如：--format markdown 或 --format json,markdown）。",
+        ),
+        (
+            ["browse", "--frontmatter"],
+            "en",
+            "stderr",
+            "--frontmatter requires markdown in --format (for example: --format markdown or --format json,markdown).",
+        ),
     ],
 )
 def test_specific_conflict_diagnostics(

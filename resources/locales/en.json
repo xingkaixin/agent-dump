@@ -485,5 +485,7 @@
   "CLI_FRONTMATTER_HELP": "Prepend YAML metadata frontmatter to exported Markdown files",
   "CLI_READABLE_NAMES_HELP": "Use deterministic readable export filenames (<YYYY-MM-DD>-<slug>-<short8>)",
   "EXPORT_OPTION_REQUIRES_EXPORT": "{options} can only be used with session export, --interactive, or --browse mode.",
-  "EXPORT_OPTION_MODE_CONFLICT": "{options} cannot be used with {mode}; supported modes are session export, --interactive, and --browse."
+  "EXPORT_OPTION_MODE_CONFLICT": "{options} cannot be used with {mode}; supported modes are session export, --interactive, and --browse.",
+  "EXPORT_OPTION_REQUIRES_FILE_FORMAT": "{options} cannot be used with print-only output; specify a file export format (for example: --format markdown).",
+  "FRONTMATTER_REQUIRES_MARKDOWN": "--frontmatter requires markdown in --format (for example: --format markdown or --format json,markdown)."
 }

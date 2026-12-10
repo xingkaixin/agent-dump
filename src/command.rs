@@ -330,6 +330,39 @@ fn mcp_conflict_error(args: &Args, zh: bool) -> Option<String> {
     })
 }
 
+fn export_format_option_error(
+    args: &Args,
+    formats: &[output_formats::OutputFormat],
+    zh: bool,
+) -> Option<String> {
+    if !args.frontmatter && !args.readable_names {
+        return None;
+    }
+    let writes_files = formats
+        .iter()
+        .any(|format| *format != output_formats::OutputFormat::Print);
+    if !writes_files {
+        let options: Vec<_> = [
+            (args.frontmatter, "--frontmatter"),
+            (args.readable_names, "--readable-names"),
+        ]
+        .into_iter()
+        .filter_map(|(present, label)| present.then_some(label))
+        .collect();
+        return Some(i18n::t(
+            "EXPORT_OPTION_REQUIRES_FILE_FORMAT",
+            zh,
+            &[("options", options.join(", "))],
+        ));
+    }
+    if args.frontmatter
+        && !formats.contains(&output_formats::OutputFormat::Markdown)
+    {
+        return Some(i18n::t("FRONTMATTER_REQUIRES_MARKDOWN", zh, &[]));
+    }
+    None
+}
+
 fn export_option_error(args: &Args, mode: Mode, zh: bool) -> Option<String> {
     let supports_export_options =
         matches!(mode, Mode::Interactive | Mode::Browse)
@@ -1001,6 +1034,10 @@ fn interactive(
         }
         return Ok(false);
     }
+    if let Some(message) = export_format_option_error(&args, &formats, zh) {
+        eprintln!("{message}");
+        return Ok(false);
+    }
     let operation = crate::workflows::interactive::Operation {
         query,
         scope,
@@ -1059,6 +1096,14 @@ fn uri(
         })
     {
         eprintln!("{}", i18n::t("MESSAGE_EXPORT_FORMAT_ERROR", zh, &[]));
+        return Ok(false);
+    }
+    if !args.head
+        && !args.read
+        && !args.read_prompt
+        && let Some(message) = export_format_option_error(&args, &formats, zh)
+    {
+        eprintln!("{message}");
         return Ok(false);
     }
     let read = read_operation(&mut args, read_dates);

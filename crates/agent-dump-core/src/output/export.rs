@@ -97,35 +97,204 @@ pub fn readable_slug(title: &str) -> String {
     }
 }
 
-pub fn readable_stem(
+fn readable_stem_with_hash_bytes(
     session: &crate::session::Session,
+    hash_bytes: usize,
 ) -> crate::Result<String> {
     let _ = filename(&session.id)?;
     let date = session.created_at.local_date();
     let slug = readable_slug(&session.title);
     let digest = Sha256::digest(session.id.as_bytes());
+    let mut suffix = String::with_capacity(hash_bytes * 2);
+    for byte in &digest[..hash_bytes] {
+        write!(suffix, "{byte:02x}")?;
+    }
     let stem = format!(
-        "{:04}-{:02}-{:02}-{slug}-{:02x}{:02x}{:02x}{:02x}",
+        "{:04}-{:02}-{:02}-{slug}-{suffix}",
         date.year(),
         date.month(),
         date.day(),
-        digest[0],
-        digest[1],
-        digest[2],
-        digest[3],
     );
     filename(&stem)
+}
+
+pub fn readable_stem(
+    session: &crate::session::Session,
+) -> crate::Result<String> {
+    readable_stem_with_hash_bytes(session, 4)
+}
+
+pub fn readable_stem_long(
+    session: &crate::session::Session,
+) -> crate::Result<String> {
+    readable_stem_with_hash_bytes(session, 16)
 }
 
 fn session_stem(
     session: &crate::session::Session,
     readable_names: bool,
+    force_long: bool,
 ) -> crate::Result<String> {
-    if readable_names {
-        readable_stem(session)
-    } else {
+    if !readable_names {
         filename(&session.id)
+    } else if force_long {
+        readable_stem_long(session)
+    } else {
+        readable_stem(session)
     }
+}
+
+#[derive(Clone, Copy)]
+enum ExistingKind<'a> {
+    Json,
+    Markdown,
+    RawFile(&'a Path),
+}
+
+fn read_raw_source_bytes(source: &Path) -> crate::Result<Vec<u8>> {
+    if !crate::storage::zstd::compressed(source) {
+        return Ok(fs::read(source)?);
+    }
+    let (frames, _) = crate::storage::zstd::frames(&fs::read(source)?)
+        .map_err(|error| format!("{}: {error}", source.display()))?;
+    let total: usize = frames.iter().map(Vec::len).sum();
+    let mut out = Vec::with_capacity(total);
+    for frame in frames {
+        out.extend_from_slice(&frame);
+    }
+    Ok(out)
+}
+
+fn existing_file_belongs_to_session(
+    path: &Path,
+    kind: ExistingKind<'_>,
+    session: &crate::session::Session,
+    canonical_uri: &str,
+    uri: &str,
+) -> bool {
+    match kind {
+        ExistingKind::Json => {
+            let Ok(bytes) = fs::read(path) else {
+                return false;
+            };
+            let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            else {
+                return false;
+            };
+            value.get("id").and_then(serde_json::Value::as_str)
+                == Some(session.id.as_str())
+                || value
+                    .pointer("/data/uri")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(canonical_uri)
+        }
+        ExistingKind::Markdown => {
+            use std::io::Read;
+            let Ok(file) = fs::File::open(path) else {
+                return false;
+            };
+            let mut buf = Vec::new();
+            if file.take(64 * 1024).read_to_end(&mut buf).is_err() {
+                return false;
+            }
+            let text = String::from_utf8_lossy(&buf).replace("\r\n", "\n");
+            if let Some(rest) = text.strip_prefix("---\n") {
+                let expected_id = format!(
+                    "id: {}",
+                    crate::output::render::yaml_quote(&session.id)
+                );
+                let expected_uri = format!(
+                    "uri: {}",
+                    crate::output::render::yaml_quote(canonical_uri)
+                );
+                for line in rest.lines() {
+                    if line == "---" {
+                        break;
+                    }
+                    if line == expected_id || line == expected_uri {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            let expected_canonical = format!(
+                "- URI: `{}`",
+                crate::output::render::safe_line(canonical_uri)
+            );
+            let expected_uri =
+                format!("- URI: `{}`", crate::output::render::safe_line(uri));
+            text.lines()
+                .take(8)
+                .any(|line| line == expected_canonical || line == expected_uri)
+        }
+        ExistingKind::RawFile(source) => {
+            let Ok(existing) = fs::read(path) else {
+                return false;
+            };
+            let Ok(expected) = read_raw_source_bytes(source) else {
+                return false;
+            };
+            existing == expected
+        }
+    }
+}
+
+fn check_stem_conflict(
+    dir: &OutputDir,
+    stem: &str,
+    checks: &[(String, ExistingKind<'_>)],
+    session: &crate::session::Session,
+    canonical_uri: &str,
+    uri: &str,
+) -> Option<PathBuf> {
+    for (suffix, kind) in checks {
+        let destination = dir.directory.join(format!("{stem}{suffix}"));
+        if destination.is_symlink() || !destination.is_file() {
+            continue;
+        }
+        if !existing_file_belongs_to_session(
+            &destination,
+            *kind,
+            session,
+            canonical_uri,
+            uri,
+        ) {
+            return Some(dir.output.join(format!("{stem}{suffix}")));
+        }
+    }
+    None
+}
+
+fn resolve_readable_stem(
+    dir: &OutputDir,
+    session: &crate::session::Session,
+    canonical_uri: &str,
+    uri: &str,
+    checks: &[(String, ExistingKind<'_>)],
+    force_long: bool,
+) -> crate::Result<String> {
+    if !force_long {
+        let short = readable_stem(session)?;
+        if check_stem_conflict(dir, &short, checks, session, canonical_uri, uri)
+            .is_none()
+        {
+            return Ok(short);
+        }
+    }
+    let long = readable_stem_long(session)?;
+    if let Some(conflict) =
+        check_stem_conflict(dir, &long, checks, session, canonical_uri, uri)
+    {
+        return Err(crate::providers::error::ProviderError::Cause {
+            kind: "ExportPathCollisionError",
+            message: format!(
+                "output path already belongs to another session: {}",
+                crate::storage::source_io::path_text(&conflict)
+            ),
+        }
+        .into());
+    }
+    Ok(long)
 }
 
 pub struct OutputDir {
@@ -303,13 +472,56 @@ pub struct Excerpt<'a> {
 }
 
 impl Excerpt<'_> {
+    pub fn resolve_stem(
+        &self,
+        formats: &[crate::output::formats::OutputFormat],
+        output: &Path,
+    ) -> crate::Result<String> {
+        use crate::output::formats::OutputFormat;
+        if !self.options.readable_names {
+            return filename(&self.session.id);
+        }
+        let dir = OutputDir::prepare(output)?;
+        let base_suffix =
+            format!(".messages-{}-{}", self.range.start + 1, self.range.end);
+        let checks: Vec<_> = formats
+            .iter()
+            .filter_map(|format| match format {
+                OutputFormat::Json => {
+                    Some((format!("{base_suffix}.json"), ExistingKind::Json))
+                }
+                OutputFormat::Markdown => {
+                    Some((format!("{base_suffix}.md"), ExistingKind::Markdown))
+                }
+                OutputFormat::Raw | OutputFormat::Print => None,
+            })
+            .collect();
+        resolve_readable_stem(
+            &dir,
+            self.session,
+            self.uri,
+            self.uri,
+            &checks,
+            false,
+        )
+    }
+
     pub fn write(
         &self,
         format: crate::output::formats::OutputFormat,
         output: &Path,
     ) -> crate::Result<PathBuf> {
+        let stem = self.resolve_stem(&[format], output)?;
+        self.write_with_stem(format, output, &stem)
+    }
+
+    pub fn write_with_stem(
+        &self,
+        format: crate::output::formats::OutputFormat,
+        output: &Path,
+        stem: &str,
+    ) -> crate::Result<PathBuf> {
         use crate::output::formats::OutputFormat;
-        let stem = session_stem(self.session, self.options.readable_names)?;
         let suffix =
             format!(".messages-{}-{}", self.range.start + 1, self.range.end);
         match format {
@@ -322,7 +534,7 @@ impl Excerpt<'_> {
                     self.incomplete,
                 );
                 json_with_stem(
-                    &stem,
+                    stem,
                     &document,
                     output,
                     &format!("{suffix}.json"),
@@ -353,12 +565,7 @@ impl Excerpt<'_> {
                 } else {
                     body
                 };
-                markdown_with_stem(
-                    &stem,
-                    &text,
-                    output,
-                    &format!("{suffix}.md"),
-                )
+                markdown_with_stem(stem, &text, output, &format!("{suffix}.md"))
             }
             OutputFormat::Raw | OutputFormat::Print => {
                 Err("Context exports support only JSON and Markdown".into())
@@ -378,6 +585,49 @@ pub struct SessionExport<'a> {
     pub options: ExportOptions,
 }
 impl SessionExport<'_> {
+    pub fn resolve_stem(
+        &self,
+        dir: &OutputDir,
+        formats: &[crate::output::formats::OutputFormat],
+        force_long: bool,
+    ) -> crate::Result<String> {
+        use crate::output::formats::OutputFormat;
+        use crate::providers::contract::RawExport;
+        if !self.options.readable_names {
+            return filename(&self.session.id);
+        }
+        let checks: Vec<_> = formats
+            .iter()
+            .filter_map(|format| match format {
+                OutputFormat::Json => {
+                    Some((".json".to_owned(), ExistingKind::Json))
+                }
+                OutputFormat::Markdown => {
+                    Some((".md".to_owned(), ExistingKind::Markdown))
+                }
+                OutputFormat::Raw => match self.raw {
+                    Ok(RawExport::File(source)) => Some((
+                        ".raw.jsonl".to_owned(),
+                        ExistingKind::RawFile(source),
+                    )),
+                    Ok(RawExport::Session) => {
+                        Some((".raw.json".to_owned(), ExistingKind::Json))
+                    }
+                    Err(_) => None,
+                },
+                OutputFormat::Print => None,
+            })
+            .collect();
+        resolve_readable_stem(
+            dir,
+            self.session,
+            self.canonical_uri,
+            self.uri,
+            &checks,
+            force_long,
+        )
+    }
+
     pub fn write(
         &self,
         format: crate::output::formats::OutputFormat,
@@ -394,13 +644,23 @@ impl SessionExport<'_> {
         format: crate::output::formats::OutputFormat,
         summary: Option<&str>,
     ) -> crate::Result<PathBuf> {
+        let stem = self.resolve_stem(dir, &[format], false)?;
+        self.write_to_with_stem(dir, format, summary, &stem)
+    }
+
+    pub fn write_to_with_stem(
+        &self,
+        dir: &OutputDir,
+        format: crate::output::formats::OutputFormat,
+        summary: Option<&str>,
+        stem: &str,
+    ) -> crate::Result<PathBuf> {
         use crate::output::formats::OutputFormat;
         use crate::providers::contract::RawExport;
-        let stem = session_stem(self.session, self.options.readable_names)?;
         match format {
             OutputFormat::Raw => match self.raw.as_ref().unwrap() {
                 RawExport::File(source) => {
-                    write_stem_in(dir, &stem, ".raw.jsonl", |file| {
+                    write_stem_in(dir, stem, ".raw.jsonl", |file| {
                         if !crate::storage::zstd::compressed(source) {
                             io::copy(&mut fs::File::open(source)?, file)?;
                             return Ok(());
@@ -417,7 +677,7 @@ impl SessionExport<'_> {
                     })
                 }
                 RawExport::Session => {
-                    write_stem_in(dir, &stem, ".raw.json", |file| {
+                    write_stem_in(dir, stem, ".raw.json", |file| {
                         let mut writer =
                             io::BufWriter::with_capacity(64 * 1024, file);
                         serde::Serialize::serialize(
@@ -432,7 +692,7 @@ impl SessionExport<'_> {
                     })
                 }
             },
-            OutputFormat::Json => write_stem_in(dir, &stem, ".json", |file| {
+            OutputFormat::Json => write_stem_in(dir, stem, ".json", |file| {
                 let mut writer = io::BufWriter::with_capacity(64 * 1024, file);
                 self.provider.write_json_payload(
                     self.data.unwrap(),
@@ -457,12 +717,12 @@ impl SessionExport<'_> {
                         self.uri,
                         self.data.unwrap(),
                     ));
-                    write_stem_in(dir, &stem, ".md", |file| {
+                    write_stem_in(dir, stem, ".md", |file| {
                         file.write_all(text.replace('\n', "\r\n").as_bytes())?;
                         Ok(())
                     })
                 } else {
-                    write_stem_in(dir, &stem, ".md", |file| {
+                    write_stem_in(dir, stem, ".md", |file| {
                         let mut writer =
                             io::BufWriter::with_capacity(64 * 1024, file);
                         if let Some(frontmatter) = &header {
@@ -503,6 +763,24 @@ pub fn target(
     raw: Option<&crate::providers::contract::RawExport>,
     readable_names: bool,
 ) -> crate::Result<PathBuf> {
+    target_with_disambiguation(
+        session,
+        output,
+        format,
+        raw,
+        readable_names,
+        false,
+    )
+}
+
+pub fn target_with_disambiguation(
+    session: &crate::session::Session,
+    output: &Path,
+    format: crate::output::formats::OutputFormat,
+    raw: Option<&crate::providers::contract::RawExport>,
+    readable_names: bool,
+    force_long: bool,
+) -> crate::Result<PathBuf> {
     use crate::output::formats::OutputFormat;
     let suffix = match format {
         OutputFormat::Json => ".json",
@@ -519,7 +797,7 @@ pub fn target(
         }
         OutputFormat::Print => unreachable!(),
     };
-    let stem = session_stem(session, readable_names)?;
+    let stem = session_stem(session, readable_names, force_long)?;
     Ok(output.join(format!("{stem}{suffix}")))
 }
 
@@ -595,5 +873,68 @@ mod tests {
 
         let control = make_session("bad\x07id", "Control");
         assert!(readable_stem(&control).is_err());
+    }
+
+    #[test]
+    fn readable_stem_disambiguates_true_short8_hash_collisions() {
+        // Verified real SHA-256 8-hex prefix collision (`d8d1b584`).
+        let a = make_session("sess-coll-24891", "Same Title");
+        let b = make_session("sess-coll-62922", "Same Title");
+        let short_a = readable_stem(&a).unwrap();
+        let short_b = readable_stem(&b).unwrap();
+        assert_eq!(short_a, short_b);
+        assert!(short_a.ends_with("-d8d1b584"), "{short_a}");
+
+        let long_a = readable_stem_long(&a).unwrap();
+        let long_b = readable_stem_long(&b).unwrap();
+        assert_ne!(long_a, long_b);
+        assert!(long_a.starts_with(&short_a));
+        assert!(long_b.starts_with(&short_b));
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = OutputDir::prepare(temp.path()).unwrap();
+        let md_checks = vec![(".md".to_owned(), ExistingKind::Markdown)];
+
+        // Exporting A first takes short8.
+        let stem_a = resolve_readable_stem(
+            &dir,
+            &a,
+            "codex://sess-coll-24891",
+            "codex://sess-coll-24891",
+            &md_checks,
+            false,
+        )
+        .unwrap();
+        assert_eq!(stem_a, short_a);
+        let file_a = dir.directory.join(format!("{stem_a}.md"));
+        fs::write(
+            &file_a,
+            "# Session Dump\n\n- URI: `codex://sess-coll-24891`\n",
+        )
+        .unwrap();
+
+        // Re-exporting A is idempotent on short8.
+        let stem_a_again = resolve_readable_stem(
+            &dir,
+            &a,
+            "codex://sess-coll-24891",
+            "codex://sess-coll-24891",
+            &md_checks,
+            false,
+        )
+        .unwrap();
+        assert_eq!(stem_a_again, short_a);
+
+        // Exporting colliding B disambiguates deterministically to long32.
+        let stem_b = resolve_readable_stem(
+            &dir,
+            &b,
+            "codex://sess-coll-62922",
+            "codex://sess-coll-62922",
+            &md_checks,
+            false,
+        )
+        .unwrap();
+        assert_eq!(stem_b, long_b);
     }
 }

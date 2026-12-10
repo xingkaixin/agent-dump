@@ -216,10 +216,10 @@ Equivalent `agents://` query URI parameters: `agents://<path>?q=<terms>&provider
 
 ### Friendly Markdown exports (`--frontmatter` & `--readable-names`)
 
-Both flags are opt-in (default off, leaving existing exports unchanged) and work in `export` / URI mode (full sessions and `--message` excerpts), `--interactive`, and `browse`. They are rejected with a conflict diagnostic on non-export modes (`mcp`, `list`, `search`, `head`, `read`, `read-prompt`, `collect`, `stats`, `providers`, `reindex`, `config`, and `--message --json`).
+Both flags are opt-in (default off, leaving existing exports unchanged) and work in `export` / URI mode (full sessions and `--message` excerpts), `--interactive`, and `browse`. `--frontmatter` requires `markdown` in `--format`, and `--readable-names` requires at least one file export format (both work alongside `print`, e.g. `--format print,markdown`). Both are rejected with a conflict diagnostic on non-export modes (`mcp`, `list`, `search`, `head`, `read`, `read-prompt`, `collect`, `stats`, `providers`, `reindex`, `config`, and `--message --json`) and on print-only or non-Markdown outputs where they do not apply.
 
 - **`--frontmatter`**: prepends a safely YAML-quoted frontmatter block (`---\n...\n---\n\n`) to exported Markdown files with `uri` (canonical `scheme://<id>`), `provider`, `id`, `title` (if non-empty), `created_at` / `updated_at` (UTC ISO 8601), `project` / `working_directory` (when known), `model` (when known), and `message_count` (exact integer when known). For `--message` Markdown excerpts, it also includes `locator`, `range` (`"<start>-<end>"`), and `status` (`"ok"` | `"partial"`).
-- **`--readable-names`**: writes deterministic, collision-free filenames `<YYYY-MM-DD>-<slug>-<short8><suffix>` using local `created_at` date, an ASCII lowercase title slug (capped at 48 chars, fallback `"session"`), and an 8-char SHA-256 prefix of `session.id`. All path safety guards (reserved names, no symlinks, outside Provider source directories) still apply.
+- **`--readable-names`**: writes deterministic, collision-free filenames `<YYYY-MM-DD>-<slug>-<short8><suffix>` using local `created_at` date, an ASCII lowercase title slug (capped at 48 chars, fallback `"session"`), and an 8-char SHA-256 prefix of `session.id` (automatically disambiguated to a 32-char SHA-256 prefix if two distinct sessions share the same `short8` prefix). All path safety guards (reserved names, no symlinks, outside Provider source directories) still apply.
 
 ```bash
 agent-dump export codex://SESSION_ID --format markdown --frontmatter --readable-names --output ~/Obsidian/AI-Sessions
@@ -229,8 +229,8 @@ agent-dump export codex://SESSION_ID --format markdown --frontmatter --readable-
 
 `agent-dump mcp` starts a strictly read-only local MCP server over stdio using line-delimited JSON-RPC 2.0 on stdin/stdout (diagnostics go to stderr only). It exposes 5 read-only tools:
 
-- `list_sessions` — list sessions with `days`/`since`/`until`, `time_field`, `provider`, `path`, `role`, `file`, `model`, `has`, `query`, `limit`
-- `search_sessions` — full-text search with optional `locate: true` message locators
+- `list_sessions` — list sessions with `days`/`since`/`until`, `time_field`, `provider`, `path`, `query`, `limit` (pass structured facets such as `role:`, `file:`, `model:`, `has:` inside `query`, e.g. `{"query": "role:user has:error"}`)
+- `search_sessions` — full-text search (`terms`, optional `days`/`since`/`until`, `time_field`, `provider`, `path`, `query`, `limit`, and `locate: true` for message locators)
 - `head_session` — lightweight metadata for one session URI
 - `read_session_page` — bounded cursor-paginated transcript reading (`limit`, `max_chars`, `order`, `role`, `match`, `since`, `until`, `details`, `cursor`)
 - `get_message_context` — read surrounding messages around a locator (`before`, `after`)
@@ -348,7 +348,7 @@ agent-dump browse --search "database lock" --format markdown --frontmatter --rea
 - `s`: search sessions in current scope · `/`: find literal phrase in current session · `c`: clear search words (keeps active filters) · `n`/`N`: next/previous matching message.
 - `Enter` (in body): expand/collapse tool details for the focused block (collapsed tools render compact `✓`/`✗`/`·` status summaries) · `t`: toggle tool details for all blocks.
 - `y`: copy session URI (OSC 52) · `Y`: copy focused message or previewed excerpt text (OSC 52) · `C`: copy cited Markdown excerpt with `source: <uri>#msg-<start>-<end>` header (OSC 52).
-- `.`: toggle current directory (`--here`) filter · `p`: cycle provider filter · `d`: cycle day window (`7` → `30` → `90` → `365`; fixed when `--since`/`--until` is set) · `f`: toggle `has:error` filter · `r`: refresh discovery & clear cache.
+- `.`: toggle current directory (`--here`) filter (fixed when another explicit `path:`/`cwd:` is set) · `p`: cycle provider filter · `d`: cycle day window (`7` → `30` → `90` → `365`, including any custom initial `--days`; fixed when `--since`/`--until` is set) · `f`: toggle `has:error` filter · `r`: refresh discovery & clear cache.
 - `x`: preview hit with ±3 surrounding messages (`+`/`-` adjusts radius; `x`/`Esc` exits preview).
 - `Space`: mark sessions for batch export · `e`: export previewed excerpt, marked sessions, or current session (honors `--format`, `--output`, `--frontmatter`, `--readable-names`; default `json`, `print` unsupported).
 - `?`: help & active scope · `q`/`Esc`/`Ctrl-C`: quit.
