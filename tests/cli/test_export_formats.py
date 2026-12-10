@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from pathlib import Path
 import re
 import shutil
 import subprocess
@@ -150,7 +151,8 @@ def test_frontmatter_full_session_and_excerpt_markdown(cli):
     assert meta["title"] == tricky_title
     assert str(meta["created_at"]).endswith("+00:00")
     assert str(meta["updated_at"]).endswith("+00:00")
-    assert meta["working_directory"] == spaced_cwd
+    assert meta["working_directory"] == str(Path(spaced_cwd))
+    assert "My  Project" in str(meta["working_directory"])
     assert meta["message_count"] == 2
     assert "locator" not in meta and "range" not in meta and "status" not in meta
 

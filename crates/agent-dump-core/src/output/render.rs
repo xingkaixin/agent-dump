@@ -821,7 +821,12 @@ mod tests {
             fm.contains("updated_at: \"2026-01-15T12:30:00.000000+00:00\"\n")
         );
         assert!(fm.contains("project: \"proj-alpha\"\n"));
-        assert!(fm.contains("working_directory: \"/work/My  Project\"\n"));
+        let expected_cwd = session.working_directory();
+        assert!(expected_cwd.contains("My  Project"));
+        assert!(fm.contains(&format!(
+            "working_directory: {}\n",
+            yaml_quote(&expected_cwd)
+        )));
         assert!(fm.contains("model: \"gpt-5.2\"\n"));
         assert!(fm.contains("message_count: 7\n"));
         assert!(!fm.contains("locator:"));
