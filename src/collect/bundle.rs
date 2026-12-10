@@ -72,18 +72,40 @@ struct RenderedUnit {
     manifest: ManifestUnit,
 }
 
-fn normalize_lexical(path: &Path) -> PathBuf {
+fn check_prefix_not_symlink(prefix: &Path) -> crate::Result<()> {
+    if cfg!(target_os = "macos")
+        && matches!(prefix.to_str(), Some("/tmp" | "/var" | "/etc"))
+    {
+        return Ok(());
+    }
+    match std::fs::symlink_metadata(prefix) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err("Collect bundle output must not be a symlink".into())
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn normalize_and_check_symlinks(path: &Path) -> crate::Result<PathBuf> {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
                 out.pop();
+                if !out.as_os_str().is_empty() {
+                    check_prefix_not_symlink(&out)?;
+                }
             }
-            other => out.push(other.as_os_str()),
+            other => {
+                out.push(other.as_os_str());
+                check_prefix_not_symlink(&out)?;
+            }
         }
     }
-    out
+    Ok(out)
 }
 
 pub fn prepare_output_dir(output: &Path) -> crate::Result<PathBuf> {
@@ -91,33 +113,13 @@ pub fn prepare_output_dir(output: &Path) -> crate::Result<PathBuf> {
         return Err("Collect bundle output directory must not be empty".into());
     }
     let abs = std::path::absolute(output)?;
-    let normalized = normalize_lexical(&abs);
+    let normalized = normalize_and_check_symlinks(&abs)?;
     guard_output_dir(output, &normalized)?;
     Ok(normalized)
 }
 
 fn check_no_symlink_components(path: &Path) -> crate::Result<()> {
-    let mut prefix = PathBuf::new();
-    for component in path.components() {
-        prefix.push(component);
-        if cfg!(target_os = "macos")
-            && matches!(prefix.to_str(), Some("/tmp" | "/var" | "/etc"))
-        {
-            continue;
-        }
-        match std::fs::symlink_metadata(&prefix) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(
-                    "Collect bundle output must not be a symlink".into()
-                );
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                break;
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
+    let _ = normalize_and_check_symlinks(path)?;
     Ok(())
 }
 

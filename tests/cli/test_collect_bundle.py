@@ -331,6 +331,7 @@ def test_emit_bundle_rejects_source_dir_regular_file_and_symlinks(cli: CliFixtur
         str(symlink_dir / "nested"),
         str(cli.root / "missing-dir" / ".." / "bundle-link"),
         str(symlink_dir / ".." / "escaped-bundle"),
+        str(cli.root / "missing-dir" / ".." / "bundle-link" / ".." / "mixed-bundle"),
     ]:
         link_fail = cli.run(*ARGS, "--emit-bundle", "--output", bad_target, "--lang", "en")
         assert link_fail.returncode == 1
@@ -338,6 +339,7 @@ def test_emit_bundle_rejects_source_dir_regular_file_and_symlinks(cli: CliFixtur
         assert "symlink" in link_fail.stderr
     assert not any(real_dir.iterdir())
     assert not (cli.root / "escaped-bundle").exists()
+    assert not (cli.root / "mixed-bundle").exists()
 
     # Path with .. traversing through a missing dir under source must not create directories inside source
     dotdot_out = cli.root / "sources" / "codex" / "phantom" / ".." / ".." / ".." / "folded-bundle"
