@@ -88,7 +88,7 @@ def test_emit_bundle_slices_multi_day_excludes_non_visible_and_is_deterministic(
 
     units = manifest["units"]
     assert [u["date"] for u in units] == ["2026-01-14", "2026-01-15"]
-    expected_project = str(Path(f"{cli.root.drive}/project"))
+    expected_project = str(Path("/project"))
     uri = f"codex://{IDENTITY}"
     unit_texts: dict[str, str] = {}
     for unit in units:
