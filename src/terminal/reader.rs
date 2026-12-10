@@ -2310,13 +2310,65 @@ fn compact_time(time: &str, tight: bool) -> &str {
     }
 }
 
+fn fit_model(model: &str, max: usize) -> String {
+    if model.width() <= max {
+        return model.to_owned();
+    }
+    if max <= 1 {
+        return "…".repeat(max);
+    }
+    // Preserve the version suffix (e.g. `-4-5` vs `-4-6`, `5.4` vs `5.5`)
+    // via middle elision instead of clipping the right end off.
+    let chars: Vec<char> = model.chars().collect();
+    let keep = max - 1;
+    let tail_budget = (keep.div_ceil(2)).clamp(3, 5).min(keep);
+    let mut tail_chars = Vec::new();
+    let mut tail_width = 0;
+    for &ch in chars.iter().rev() {
+        let w = ch.width().unwrap_or(0);
+        if tail_width + w > tail_budget {
+            break;
+        }
+        tail_chars.push(ch);
+        tail_width += w;
+    }
+    tail_chars.reverse();
+    let head_budget = keep.saturating_sub(tail_width);
+    let mut out = String::new();
+    let mut head_width = 0;
+    for &ch in &chars[..chars.len().saturating_sub(tail_chars.len())] {
+        let w = ch.width().unwrap_or(0);
+        if head_width + w > head_budget {
+            break;
+        }
+        out.push(ch);
+        head_width += w;
+    }
+    out.push('…');
+    out.extend(tail_chars);
+    out
+}
+
+fn append_place(base: String, place: &str, avail: usize) -> String {
+    if place.is_empty() {
+        return base;
+    }
+    let sep = " · ";
+    let used = base.width() + sep.width();
+    if used + 3 > avail {
+        return base;
+    }
+    let room = avail - used;
+    format!("{base}{sep}{}", fit(place, room))
+}
+
 fn format_entry_meta(entry: &Entry, provider: usize, avail: usize) -> String {
     let mut tail = Vec::new();
     if !entry.model.is_empty() {
         let model = if entry.place.is_empty() {
             entry.model.clone()
         } else {
-            fit(&entry.model, 16)
+            fit_model(&entry.model, 18)
         };
         tail.push(model);
     }
@@ -2342,22 +2394,36 @@ fn format_entry_meta(entry: &Entry, provider: usize, avail: usize) -> String {
     if full.width() <= avail || entry.model.is_empty() {
         return full;
     }
-    // Narrow list (e.g. 90-column split in search mode): keep provider,
-    // compact date/time, and model visible instead of letting padding push
-    // the model off the right edge.
+    // Compact layout when the full line overflows: keep provider, compact
+    // time, full/middle-elided model (preserving version suffix), and fill
+    // any remaining columns with the truncated workspace name.
     let prov = fit(&entry.provider, 12);
-    let model = fit(&entry.model, 14);
     let med_time = compact_time(&entry.time, false);
-    let with_count = format!("{prov} {med_time} {} · {model}", entry.count);
-    if with_count.width() <= avail {
-        return with_count;
-    }
-    let with_time = format!("{prov} {med_time} · {model}");
-    if with_time.width() <= avail {
-        return with_time;
-    }
     let short_time = compact_time(&entry.time, true);
-    format!("{prov} {short_time} · {model}")
+
+    let candidates = [
+        format!("{prov} {med_time} {}", entry.count),
+        format!("{prov} {med_time}"),
+        format!("{prov} {short_time}"),
+        fit(&entry.provider, 8),
+    ];
+    let sep = " · ";
+    for prefix in &candidates {
+        let prefix_sep = prefix.width() + sep.width();
+        if prefix_sep + entry.model.width() <= avail {
+            let base = format!("{prefix}{sep}{}", entry.model);
+            return append_place(base, &entry.place, avail);
+        }
+    }
+    // Still tight: give the model enough room for a distinguishing suffix.
+    for prefix in &candidates[2..] {
+        let prefix_sep = prefix.width() + sep.width();
+        if prefix_sep + 6 <= avail {
+            let room = avail - prefix_sep;
+            return format!("{prefix}{sep}{}", fit_model(&entry.model, room));
+        }
+    }
+    fit_model(&entry.model, avail)
 }
 
 fn entry_lines(
@@ -3285,6 +3351,76 @@ mod tests {
         let empty = session(Vec::new());
         state.rebuild(Some(&empty), None, false);
         assert_eq!(state.copy_target(&empty), None);
+    }
+
+    #[test]
+    fn compact_entry_meta_distinguishes_model_versions_and_keeps_place() {
+        let make = |provider: &str, model: &str, place: &str| Entry {
+            title: "Session".into(),
+            provider: provider.into(),
+            model: model.into(),
+            day: "Today".into(),
+            time: "2026-01-14 14:20".into(),
+            count: "12 msgs".into(),
+            place: place.into(),
+            snippet: String::new(),
+            meta: String::new(),
+            uri: "claude://s1".into(),
+        };
+
+        // 90-col split list width (avail=30): claude-sonnet-4-5 vs -4-6 stay distinct.
+        let s45 = format_entry_meta(
+            &make(
+                "Claude Code",
+                "claude-sonnet-4-5",
+                "payments-infrastructure",
+            ),
+            11,
+            30,
+        );
+        let s46 = format_entry_meta(
+            &make(
+                "Claude Code",
+                "claude-sonnet-4-6",
+                "payments-infrastructure",
+            ),
+            11,
+            30,
+        );
+        assert_ne!(s45, s46);
+        assert!(s45.width() <= 30 && s46.width() <= 30, "{s45:?} / {s46:?}");
+        assert!(
+            s45.contains("4-5") && s46.contains("4-6"),
+            "{s45:?} / {s46:?}"
+        );
+
+        // 20-col narrow list (avail=16): gpt-5.4 vs gpt-5.5 stay distinct.
+        let g54 = format_entry_meta(
+            &make("Codex", "gpt-5.4", "payments-infrastructure"),
+            5,
+            16,
+        );
+        let g55 = format_entry_meta(
+            &make("Codex", "gpt-5.5", "payments-infrastructure"),
+            5,
+            16,
+        );
+        assert_ne!(g54, g55);
+        assert!(g54.width() <= 16 && g55.width() <= 16, "{g54:?} / {g55:?}");
+        assert!(
+            g54.contains("5.4") && g55.contains("5.5"),
+            "{g54:?} / {g55:?}"
+        );
+
+        // 140-col split list width (avail=46): truncated workspace stays visible.
+        let wide = format_entry_meta(
+            &make("Codex", "gpt-5.4", "payments-infrastructure"),
+            5,
+            46,
+        );
+        assert!(wide.width() <= 46, "{wide:?}");
+        assert!(wide.contains("gpt-5.4"), "{wide:?}");
+        assert!(wide.contains("payment"), "{wide:?}");
     }
 
     #[test]
