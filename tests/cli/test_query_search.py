@@ -413,3 +413,27 @@ def test_codex_exec_command_nonzero_exit_matches_has_error(cli):
     res = cli.run("list", "-q", "provider:codex has:error", "--days", "36500", "--json")
     assert res.returncode == 0, res.stderr
     assert f"codex://{codex_id}" in [item["uri"] for item in json.loads(res.stdout)["data"]]
+
+    stdin_id = "019a0000-0000-7000-8000-00000000009a"
+    write_jsonl(
+        codex_dir / "rollout-2026-01-15T10-05-00-write-stdin-fail.jsonl",
+        [
+            header(stdin_id),
+            message("user", "poll background build"),
+            record(
+                "function_call",
+                name="write_stdin",
+                namespace="functions",
+                call_id="call-stdin-1",
+                arguments=json.dumps({"session_id": 1, "chars": ""}),
+            ),
+            record(
+                "function_call_output",
+                call_id="call-stdin-1",
+                output="Chunk ID: c2\nWall time: 0.3s\nProcess exited with code 1\nFinal output:\nbuild failed",
+            ),
+        ],
+    )
+    stdin_res = cli.run("list", "-q", "provider:codex has:error", "--days", "36500", "--json")
+    assert stdin_res.returncode == 0, stdin_res.stderr
+    assert f"codex://{stdin_id}" in [item["uri"] for item in json.loads(stdin_res.stdout)["data"]]

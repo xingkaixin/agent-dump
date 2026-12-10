@@ -172,8 +172,12 @@ fn tool_has_error(provider: &str, tool: &ToolPart) -> bool {
 fn codex_command_nonzero_exit(tool: &ToolPart) -> bool {
     // Codex normalizes `exec_command` to `bash`, keeps `write_stdin` for
     // background completions, and stores output as an array of text Parts.
+    let bare_tool = tool
+        .tool
+        .strip_prefix("functions.")
+        .unwrap_or(tool.tool.as_str());
     if !matches!(
-        tool.tool.as_str(),
+        bare_tool,
         "bash" | "exec_command" | "shell" | "shell_command" | "write_stdin"
     ) {
         return false;
