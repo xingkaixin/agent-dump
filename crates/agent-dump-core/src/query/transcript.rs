@@ -13,7 +13,11 @@ pub struct SessionFacets {
 }
 
 impl SessionFacets {
-    pub fn extract(session: &Session, data: &SessionData) -> Self {
+    pub fn extract(
+        provider: &str,
+        session: &Session,
+        data: &SessionData,
+    ) -> Self {
         let mut files = BTreeSet::new();
         let mut models = BTreeSet::new();
         let mut has_error = false;
@@ -56,7 +60,7 @@ impl SessionFacets {
             }
             for part in &message.parts {
                 if let Part::Tool(tool) = part {
-                    if !has_error && tool_has_error(tool) {
+                    if !has_error && tool_has_error(provider, tool) {
                         has_error = true;
                     }
                     if !has_subagent && tool_has_subagent(tool) {
@@ -143,7 +147,7 @@ fn value_is_error(value: &Value) -> bool {
     }
 }
 
-fn tool_has_error(tool: &ToolPart) -> bool {
+fn tool_has_error(provider: &str, tool: &ToolPart) -> bool {
     if tool
         .state
         .get("status")
@@ -162,15 +166,15 @@ fn tool_has_error(tool: &ToolPart) -> bool {
     if tool.state.get("error").is_some_and(value_is_error) {
         return true;
     }
-    codex_command_nonzero_exit(tool)
+    provider == "codex" && codex_command_nonzero_exit(tool)
 }
 
 fn codex_command_nonzero_exit(tool: &ToolPart) -> bool {
-    // Codex normalizes `exec_command` to `bash` and stores output as an array
-    // of text Part objects with a structured metadata header before `Output:`.
+    // Codex normalizes `exec_command` to `bash`, keeps `write_stdin` for
+    // background completions, and stores output as an array of text Parts.
     if !matches!(
         tool.tool.as_str(),
-        "bash" | "exec_command" | "shell" | "shell_command"
+        "bash" | "exec_command" | "shell" | "shell_command" | "write_stdin"
     ) {
         return false;
     }
@@ -192,7 +196,7 @@ fn codex_header_nonzero_exit(output: &str) -> bool {
     let mut saw_output_marker = false;
     for line in output.lines().take(12) {
         let trimmed = line.trim();
-        if trimmed == "Output:" {
+        if trimmed == "Output:" || trimmed == "Final output:" {
             saw_output_marker = true;
             break;
         }
@@ -644,7 +648,7 @@ mod tests {
             ),
         ];
         let data = session.payload(vec![msg], crate::session::Stats::default());
-        let facets = SessionFacets::extract(&session, &data);
+        let facets = SessionFacets::extract("codex", &session, &data);
 
         assert!(facets.has_error);
         assert!(facets.has_subagent);
@@ -677,7 +681,8 @@ mod tests {
         legacy.source_metadata = json!({"schema": "legacy"});
         let legacy_data =
             legacy.payload(Vec::new(), crate::session::Stats::default());
-        let legacy_facets = SessionFacets::extract(&legacy, &legacy_data);
+        let legacy_facets =
+            SessionFacets::extract("opencode", &legacy, &legacy_data);
         assert!(!legacy_facets.has_subagent);
         assert_eq!(
             legacy_facets.files,
@@ -719,27 +724,33 @@ mod tests {
             ),
         ];
         let data = session.payload(vec![msg], crate::session::Stats::default());
-        let facets = SessionFacets::extract(&session, &data);
+        let facets = SessionFacets::extract("opencode", &session, &data);
         assert!(facets.has_error);
         assert!(facets.has_subagent);
 
         let mut codex_msg =
             Message::new("m2".into(), "assistant", 2, Vec::new());
         codex_msg.parts = vec![Part::tool(
-            "bash",
+            "write_stdin",
             "c3",
             json!({
                 "status": "completed",
                 "output": [{
                     "type": "text",
-                    "text": "Chunk ID: abc\nWall time: 0.1s\nProcess exited with code 2\nOutput:\nboom"
+                    "text": "Chunk ID: abc\nWall time: 0.1s\nProcess exited with code 2\nFinal output:\nboom"
                 }]
             }),
             2,
         )];
         let codex_data =
             session.payload(vec![codex_msg], crate::session::Stats::default());
-        assert!(SessionFacets::extract(&session, &codex_data).has_error);
+        assert!(
+            SessionFacets::extract("codex", &session, &codex_data).has_error
+        );
+        assert!(
+            !SessionFacets::extract("kimi-code", &session, &codex_data)
+                .has_error
+        );
 
         let mut read_msg =
             Message::new("m3".into(), "assistant", 3, Vec::new());
@@ -754,7 +765,9 @@ mod tests {
         )];
         let read_data =
             session.payload(vec![read_msg], crate::session::Stats::default());
-        assert!(!SessionFacets::extract(&session, &read_data).has_error);
+        assert!(
+            !SessionFacets::extract("opencode", &session, &read_data).has_error
+        );
     }
 
     #[test]
@@ -779,7 +792,7 @@ mod tests {
             1,
         )];
         let data = session.payload(vec![msg], crate::session::Stats::default());
-        let facets = SessionFacets::extract(&session, &data);
+        let facets = SessionFacets::extract("cursor", &session, &data);
 
         assert!(!facets.has_error);
         assert!(facets.has_subagent);

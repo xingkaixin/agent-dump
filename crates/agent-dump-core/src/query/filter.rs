@@ -225,7 +225,9 @@ fn fallback(
                         Ok(())
                     },
                 )
-                .map(|data| evidence(&data, session, query, text));
+                .map(|data| {
+                    evidence(group.info.name, &data, session, query, text)
+                });
             (g, s, result, diagnostics)
         },
         |(g, s, result, diagnostics)| {
@@ -277,14 +279,16 @@ fn fallback(
 }
 
 fn evidence(
+    provider: &str,
     data: &SessionData,
     session: &Session,
     query: &Query,
     text: &TextQuery,
 ) -> Option<(String, f64)> {
     if query.has_facets() {
-        let facets =
-            crate::query::transcript::SessionFacets::extract(session, data);
+        let facets = crate::query::transcript::SessionFacets::extract(
+            provider, session, data,
+        );
         if !query.matches_facets(&facets) {
             return None;
         }

@@ -879,8 +879,11 @@ impl SearchIndex {
                                 let trigram_title =
                                     fold_trigram(&session.title);
                                 let trigram_content = fold_trigram(&raw);
-                                let facets =
-                                    SessionFacets::extract(session, &data);
+                                let facets = SessionFacets::extract(
+                                    groups[g].info.name,
+                                    session,
+                                    &data,
+                                );
                                 PreparedText {
                                     raw,
                                     hash,

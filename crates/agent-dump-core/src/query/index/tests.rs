@@ -793,7 +793,7 @@ fn indexed_facet_filters_match_in_memory_facets_across_dimensions() {
             .iter()
             .filter(|s| {
                 let data = build(s);
-                let facets = SessionFacets::extract(s, &data);
+                let facets = SessionFacets::extract("codex", s, &data);
                 query.matches_facets(&facets)
             })
             .map(|s| ("codex".into(), s.id.clone()))
