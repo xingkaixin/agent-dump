@@ -365,3 +365,86 @@ def test_browse_provider_and_day_window_cycling(cli):
         send("q")
         code, _output = finish()
         assert code == 0
+
+
+def test_browse_filter_strip_toggles_and_cited_copy(cli):
+    for path in cli.source.parent.glob("*.jsonl"):
+        path.unlink()
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    here_time = now - timedelta(hours=1)
+    other_time = now - timedelta(hours=2)
+
+    here_path = write_jsonl(
+        cli.source.parent / "rollout-here-err.jsonl",
+        [
+            header("here-err", timestamp=here_time.isoformat(), cwd=str(cli.root)),
+            message("user", "HereErrorPrompt", stamp=here_time.isoformat()),
+            message(
+                "assistant",
+                "<proposed_plan>PlanStepOne</proposed_plan>",
+                stamp=(here_time + timedelta(seconds=2)).isoformat(),
+            ),
+            {
+                "type": "response_item",
+                "timestamp": (here_time + timedelta(seconds=5)).isoformat(),
+                "payload": {
+                    "type": "function_call",
+                    "name": "exec_command",
+                    "arguments": '{"cmd": "cargo test"}',
+                    "call_id": "call-1",
+                },
+            },
+            {
+                "type": "response_item",
+                "timestamp": (here_time + timedelta(seconds=6)).isoformat(),
+                "payload": {
+                    "type": "function_call_output",
+                    "call_id": "call-1",
+                    "output": "Chunk ID: c1\nWall time: 0.1s\nProcess exited with code 1\nOutput:\nfailed",
+                },
+            },
+            message("assistant", "HereErrorReply", stamp=(here_time + timedelta(seconds=10)).isoformat()),
+        ],
+    )
+    os.utime(here_path, (here_time.timestamp(), here_time.timestamp()))
+
+    other_path = write_jsonl(
+        cli.source.parent / "rollout-other-ok.jsonl",
+        [
+            header("other-ok", timestamp=other_time.isoformat(), cwd="/tmp/other-workspace"),
+            message("user", "OtherCleanPrompt", stamp=other_time.isoformat()),
+        ],
+    )
+    os.utime(other_path, (other_time.timestamp(), other_time.timestamp()))
+
+    with terminal(
+        cli,
+        "--browse",
+        "-d",
+        "7",
+        "-q",
+        "provider:codex",
+        "--lang",
+        "en",
+        width=140,
+        height=30,
+    ) as (expect, send, finish):
+        expect("HereErrorReply", screen=True)
+        expect("✗ bash cargo test", screen=True)
+        send(".")
+        expect("(1 sessions)", screen=True)
+        send(".")
+        expect("(2 sessions)", screen=True)
+        send("f")
+        expect("Filter: has:error (1 sessions)", screen=True)
+        send("f")
+        expect("Filter: all sessions (2 sessions)", screen=True)
+        send("C")
+        expect("Copy request sent for cited excerpt #1–2", screen=True)
+        send("q")
+        code, output = finish()
+        assert code == 0
+        expected_cited = base64.b64encode(
+            b"source: codex://here-err#msg-1-2\n\n### #1 user\nHereErrorPrompt\n\n### #2 assistant\nPlanStepOne"
+        ).decode()
+        assert expected_cited in output

@@ -3,10 +3,11 @@ use agent_dump_core::{
     output::{i18n::t, render},
     query::{
         Query, context,
+        scanner::WindowScope,
         text::{Mode, TextQuery},
-        transcript::message_texts,
+        transcript::{message_texts, tool_has_error},
     },
-    session::{Message, Part, SessionData},
+    session::{Message, Part, SessionData, ToolPart},
 };
 use crossterm::{
     clipboard::CopyToClipboard,
@@ -20,6 +21,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph, Wrap},
 };
+use serde_json::Value;
 use std::collections::BTreeSet;
 use std::time::Duration;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -27,6 +29,9 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 const ACCENT: Color = Color::Cyan;
 const HIT: Color = Color::Yellow;
 const DIM: Color = Color::DarkGray;
+const OK: Color = Color::Green;
+const ERR: Color = Color::Red;
+const MAX_COLLAPSED_TOOLS: usize = 6;
 // Long enough to swallow key repeat while scrolling the list, short enough
 // that a single keypress still feels immediate.
 const SETTLE: Duration = Duration::from_millis(120);
@@ -34,6 +39,7 @@ const SETTLE: Duration = Duration::from_millis(120);
 pub struct Entry {
     pub title: String,
     pub provider: String,
+    pub model: String,
     pub day: String,
     pub time: String,
     pub count: String,
@@ -54,6 +60,8 @@ pub enum Action {
     Refresh,
     CycleProvider,
     CycleDays,
+    ToggleHere,
+    ToggleError,
     Quit,
 }
 
@@ -92,12 +100,15 @@ impl Chunk {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     User,
+    Assistant,
     Role,
     Text,
     Tool,
+    ToolOk,
+    ToolError,
     Blank,
 }
 
@@ -135,6 +146,7 @@ struct Body {
     chunks: Vec<Chunk>,
     rows: Vec<Option<Vec<Row>>>,
     notice: String,
+    provider: String,
     width: usize,
     top: (usize, usize),
     active: Option<(usize, usize)>,
@@ -167,6 +179,7 @@ pub struct Reader {
     list_offset: usize,
     query: Query,
     finder: Option<TextQuery>,
+    window: WindowScope,
     scope: String,
     state: State,
     pending: Option<Event>,
@@ -180,6 +193,7 @@ impl Reader {
     pub fn new(
         entries: Vec<Entry>,
         query: &Query,
+        window: WindowScope,
         scope: String,
         zh: bool,
     ) -> crate::Result<Self> {
@@ -193,6 +207,7 @@ impl Reader {
             state: State::with_query(query, 0),
             finder: finder(query),
             query: query.clone(),
+            window,
             scope,
             pending: None,
             page: 1,
@@ -247,6 +262,10 @@ impl Reader {
 
     pub fn set_scope(&mut self, scope: String) {
         self.scope = scope;
+    }
+
+    pub const fn set_window(&mut self, window: WindowScope) {
+        self.window = window;
     }
 
     pub fn selected_uri(&self) -> Option<&str> {
@@ -310,6 +329,7 @@ impl Reader {
             list_offset,
             query,
             finder,
+            window,
             scope,
             state,
             status,
@@ -323,6 +343,7 @@ impl Reader {
             list_offset: *list_offset,
             query,
             finder: finder.as_ref(),
+            window: *window,
             scope,
             state,
             status,
@@ -340,6 +361,10 @@ impl Reader {
         error: Option<&str>,
         jump: bool,
     ) -> crate::Result<()> {
+        self.state.body.provider = self
+            .selected_uri()
+            .and_then(|uri| uri.split_once("://"))
+            .map_or_else(String::new, |(scheme, _)| scheme.to_owned());
         self.state.rebuild(data, error, self.zh);
         self.measure()?;
         if jump {
@@ -516,7 +541,16 @@ impl Reader {
             KeyCode::Tab | KeyCode::BackTab => {
                 self.state.body_focus = !self.state.body_focus;
             }
-            KeyCode::Enter | KeyCode::Right => self.state.body_focus = true,
+            KeyCode::Right => self.state.body_focus = true,
+            KeyCode::Enter => {
+                if self.state.body_focus {
+                    if let Some(data) = data {
+                        self.state.body.toggle_focused(data);
+                    }
+                } else {
+                    self.state.body_focus = true;
+                }
+            }
             KeyCode::Left => self.state.body_focus = false,
             KeyCode::Char('/') => {
                 self.state.overlay =
@@ -528,6 +562,25 @@ impl Reader {
             }
             KeyCode::Char('c') => {
                 return Ok(Some(Action::Search(String::new())));
+            }
+            KeyCode::Char('C') => {
+                let uri = self
+                    .entries
+                    .get(self.state.selected)
+                    .map(|entry| entry.uri.as_str());
+                self.status = match uri
+                    .zip(data)
+                    .and_then(|(uri, data)| self.state.copy_cited(uri, data))
+                {
+                    Some(target) => match execute!(
+                        self.terminal.backend_mut(),
+                        CopyToClipboard::to_clipboard_from(target.text())
+                    ) {
+                        Ok(()) => target.status(self.zh),
+                        Err(error) => render::safe_line(&error.to_string()),
+                    },
+                    None => t("READER_COPY_EMPTY", self.zh, &[]),
+                };
             }
             KeyCode::Char('?') => self.state.overlay = Overlay::Help(0),
             KeyCode::Char('x') => {
@@ -611,6 +664,12 @@ impl Reader {
                 self.status = t("READER_REFRESHING", self.zh, &[]);
                 self.render(data)?;
                 return Ok(Some(Action::CycleDays));
+            }
+            KeyCode::Char('.') => {
+                return Ok(Some(Action::ToggleHere));
+            }
+            KeyCode::Char('f') => {
+                return Ok(Some(Action::ToggleError));
             }
             KeyCode::Char('n' | 'N') if !self.state.hits.is_empty() => {
                 let count = self.state.hits.len();
@@ -904,6 +963,51 @@ impl State {
             text,
         })
     }
+
+    fn copy_cited(
+        &mut self,
+        uri: &str,
+        data: &SessionData,
+    ) -> Option<CopyTarget> {
+        let range = if self.context.is_some() {
+            self.context_range(data.messages.len())?
+        } else {
+            let chunk = self.body.focused_chunk(data)?;
+            let start = chunk.first.saturating_sub(1);
+            let end = chunk.last.saturating_add(2).min(data.messages.len());
+            start..end
+        };
+        if range.is_empty() {
+            return None;
+        }
+        let mut blocks = Vec::new();
+        for index in range.clone() {
+            let message = &data.messages[index];
+            if !matches!(message.role.as_str(), "user" | "assistant") {
+                continue;
+            }
+            let body = cited_message_text(message);
+            if !body.is_empty() {
+                blocks.push(format!(
+                    "### #{} {}\n{}",
+                    index + 1,
+                    message.role,
+                    render::safe_body(&body)
+                ));
+            }
+        }
+        if blocks.is_empty() {
+            return None;
+        }
+        let start = range.start + 1;
+        let end = range.end;
+        let text = format!(
+            "source: {}#msg-{start}-{end}\n\n{}",
+            render::safe_line(uri),
+            blocks.join("\n\n")
+        );
+        Some(CopyTarget::Cited { start, end, text })
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -917,12 +1021,19 @@ enum CopyTarget {
         end: usize,
         text: String,
     },
+    Cited {
+        start: usize,
+        end: usize,
+        text: String,
+    },
 }
 
 impl CopyTarget {
     fn text(&self) -> &str {
         match self {
-            Self::Message { text, .. } | Self::Range { text, .. } => text,
+            Self::Message { text, .. }
+            | Self::Range { text, .. }
+            | Self::Cited { text, .. } => text,
         }
     }
 
@@ -938,8 +1049,29 @@ impl CopyTarget {
                 zh,
                 &[("start", start.to_string()), ("end", end.to_string())],
             ),
+            Self::Cited { start, end, .. } => t(
+                "READER_COPY_CITED",
+                zh,
+                &[("start", start.to_string()), ("end", end.to_string())],
+            ),
         }
     }
+}
+
+fn cited_message_text(message: &Message) -> String {
+    let mut parts = Vec::new();
+    for part in &message.parts {
+        match part {
+            Part::Text(text) if !text.text.is_empty() => {
+                parts.push(text.text.as_str());
+            }
+            Part::Plan(plan) if !plan.input.trim().is_empty() => {
+                parts.push(plan.input.trim());
+            }
+            _ => {}
+        }
+    }
+    parts.join("\n\n")
 }
 
 fn message_copy_text(message: &Message) -> String {
@@ -968,18 +1100,21 @@ impl Body {
 
     fn rows_of(&mut self, data: &SessionData, chunk: usize) -> &[Row] {
         let (span, width, zh) = (self.chunks[chunk], self.width, self.zh);
+        let provider = self.provider.as_str();
         self.rows[chunk]
-            .get_or_insert_with(|| chunk_rows(data, span, width, zh))
+            .get_or_insert_with(|| chunk_rows(provider, data, span, width, zh))
     }
 
-    fn focused_chunk(&mut self, data: &SessionData) -> Option<Chunk> {
+    fn focused_chunk_index(&mut self, data: &SessionData) -> Option<usize> {
         if let Some(chunk) = self.focused
-            && let Some(&span) = self.chunks.get(chunk)
+            && chunk < self.chunks.len()
         {
-            return Some(span);
+            return Some(chunk);
         }
         let (chunk, row) = self.top;
-        let &span = self.chunks.get(chunk)?;
+        if chunk >= self.chunks.len() {
+            return None;
+        }
         if row > 0
             && self.width > 0
             && chunk + 1 < self.chunks.len()
@@ -988,9 +1123,34 @@ impl Body {
                 .get(row)
                 .is_some_and(|item| item.kind == Kind::Blank)
         {
-            return Some(self.chunks[chunk + 1]);
+            return Some(chunk + 1);
         }
-        Some(span)
+        Some(chunk)
+    }
+
+    fn focused_chunk(&mut self, data: &SessionData) -> Option<Chunk> {
+        let index = self.focused_chunk_index(data)?;
+        self.chunks.get(index).copied()
+    }
+
+    fn toggle_focused(&mut self, data: &SessionData) -> bool {
+        let Some(index) = self.focused_chunk_index(data) else {
+            return false;
+        };
+        let span = self.chunks[index];
+        let has_tools = data.messages[span.first..=span.last]
+            .iter()
+            .any(|m| m.parts.iter().any(|p| matches!(p, Part::Tool(_))));
+        if !has_tools {
+            return false;
+        }
+        let next = !span.detailed;
+        self.chunks[index].detailed = next;
+        self.rows[index] = None;
+        if self.top.0 == index {
+            self.top.1 = 0;
+        }
+        true
     }
 
     fn down(&mut self, data: Option<&SessionData>, lines: usize) {
@@ -1131,7 +1291,30 @@ impl Body {
     }
 }
 
+fn role_header(message: &Message, zh: bool) -> (Kind, String) {
+    match message.role.as_str() {
+        "user" => (Kind::User, t("READER_ROLE_USER", zh, &[])),
+        "assistant" => {
+            let base = t("READER_ROLE_ASSISTANT", zh, &[]);
+            let label = match message.nickname.as_deref() {
+                Some(nick) => {
+                    let nick = render::safe_line(nick);
+                    if nick.is_empty() {
+                        base
+                    } else {
+                        format!("{base} ({nick})")
+                    }
+                }
+                None => base,
+            };
+            (Kind::Assistant, label)
+        }
+        role => (Kind::Role, render::safe_line(role)),
+    }
+}
+
 fn chunk_rows(
+    provider: &str,
     data: &SessionData,
     chunk: Chunk,
     width: usize,
@@ -1140,24 +1323,31 @@ fn chunk_rows(
     let gutter = format!("#{}", chunk.first + 1);
     let messages = &data.messages[chunk.first..=chunk.last];
     let mut rows = Vec::new();
-    if chunk.folded {
-        let summary = tools(messages);
-        rows.push(Row::new(
-            gutter,
-            Kind::Tool,
-            if summary.is_empty() {
-                t("READER_NO_TEXT", zh, &[])
-            } else {
-                summary
-            },
-        ));
+    if chunk.folded && !chunk.detailed {
+        let tool_rows =
+            collapsed_tool_rows(provider, &gutter, messages, width, zh);
+        if tool_rows.is_empty() {
+            rows.push(Row::new(
+                gutter,
+                Kind::Tool,
+                t("READER_NO_TEXT", zh, &[]),
+            ));
+        } else {
+            rows.extend(tool_rows);
+        }
+    } else if chunk.folded {
+        for (offset, message) in messages.iter().enumerate() {
+            let (kind, label) = role_header(message, zh);
+            rows.push(Row::new(
+                format!("#{}", chunk.first + offset + 1),
+                kind,
+                label,
+            ));
+            append_detailed_tools(provider, &mut rows, message, width);
+        }
     } else {
         let message = &messages[0];
-        let (kind, label) = match message.role.as_str() {
-            "user" => (Kind::User, t("READER_ROLE_USER", zh, &[])),
-            "assistant" => (Kind::Role, t("READER_ROLE_ASSISTANT", zh, &[])),
-            role => (Kind::Role, render::safe_line(role)),
-        };
+        let (kind, label) = role_header(message, zh);
         rows.push(Row::new(gutter, kind, label));
         let text = message_texts(message).join("\n\n");
         if !text.is_empty() {
@@ -1168,31 +1358,312 @@ fn chunk_rows(
             );
         }
         if chunk.detailed {
-            for part in &message.parts {
-                if let Part::Tool(tool) = part {
-                    rows.push(Row::new(
-                        String::new(),
-                        Kind::Tool,
-                        format!("▸ {}", render::safe_line(&tool.tool)),
-                    ));
-                    let state = serde_json::to_string_pretty(&tool.state)
-                        .unwrap_or_default();
-                    rows.extend(
-                        wrap(&render::safe_body(&state), width)
-                            .into_iter()
-                            .map(Row::text),
-                    );
-                }
-            }
+            append_detailed_tools(provider, &mut rows, message, width);
         } else {
-            let summary = tools(messages);
-            if !summary.is_empty() {
-                rows.push(Row::new(String::new(), Kind::Tool, summary));
-            }
+            rows.extend(collapsed_tool_rows(provider, "", messages, width, zh));
         }
     }
     rows.push(Row::new(String::new(), Kind::Blank, String::new()));
     rows
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToolStatus {
+    Ok,
+    Error,
+    Neutral,
+}
+
+impl ToolStatus {
+    const fn icon(self) -> &'static str {
+        match self {
+            Self::Ok => "✓",
+            Self::Error => "✗",
+            Self::Neutral => "·",
+        }
+    }
+
+    const fn kind(self) -> Kind {
+        match self {
+            Self::Ok => Kind::ToolOk,
+            Self::Error => Kind::ToolError,
+            Self::Neutral => Kind::Tool,
+        }
+    }
+}
+
+fn tool_status(provider: &str, tool: &ToolPart) -> ToolStatus {
+    if tool_has_error(provider, tool) {
+        return ToolStatus::Error;
+    }
+    let raw_status = tool
+        .state
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::trim);
+    if raw_status.is_some_and(|s| {
+        s.eq_ignore_ascii_case("completed")
+            || s.eq_ignore_ascii_case("ok")
+            || s.eq_ignore_ascii_case("success")
+            || s.eq_ignore_ascii_case("succeeded")
+            || s.eq_ignore_ascii_case("done")
+    }) {
+        return ToolStatus::Ok;
+    }
+    let pending = raw_status.is_some_and(|s| {
+        s.eq_ignore_ascii_case("running")
+            || s.eq_ignore_ascii_case("pending")
+            || s.eq_ignore_ascii_case("unknown")
+    });
+    if !pending
+        && tool
+            .state
+            .get("output")
+            .is_some_and(|value| !value.is_null())
+    {
+        return ToolStatus::Ok;
+    }
+    ToolStatus::Neutral
+}
+
+fn first_patch_path(text: &str) -> Option<String> {
+    for line in text.lines() {
+        if let Some(rest) = line
+            .strip_prefix("*** Update File: ")
+            .or_else(|| line.strip_prefix("*** Add File: "))
+            .or_else(|| line.strip_prefix("*** Delete File: "))
+            .or_else(|| line.strip_prefix("*** Move to: "))
+        {
+            let clean = render::safe_line(rest);
+            if !clean.is_empty() {
+                return Some(clean);
+            }
+        } else if let Some(rest) = line.strip_prefix("diff --git a/")
+            && let Some((old, _)) = rest.split_once(" b/")
+        {
+            let clean = render::safe_line(old);
+            if !clean.is_empty() {
+                return Some(clean);
+            }
+        }
+    }
+    None
+}
+
+fn extract_target_from_map(
+    map: &serde_json::Map<String, Value>,
+) -> Option<String> {
+    const KEYS: &[&str] = &[
+        "command",
+        "cmd",
+        "script",
+        "file_path",
+        "filePath",
+        "target_file",
+        "target_path",
+        "file",
+        "filename",
+        "notebook_path",
+        "old_path",
+        "new_path",
+        "pattern",
+        "query",
+        "url",
+        "uri",
+        "glob",
+        "path",
+        "dir",
+        "directory",
+        "description",
+        "prompt",
+        "message",
+        "task",
+        "name",
+    ];
+    for key in KEYS {
+        if let Some(Value::String(text)) = map.get(*key) {
+            let clean = render::safe_line(text);
+            if !clean.is_empty() {
+                return Some(clean);
+            }
+        }
+    }
+    for key in ["patch", "raw", "diff"] {
+        if let Some(Value::String(text)) = map.get(key)
+            && let Some(path) = first_patch_path(text)
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn tool_target(tool: &ToolPart) -> String {
+    for key in ["input", "arguments"] {
+        let Some(value) = tool.state.get(key) else {
+            continue;
+        };
+        match value {
+            Value::Object(map) => {
+                if let Some(target) = extract_target_from_map(map) {
+                    return target;
+                }
+            }
+            Value::String(text) => {
+                let trimmed = text.trim();
+                if trimmed.starts_with('{')
+                    && let Ok(Value::Object(map)) =
+                        serde_json::from_str::<Value>(trimmed)
+                    && let Some(target) = extract_target_from_map(&map)
+                {
+                    return target;
+                }
+                if let Some(path) = first_patch_path(trimmed) {
+                    return path;
+                }
+                let clean = render::safe_line(trimmed);
+                if !clean.is_empty() {
+                    return clean;
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(target) = extract_target_from_map(&tool.state) {
+        return target;
+    }
+    let title = render::safe_line(&tool.title);
+    let name = render::safe_line(&tool.tool);
+    if !title.is_empty() && title != name {
+        return title;
+    }
+    String::new()
+}
+
+fn format_tool_summary(
+    provider: &str,
+    tool: &ToolPart,
+    width: usize,
+) -> (Kind, String) {
+    let status = tool_status(provider, tool);
+    let name = render::safe_line(&tool.tool);
+    let target = tool_target(tool);
+    let raw = if target.is_empty() {
+        format!("{} {name}", status.icon())
+    } else {
+        format!("{} {name} {target}", status.icon())
+    };
+    let text = if width > 0 { fit(&raw, width) } else { raw };
+    (status.kind(), text)
+}
+
+fn collapsed_tool_rows(
+    provider: &str,
+    gutter: &str,
+    messages: &[Message],
+    width: usize,
+    zh: bool,
+) -> Vec<Row> {
+    let parts: Vec<&ToolPart> = messages
+        .iter()
+        .flat_map(|message| &message.parts)
+        .filter_map(|part| match part {
+            Part::Tool(tool) => Some(tool.as_ref()),
+            _ => None,
+        })
+        .collect();
+    if parts.is_empty() {
+        return Vec::new();
+    }
+    let mut rows = Vec::new();
+    let shown = parts.len().min(MAX_COLLAPSED_TOOLS);
+    for (index, tool) in parts.iter().take(shown).enumerate() {
+        let (kind, text) = format_tool_summary(provider, tool, width);
+        rows.push(Row::new(
+            if index == 0 {
+                gutter.to_owned()
+            } else {
+                String::new()
+            },
+            kind,
+            text,
+        ));
+    }
+    let remaining = parts.len().saturating_sub(shown);
+    if remaining > 0 {
+        let errors = parts[shown..]
+            .iter()
+            .filter(|tool| tool_status(provider, tool) == ToolStatus::Error)
+            .count();
+        let summary = if errors > 0 {
+            t(
+                "READER_TOOLS_MORE_ERRORS",
+                zh,
+                &[
+                    ("count", remaining.to_string()),
+                    ("errors", errors.to_string()),
+                ],
+            )
+        } else {
+            t("READER_TOOLS_MORE", zh, &[("count", remaining.to_string())])
+        };
+        let text = if width > 0 {
+            fit(&summary, width)
+        } else {
+            summary
+        };
+        rows.push(Row::new(
+            String::new(),
+            if errors > 0 {
+                Kind::ToolError
+            } else {
+                Kind::Tool
+            },
+            text,
+        ));
+    }
+    rows
+}
+
+fn append_detailed_tools(
+    provider: &str,
+    rows: &mut Vec<Row>,
+    message: &Message,
+    width: usize,
+) {
+    for part in &message.parts {
+        if let Part::Tool(tool) = part {
+            let status = tool_status(provider, tool);
+            let name = render::safe_line(&tool.tool);
+            let target = tool_target(tool);
+            let header = if target.is_empty() {
+                format!("▾ {} {name}", status.icon())
+            } else {
+                format!("▾ {} {name} {target}", status.icon())
+            };
+            let header = if width > 0 {
+                fit(&header, width)
+            } else {
+                header
+            };
+            rows.push(Row::new(
+                String::new(),
+                if status == ToolStatus::Error {
+                    Kind::ToolError
+                } else {
+                    Kind::Tool
+                },
+                header,
+            ));
+            let state =
+                serde_json::to_string_pretty(&tool.state).unwrap_or_default();
+            rows.extend(
+                wrap(&render::safe_body(&state), width)
+                    .into_iter()
+                    .map(Row::text),
+            );
+        }
+    }
 }
 
 fn tools(messages: &[Message]) -> String {
@@ -1315,6 +1786,7 @@ const fn gutter_width(total: usize) -> usize {
 
 struct Geometry {
     top: Rect,
+    filters: Option<Rect>,
     upper_rule: Rect,
     lower_rule: Rect,
     status: Rect,
@@ -1330,15 +1802,29 @@ impl Geometry {
             width: area.width.saturating_sub(2),
             ..area
         };
-        let rows = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Min(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-        ])
-        .split(inner);
-        let main = rows[2];
+        let (top, filters, upper_rule, main, lower_rule, status) =
+            if area.height >= 9 {
+                let rows = Layout::vertical([
+                    Constraint::Length(1),
+                    Constraint::Length(1),
+                    Constraint::Length(1),
+                    Constraint::Min(1),
+                    Constraint::Length(1),
+                    Constraint::Length(1),
+                ])
+                .split(inner);
+                (rows[0], Some(rows[1]), rows[2], rows[3], rows[4], rows[5])
+            } else {
+                let rows = Layout::vertical([
+                    Constraint::Length(1),
+                    Constraint::Length(1),
+                    Constraint::Min(1),
+                    Constraint::Length(1),
+                    Constraint::Length(1),
+                ])
+                .split(inner);
+                (rows[0], None, rows[1], rows[2], rows[3], rows[4])
+            };
         let (list, divider, body) = if area.width >= 90 {
             let width = u16::try_from(u32::from(main.width) * 35 / 100)
                 .unwrap_or(u16::MAX)
@@ -1362,10 +1848,11 @@ impl Geometry {
             (Some(main), None, None)
         };
         Self {
-            top: rows[0],
-            upper_rule: rows[1],
-            lower_rule: rows[3],
-            status: rows[4],
+            top,
+            filters,
+            upper_rule,
+            lower_rule,
+            status,
             list,
             divider,
             body,
@@ -1393,6 +1880,7 @@ struct Screen<'a> {
     list_offset: usize,
     query: &'a Query,
     finder: Option<&'a TextQuery>,
+    window: WindowScope,
     scope: &'a str,
     state: &'a State,
     status: &'a str,
@@ -1451,7 +1939,10 @@ fn draw(frame: &mut Frame<'_>, geometry: &Geometry, screen: &Screen<'_>) {
         );
         return;
     }
-    draw_top(frame, geometry.top, area.width >= 90, screen);
+    draw_top(frame, geometry.top, geometry.filters.is_none(), screen);
+    if let Some(filters) = geometry.filters {
+        draw_filters(frame, filters, screen);
+    }
     for rule in [geometry.upper_rule, geometry.lower_rule] {
         frame.render_widget(
             Paragraph::new("─".repeat(usize::from(rule.width))).style(dim()),
@@ -1474,7 +1965,12 @@ fn draw(frame: &mut Frame<'_>, geometry: &Geometry, screen: &Screen<'_>) {
     draw_status(frame, geometry.status, screen);
 }
 
-fn draw_top(frame: &mut Frame<'_>, area: Rect, wide: bool, screen: &Screen) {
+fn draw_top(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    inline_search: bool,
+    screen: &Screen,
+) {
     let zh = screen.zh;
     let width = usize::from(area.width);
     let count = t(
@@ -1482,13 +1978,13 @@ fn draw_top(frame: &mut Frame<'_>, area: Rect, wide: bool, screen: &Screen) {
         zh,
         &[("count", screen.entries.len().to_string())],
     );
-    let mut right = match screen
+    let keyword = screen
         .query
         .keyword
         .as_deref()
-        .filter(|keyword| !keyword.trim().is_empty())
-    {
-        Some(keyword) => vec![
+        .filter(|keyword| !keyword.trim().is_empty());
+    let mut right = match keyword {
+        Some(keyword) if inline_search => vec![
             Span::styled(
                 format!("{} ", t("READER_SEARCH_LABEL", zh, &[])),
                 dim(),
@@ -1513,6 +2009,21 @@ fn draw_top(frame: &mut Frame<'_>, area: Rect, wide: bool, screen: &Screen) {
                 dim(),
             ),
         ],
+        Some(_) => vec![Span::styled(
+            format!(
+                "{} · {count}",
+                t(
+                    if screen.query.mode == Mode::Terms {
+                        "READER_TERMS"
+                    } else {
+                        "READER_PHRASE"
+                    },
+                    zh,
+                    &[]
+                )
+            ),
+            dim(),
+        )],
         None => vec![Span::styled(count, dim())],
     };
     if screen.partial {
@@ -1524,15 +2035,206 @@ fn draw_top(frame: &mut Frame<'_>, area: Rect, wide: bool, screen: &Screen) {
             ),
         );
     }
-    let mut left = vec![Span::styled("agent-dump", bold().fg(ACCENT))];
-    let room = width.saturating_sub(
-        right.iter().map(Span::width).sum::<usize>() + left[0].width() + 6,
+    let left = vec![Span::styled("agent-dump", bold().fg(ACCENT))];
+    let left_w: usize = left.iter().map(Span::width).sum();
+    let right_w: usize = right.iter().map(Span::width).sum();
+    let line = if left_w + 1 + right_w <= width {
+        spread(left, right, width)
+    } else {
+        Line::from(right)
+    };
+    frame.render_widget(Paragraph::new(line), area);
+}
+
+struct FilterChip {
+    key: &'static str,
+    label: String,
+    active: bool,
+    color: Color,
+    max_width: usize,
+}
+
+fn filter_chips(screen: &Screen) -> Vec<FilterChip> {
+    let zh = screen.zh;
+    let query = screen.query;
+    let (here_label, here_active) = query.path.as_ref().map_or_else(
+        || (t("READER_CHIP_HERE_OFF", zh, &[]), false),
+        |path| {
+            let name = path
+                .file_name()
+                .map(|part| part.to_string_lossy().into_owned())
+                .filter(|part| !part.trim().is_empty())
+                .unwrap_or_else(|| path.display().to_string());
+            (render::safe_line(&name), true)
+        },
     );
-    if wide && room > 8 {
-        left.push(Span::raw("   "));
-        left.push(Span::styled(fit(screen.scope, room), dim()));
+    let (provider_label, provider_active) =
+        query.providers.as_ref().map_or_else(
+            || (t("READER_ALL", zh, &[]), false),
+            |names| {
+                let text = names.iter().cloned().collect::<Vec<_>>().join(",");
+                (render::safe_line(&text), true)
+            },
+        );
+    let (window_label, window_active) = match screen.window {
+        WindowScope::Days(days) => (
+            t("READER_CHIP_DAYS", zh, &[("days", days.to_string())]),
+            days != 7,
+        ),
+        WindowScope::Range(since, until) => (format!("{since}..{until}"), true),
+    };
+    let error_active = query.requires_error();
+    let error_label = t("READER_CHIP_ERRORS", zh, &[]);
+    let (search_label, search_active) = query
+        .keyword
+        .as_deref()
+        .filter(|keyword| !keyword.trim().is_empty())
+        .map_or_else(
+            || (t("READER_CHIP_SEARCH", zh, &[]), false),
+            |keyword| (render::safe_line(keyword), true),
+        );
+    vec![
+        FilterChip {
+            key: "[.]",
+            label: here_label,
+            active: here_active,
+            color: ACCENT,
+            max_width: 18,
+        },
+        FilterChip {
+            key: "[p]",
+            label: provider_label,
+            active: provider_active,
+            color: ACCENT,
+            max_width: 18,
+        },
+        FilterChip {
+            key: "[d]",
+            label: window_label,
+            active: window_active,
+            color: ACCENT,
+            max_width: 22,
+        },
+        FilterChip {
+            key: "[f]",
+            label: error_label,
+            active: error_active,
+            color: ERR,
+            max_width: 12,
+        },
+        FilterChip {
+            key: "[s]",
+            label: search_label,
+            active: search_active,
+            color: HIT,
+            max_width: 24,
+        },
+    ]
+}
+
+fn draw_filters(frame: &mut Frame<'_>, area: Rect, screen: &Screen) {
+    let width = usize::from(area.width);
+    if width == 0 {
+        return;
     }
-    frame.render_widget(Paragraph::new(spread(left, right, width)), area);
+    let chips = filter_chips(screen);
+    let gap = if width >= 60 { 2 } else { 1 };
+    let full_width: usize = chips
+        .iter()
+        .enumerate()
+        .map(|(i, chip)| {
+            let label = fit(&chip.label, chip.max_width);
+            usize::from(i > 0) * gap + chip.key.width() + 1 + label.width()
+        })
+        .sum();
+    let order: Vec<usize> = if full_width <= width {
+        (0..chips.len()).collect()
+    } else {
+        let mut active = Vec::new();
+        let mut inactive = Vec::new();
+        for (index, chip) in chips.iter().enumerate() {
+            if chip.active {
+                active.push(index);
+            } else {
+                inactive.push(index);
+            }
+        }
+        active.extend(inactive);
+        active
+    };
+    let mut spans = Vec::new();
+    let mut used = 0usize;
+    for index in order {
+        let chip = &chips[index];
+        let sep = if used > 0 { gap } else { 0 };
+        let avail = width.saturating_sub(used + sep);
+        if avail < chip.key.width() + 2 {
+            continue;
+        }
+        let label_room = avail
+            .saturating_sub(chip.key.width() + 1)
+            .min(chip.max_width);
+        let label = fit(&chip.label, label_room);
+        if sep > 0 {
+            spans.push(Span::raw(" ".repeat(sep)));
+            used += sep;
+        }
+        let (key_style, label_style) = if chip.active {
+            (
+                bold().fg(Color::Black).bg(chip.color),
+                bold().fg(chip.color),
+            )
+        } else {
+            (dim(), dim())
+        };
+        used += chip.key.width() + 1 + label.width();
+        spans.push(Span::styled(chip.key, key_style));
+        spans.push(Span::styled(format!(" {label}"), label_style));
+    }
+    let extras = extra_filter_tags(screen.query);
+    if !extras.is_empty() {
+        let sep = if used > 0 { gap } else { 0 };
+        let avail = width.saturating_sub(used + sep);
+        if avail >= 6 {
+            if sep > 0 {
+                spans.push(Span::raw(" ".repeat(sep)));
+            }
+            spans.push(Span::styled(fit(&extras, avail), dim()));
+        }
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn extra_filter_tags(query: &Query) -> String {
+    let mut tags = Vec::new();
+    if let Some(files) = &query.files {
+        tags.push(format!(
+            "file:{}",
+            render::safe_line(
+                &files.iter().cloned().collect::<Vec<_>>().join(",")
+            )
+        ));
+    }
+    if let Some(models) = &query.models {
+        tags.push(format!(
+            "model:{}",
+            render::safe_line(
+                &models.iter().cloned().collect::<Vec<_>>().join(",")
+            )
+        ));
+    }
+    if let Some(roles) = &query.roles {
+        tags.push(format!(
+            "role:{}",
+            render::safe_line(
+                &roles.iter().cloned().collect::<Vec<_>>().join(",")
+            )
+        ));
+    }
+    if query.requires_subagent() {
+        tags.push("has:subagent".to_owned());
+    }
+    tags.join(" · ")
 }
 
 fn draw_list(frame: &mut Frame<'_>, area: Rect, screen: &Screen) {
@@ -1588,6 +2290,212 @@ fn draw_list(frame: &mut Frame<'_>, area: Rect, screen: &Screen) {
     frame.render_widget(Paragraph::new(lines), area);
 }
 
+fn compact_time(time: &str, tight: bool) -> &str {
+    // Search rows format time as `YYYY-MM-DD HH:MM` or `MM-DD HH:MM`.
+    // Strip the leading year first, and drop the clock when very tight.
+    let without_year = if time.len() >= 11
+        && time.as_bytes()[4] == b'-'
+        && time.as_bytes()[7] == b'-'
+    {
+        &time[5..]
+    } else {
+        time
+    };
+    if tight {
+        without_year
+            .split_once(' ')
+            .map_or(without_year, |(date, _)| date)
+    } else {
+        without_year
+    }
+}
+
+fn take_prefix(chars: &[char], max: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0;
+    for &ch in chars {
+        let w = ch.width().unwrap_or(0);
+        if used + w > max {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out
+}
+
+fn take_suffix(chars: &[char], max: usize) -> String {
+    let mut kept = Vec::new();
+    let mut used = 0;
+    for &ch in chars.iter().rev() {
+        let w = ch.width().unwrap_or(0);
+        if used + w > max {
+            break;
+        }
+        kept.push(ch);
+        used += w;
+    }
+    kept.reverse();
+    kept.into_iter().collect()
+}
+
+fn fit_model(model: &str, max: usize) -> String {
+    if model.width() <= max {
+        return model.to_owned();
+    }
+    if max <= 1 {
+        return "…".repeat(max);
+    }
+    let chars: Vec<char> = model.chars().collect();
+    let Some(first_digit) = chars.iter().position(char::is_ascii_digit) else {
+        return fit(model, max);
+    };
+    let last_digit = chars
+        .iter()
+        .rposition(char::is_ascii_digit)
+        .unwrap_or(first_digit);
+    let tail_len = chars.len() - last_digit - 1;
+    let through_width: usize = chars[..=last_digit]
+        .iter()
+        .map(|ch| ch.width().unwrap_or(0))
+        .sum();
+    // If right truncation keeps every digit plus at least two variant chars
+    // (when a post-digit variant exists), prefer the natural prefix.
+    if tail_len > 0 && through_width + tail_len.min(2) < max {
+        return fit(model, max);
+    }
+    if first_digit == 0 {
+        return fit(model, max);
+    }
+    let head = &chars[..first_digit];
+    let suffix = &chars[first_digit..];
+    let suffix_width: usize =
+        suffix.iter().map(|ch| ch.width().unwrap_or(0)).sum();
+    let keep = max - 1;
+    if suffix_width <= keep {
+        let mut out = take_prefix(head, keep - suffix_width);
+        out.push('…');
+        out.extend(suffix);
+        return out;
+    }
+    if tail_len == 0 {
+        return format!("…{}", take_suffix(&chars, keep));
+    }
+    // Both family prefix and post-digit variant overflow: anchor on the
+    // version span and variant prefix so siblings stay distinct. When a
+    // trailing ellipsis would steal the first variant char (e.g. `2.5-f`),
+    // drop it in favor of keeping that char.
+    let ver_width: usize = chars[first_digit..=last_digit]
+        .iter()
+        .map(|ch| ch.width().unwrap_or(0))
+        .sum();
+    if max < ver_width + 4 {
+        return format!("…{}", take_prefix(suffix, keep));
+    }
+    let inner = max - 2;
+    let head_budget = inner.saturating_sub(ver_width + 2).min(2);
+    let suffix_budget = inner.saturating_sub(head_budget);
+    let mut out = take_prefix(head, head_budget);
+    out.push('…');
+    out.push_str(&take_prefix(suffix, suffix_budget));
+    out.push('…');
+    out
+}
+
+fn append_place(base: String, place: &str, avail: usize) -> String {
+    if place.is_empty() {
+        return base;
+    }
+    let sep = " · ";
+    let used = base.width() + sep.width();
+    if used >= avail {
+        return base;
+    }
+    let room = avail - used;
+    if place.width() <= room {
+        return format!("{base}{sep}{place}");
+    }
+    if room < 3 {
+        return base;
+    }
+    format!("{base}{sep}{}", fit(place, room))
+}
+
+fn format_entry_meta(entry: &Entry, provider: usize, avail: usize) -> String {
+    let mut tail = Vec::new();
+    if !entry.model.is_empty() {
+        let model = if entry.place.is_empty() {
+            entry.model.clone()
+        } else {
+            fit_model(&entry.model, 18)
+        };
+        tail.push(model);
+    }
+    if !entry.place.is_empty() {
+        tail.push(entry.place.clone());
+    }
+    let full = if tail.is_empty() {
+        format!(
+            "{} {} {:>7}",
+            pad(&entry.provider, provider + 1),
+            entry.time,
+            entry.count
+        )
+    } else {
+        format!(
+            "{} {} {:>7} · {}",
+            pad(&entry.provider, provider + 1),
+            entry.time,
+            entry.count,
+            tail.join(" · ")
+        )
+    };
+    if full.width() <= avail || entry.model.is_empty() {
+        return full;
+    }
+    // Compact layout when the full line overflows: keep provider, compact
+    // time, full/middle-elided model (preserving version suffix), and fill
+    // any remaining columns with the truncated workspace name.
+    let prov = fit(&entry.provider, 12);
+    let med_time = compact_time(&entry.time, false);
+    let short_time = compact_time(&entry.time, true);
+
+    let candidates = [
+        format!("{prov} {med_time} {}", entry.count),
+        format!("{prov} {med_time}"),
+        format!("{prov} {short_time}"),
+        fit(&entry.provider, 8),
+    ];
+    let sep = " · ";
+    for prefix in &candidates {
+        let prefix_sep = prefix.width() + sep.width();
+        if prefix_sep + entry.model.width() <= avail {
+            let base = format!("{prefix}{sep}{}", entry.model);
+            return append_place(base, &entry.place, avail);
+        }
+    }
+    if sep.width() + entry.model.width() + 3 <= avail {
+        let prov_room = avail - sep.width() - entry.model.width();
+        let short_prov = fit(&entry.provider, prov_room);
+        let base = format!("{short_prov}{sep}{}", entry.model);
+        return append_place(base, &entry.place, avail);
+    }
+    // Still tight: give the model enough room for a distinguishing suffix.
+    let tight_prefixes = [
+        candidates[2].clone(),
+        candidates[3].clone(),
+        fit(&entry.provider, 5),
+    ];
+    for prefix in &tight_prefixes {
+        let prefix_sep = prefix.width() + sep.width();
+        if prefix_sep + 6 <= avail {
+            let room = avail - prefix_sep;
+            return format!("{prefix}{sep}{}", fit_model(&entry.model, room));
+        }
+    }
+    fit_model(&entry.model, avail)
+}
+
 fn entry_lines(
     entry: &Entry,
     index: usize,
@@ -1611,13 +2519,8 @@ fn entry_lines(
     } else {
         ""
     };
-    let meta = format!(
-        "{} {} {:>7}  {}",
-        pad(&entry.provider, provider + 1),
-        entry.time,
-        entry.count,
-        entry.place
-    );
+    let avail = width.saturating_sub(2);
+    let meta = format_entry_meta(entry, provider, avail);
     let mut lines = vec![
         Line::from(vec![
             bar.clone(),
@@ -1627,10 +2530,7 @@ fn entry_lines(
             ),
             Span::styled(mark, Style::default().fg(ACCENT)),
         ]),
-        Line::from(vec![
-            bar.clone(),
-            Span::styled(fit(&meta, width.saturating_sub(2)), dim()),
-        ]),
+        Line::from(vec![bar.clone(), Span::styled(fit(&meta, avail), dim())]),
     ];
     if !entry.snippet.is_empty() {
         let mut spans = vec![bar];
@@ -1736,11 +2636,12 @@ fn draw_body(frame: &mut Frame<'_>, area: Rect, screen: &Screen) {
         return;
     }
     let gutter = gutter_width(state.body.total);
+    let body_width = usize::from(content.width.saturating_sub(2));
     let lines = screen
         .view
         .rows
         .iter()
-        .map(|row| body_line(row, gutter, state.finder.as_ref()))
+        .map(|row| body_line(row, gutter, body_width, state.finder.as_ref()))
         .collect::<Vec<_>>();
     frame.render_widget(
         Paragraph::new(lines),
@@ -1766,16 +2667,65 @@ fn draw_body(frame: &mut Frame<'_>, area: Rect, screen: &Screen) {
 fn body_line(
     row: &ViewRow,
     gutter: usize,
+    width: usize,
     finder: Option<&TextQuery>,
 ) -> Line<'static> {
+    let gutter_style = match row.row.kind {
+        Kind::User => Style::default().fg(ACCENT),
+        Kind::ToolError if !row.row.gutter.is_empty() => {
+            Style::default().fg(ERR)
+        }
+        _ => dim(),
+    };
     let mut spans = vec![
         Span::styled(pad(row.marker, 2), Style::default().fg(HIT)),
-        Span::styled(pad(&row.row.gutter, gutter - 2), dim()),
+        Span::styled(pad(&row.row.gutter, gutter - 2), gutter_style),
     ];
     let text = row.row.text.clone();
     match row.row.kind {
-        Kind::User => spans.push(Span::styled(text, bold().fg(ACCENT))),
-        Kind::Role | Kind::Tool => spans.push(Span::styled(text, dim())),
+        Kind::User => {
+            let used = gutter + text.width();
+            spans.push(Span::styled(text, bold().fg(ACCENT)));
+            let rule_len = width.saturating_sub(used + 1);
+            if rule_len >= 2 {
+                spans.push(Span::styled(
+                    format!(" {}", "─".repeat(rule_len)),
+                    dim(),
+                ));
+            }
+        }
+        Kind::Assistant => spans.push(Span::styled(text, bold())),
+        Kind::Role => spans.push(Span::styled(text, dim())),
+        Kind::ToolOk => {
+            if let Some(rest) = text.strip_prefix("✓ ") {
+                spans.push(Span::styled("✓ ", Style::default().fg(OK)));
+                push_tool_name_target(&mut spans, rest);
+            } else {
+                spans.push(Span::styled(text, Style::default().fg(OK)));
+            }
+        }
+        Kind::ToolError => {
+            if let Some(rest) = text.strip_prefix("✗ ") {
+                spans.push(Span::styled("✗ ", bold().fg(ERR)));
+                spans.push(Span::styled(
+                    rest.to_owned(),
+                    Style::default().fg(ERR),
+                ));
+            } else {
+                spans.push(Span::styled(text, Style::default().fg(ERR)));
+            }
+        }
+        Kind::Tool => {
+            if let Some(rest) = text.strip_prefix("▾ ") {
+                spans.push(Span::styled("▾ ", Style::default().fg(ACCENT)));
+                spans.push(Span::styled(rest.to_owned(), bold()));
+            } else if let Some(rest) = text.strip_prefix("· ") {
+                spans.push(Span::styled("· ", dim()));
+                push_tool_name_target(&mut spans, rest);
+            } else {
+                spans.push(Span::styled(text, dim()));
+            }
+        }
         Kind::Text => spans.extend(highlight(
             &text,
             finder,
@@ -1789,6 +2739,15 @@ fn body_line(
         Kind::Blank => {}
     }
     Line::from(spans)
+}
+
+fn push_tool_name_target(spans: &mut Vec<Span<'static>>, rest: &str) {
+    if let Some((name, target)) = rest.split_once(' ') {
+        spans.push(Span::raw(name.to_owned()));
+        spans.push(Span::styled(format!(" {target}"), dim()));
+    } else {
+        spans.push(Span::raw(rest.to_owned()));
+    }
 }
 
 fn draw_scrollbar(
@@ -1869,7 +2828,10 @@ fn draw_status(frame: &mut Frame<'_>, area: Rect, screen: &Screen) {
                 screen.entries.len()
             ));
         }
-        Span::styled(parts.join(" · "), dim())
+        Span::styled(
+            fit(&parts.join(" · "), width.saturating_sub(label.width() + 1)),
+            dim(),
+        )
     } else {
         Span::styled(
             fit(
@@ -1969,7 +2931,14 @@ mod tests {
             .collect();
         assert_eq!(spans, [(0, 0, false), (1, 3, true), (4, 4, false)]);
         state.body.set_width(40);
-        assert_eq!(state.body.rows_of(&data, 1)[0].text, "▸ Bash ×2 · Read");
+        let texts: Vec<_> = state
+            .body
+            .rows_of(&data, 1)
+            .iter()
+            .filter(|row| row.kind != Kind::Blank)
+            .map(|row| row.text.as_str())
+            .collect();
+        assert_eq!(texts, ["· Bash", "· Bash", "· Read"]);
 
         state.hits = vec![2];
         state.rebuild(Some(&data), None, false);
@@ -1980,6 +2949,369 @@ mod tests {
             .map(|chunk| (chunk.first, chunk.last))
             .collect();
         assert_eq!(spans, [(0, 0), (1, 1), (2, 2), (3, 3), (4, 4)]);
+    }
+
+    #[test]
+    fn compact_tool_summary_shows_status_target_and_per_chunk_toggle() {
+        let ok_read = Message::new(
+            "m1".into(),
+            "assistant",
+            0,
+            vec![Part::tool(
+                "Read",
+                "c1",
+                serde_json::json!({
+                    "status": "completed",
+                    "input": {"file_path": "src/terminal/reader.rs"},
+                    "output": "ok"
+                }),
+                0,
+            )],
+        );
+        let failed_bash = Message::new(
+            "m2".into(),
+            "assistant",
+            0,
+            vec![Part::tool(
+                "Bash",
+                "c2",
+                serde_json::json!({
+                    "status": "error",
+                    "input": {"command": "cargo test\x1b[31m --locked"},
+                    "error": "exit code 101"
+                }),
+                0,
+            )],
+        );
+        let later_tool = Message::new(
+            "m3".into(),
+            "assistant",
+            0,
+            vec![Part::tool(
+                "Edit",
+                "c3",
+                serde_json::json!({
+                    "status": "completed",
+                    "input": {"path": "src/lib.rs"}
+                }),
+                0,
+            )],
+        );
+        let data = session(vec![
+            text("user", "fix tests"),
+            ok_read,
+            failed_bash,
+            text("assistant", "checking lib"),
+            later_tool,
+        ]);
+        let mut state = State::default();
+        state.rebuild(Some(&data), None, false);
+        state.body.set_width(50);
+
+        let chunk1: Vec<_> = state
+            .body
+            .rows_of(&data, 1)
+            .iter()
+            .filter(|row| row.kind != Kind::Blank)
+            .map(|row| (row.kind, row.text.clone()))
+            .collect();
+        assert_eq!(
+            chunk1,
+            vec![
+                (Kind::ToolOk, "✓ Read src/terminal/reader.rs".to_owned()),
+                (
+                    Kind::ToolError,
+                    "✗ Bash cargo test [31m --locked".to_owned()
+                ),
+            ]
+        );
+
+        // Expand only chunk 1 from a non-zero row offset; viewport resets to
+        // row 0 so the tool header stays visible, while chunk 3 stays collapsed.
+        state.body.top = (1, 1);
+        assert!(state.body.toggle_focused(&data));
+        assert!(state.body.chunks[1].detailed);
+        assert_eq!(state.body.top, (1, 0));
+        assert!(!state.body.chunks[3].detailed);
+        let expanded_chunk1: Vec<_> = state
+            .body
+            .rows_of(&data, 1)
+            .iter()
+            .map(|row| row.text.as_str())
+            .collect();
+        assert!(
+            expanded_chunk1
+                .iter()
+                .any(|line| line.contains("exit code 101")),
+            "{expanded_chunk1:?}"
+        );
+        let still_collapsed: Vec<_> = state
+            .body
+            .rows_of(&data, 3)
+            .iter()
+            .filter(|row| row.kind != Kind::Blank)
+            .map(|row| row.text.as_str())
+            .collect();
+        assert_eq!(still_collapsed, ["✓ Edit src/lib.rs"]);
+
+        // Collapse chunk 1 back to compact summary.
+        state.body.top = (1, 3);
+        assert!(state.body.toggle_focused(&data));
+        assert!(!state.body.chunks[1].detailed);
+        assert_eq!(state.body.top, (1, 0));
+
+        // Overflow summary reports remaining tool count and failures.
+        let many_tools: Vec<Message> = (0..8)
+            .map(|i| {
+                Message::new(
+                    format!("t{i}"),
+                    "assistant",
+                    0,
+                    vec![Part::tool(
+                        "Bash",
+                        &format!("c{i}"),
+                        if i == 7 {
+                            serde_json::json!({
+                                "status": "error",
+                                "input": {"command": format!("cmd-{i}")},
+                                "error": "boom"
+                            })
+                        } else {
+                            serde_json::json!({
+                                "status": "completed",
+                                "input": {"command": format!("cmd-{i}")}
+                            })
+                        },
+                        0,
+                    )],
+                )
+            })
+            .collect();
+        let overflow_data = session(many_tools);
+        let mut overflow_state = State::default();
+        overflow_state.rebuild(Some(&overflow_data), None, false);
+        overflow_state.body.set_width(60);
+        let overflow_rows: Vec<_> = overflow_state
+            .body
+            .rows_of(&overflow_data, 0)
+            .iter()
+            .filter(|row| row.kind != Kind::Blank)
+            .map(|row| (row.kind, row.text.clone()))
+            .collect();
+        assert_eq!(overflow_rows.len(), MAX_COLLAPSED_TOOLS + 1);
+        assert_eq!(
+            overflow_rows.last().unwrap(),
+            &(
+                Kind::ToolError,
+                "▸ +2 more tools (1 failed) · Enter".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn copy_cited_formats_source_header_for_surrounding_and_excerpt_ranges() {
+        let mut reasoning_only = Message::new(
+            "r".into(),
+            "assistant",
+            0,
+            vec![Part::Reasoning(agent_dump_core::session::TextPart {
+                text: "internal chain".into(),
+                time_created: 0,
+            })],
+        );
+        reasoning_only.role = "assistant".into();
+        let plan_msg = Message::new(
+            "p".into(),
+            "assistant",
+            0,
+            vec![Part::Plan(agent_dump_core::session::PlanPart {
+                input: "1. Reuse HTTP pool\n2. Add singleflight lock".into(),
+                output: serde_json::Value::Null,
+                approval_status: "ok".into(),
+                time_created: 0,
+            })],
+        );
+        let data = session(vec![
+            text("user", "question one"),
+            plan_msg,
+            tool("Bash"),
+            text("user", "follow up needle"),
+            text("assistant", "final reply"),
+        ]);
+        let mut state = State::default();
+        state.rebuild(Some(&data), None, false);
+        state.body.set_width(50);
+
+        // Focused on message #2 (plan) -> surrounding range #1..=#3 includes plan body.
+        state.body.top = (1, 0);
+        assert_eq!(
+            state.copy_cited("codex://sess-42", &data),
+            Some(CopyTarget::Cited {
+                start: 1,
+                end: 3,
+                text: "source: codex://sess-42#msg-1-3\n\n### #1 user\nquestion one\n\n### #2 assistant\n1. Reuse HTTP pool\n2. Add singleflight lock".into(),
+            })
+        );
+
+        // In excerpt mode (`x`), uses the exact excerpt range.
+        state.query = Query {
+            keyword: Some("needle".into()),
+            ..Query::default()
+        };
+        state.search(Some(&data));
+        state.context = Some(1);
+        state.rebuild(Some(&data), None, false);
+        assert_eq!(
+            state.copy_cited("codex://sess-42", &data),
+            Some(CopyTarget::Cited {
+                start: 3,
+                end: 5,
+                text: "source: codex://sess-42#msg-3-5\n\n### #4 user\nfollow up needle\n\n### #5 assistant\nfinal reply".into(),
+            })
+        );
+
+        // Reasoning-only session has no visible user/assistant text.
+        let hidden = session(vec![reasoning_only]);
+        let mut hidden_state = State::default();
+        hidden_state.rebuild(Some(&hidden), None, false);
+        assert_eq!(hidden_state.copy_cited("codex://hidden", &hidden), None);
+    }
+
+    #[test]
+    fn filter_strip_and_layout_render_cleanly_on_narrow_and_wide_terminals() {
+        use agent_dump_core::query::HasFlag;
+        let entries = vec![Entry {
+            title: "Investigate panic in parser".into(),
+            provider: "Codex".into(),
+            model: "gpt-5-codex".into(),
+            day: "Today".into(),
+            time: "14:20".into(),
+            count: "4 msgs".into(),
+            place: "agent-dump".into(),
+            snippet: "panic in parser loop".into(),
+            meta: "Codex · gpt-5-codex · agent-dump · 4 msgs".into(),
+            uri: "codex://s1".into(),
+        }];
+        let slots = slots(&entries);
+        let data = session(vec![
+            text("user", "Why did cargo test fail?"),
+            Message::new(
+                "m2".into(),
+                "assistant",
+                0,
+                vec![
+                    Part::text("Running test suite.".into(), 0),
+                    Part::tool(
+                        "Bash",
+                        "c1",
+                        serde_json::json!({
+                            "status": "error",
+                            "input": {"command": "cargo test"},
+                            "error": "failed"
+                        }),
+                        0,
+                    ),
+                ],
+            ),
+        ]);
+        let mut query = Query {
+            providers: Some(BTreeSet::from(["codex".into()])),
+            path: Some(std::path::PathBuf::from("/workspace/agent-dump")),
+            keyword: Some("panic".into()),
+            ..Query::default()
+        };
+        query.has.insert(HasFlag::Error);
+
+        for (width, height, body_focus) in [
+            (20, 7, false),
+            (38, 12, false),
+            (60, 18, true),
+            (140, 30, true),
+        ] {
+            let mut state = State::with_query(&query, 0);
+            state.body_focus = body_focus;
+            state.search(Some(&data));
+            state.rebuild(Some(&data), None, false);
+            let area = Rect::new(0, 0, width, height);
+            let geometry = Geometry::new(area, body_focus);
+            let view = if let Some(body) = geometry.body {
+                let content = split_body(body).1;
+                state.body.set_width(
+                    usize::from(content.width)
+                        .saturating_sub(gutter_width(state.body.total) + 2)
+                        .max(1),
+                );
+                state.body.view(
+                    Some(&data),
+                    usize::from(content.height),
+                    &state.hits,
+                    state.hit,
+                )
+            } else {
+                View::default()
+            };
+            let text_finder = finder(&query);
+            let screen = Screen {
+                entries: &entries,
+                slots: &slots,
+                list_offset: 0,
+                query: &query,
+                finder: text_finder.as_ref(),
+                window: WindowScope::Days(30),
+                scope: "test scope",
+                state: &state,
+                status: "",
+                partial: false,
+                view: &view,
+                zh: false,
+            };
+            let mut terminal =
+                Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| draw(frame, &geometry, &screen))
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let row_text = |row: u16| -> String {
+                let start = usize::from(row) * usize::from(width);
+                let end = start + usize::from(width);
+                buf.content[start..end]
+                    .iter()
+                    .map(ratatui::buffer::Cell::symbol)
+                    .collect()
+            };
+            if width >= 140 {
+                let filter_row = row_text(1);
+                assert!(filter_row.contains("[.] agent-dump"), "{filter_row}");
+                assert!(filter_row.contains("[p] codex"), "{filter_row}");
+                assert!(filter_row.contains("[d] 30d"), "{filter_row}");
+                assert!(filter_row.contains("[f] errors"), "{filter_row}");
+                assert!(filter_row.contains("[s] panic"), "{filter_row}");
+                let full: String = (0..height).map(row_text).collect();
+                assert!(full.contains("gpt-5-codex"), "{full}");
+                assert!(full.contains("✗ Bash cargo test"), "{full}");
+                // Verify User vs Assistant role header visual distinction.
+                let user_cell = buf
+                    .content
+                    .iter()
+                    .find(|cell| cell.symbol() == "u" && cell.fg == ACCENT)
+                    .expect("expected accented user header cell");
+                assert!(user_cell.modifier.contains(Modifier::BOLD));
+                let assistant_row = (0..height)
+                    .find(|&r| row_text(r).contains("assistant"))
+                    .expect("expected assistant header row");
+                let assistant_line = row_text(assistant_row);
+                let col = assistant_line.find("assistant").unwrap();
+                let assistant_cell = &buf.content
+                    [usize::from(assistant_row) * usize::from(width) + col];
+                assert!(assistant_cell.modifier.contains(Modifier::BOLD));
+                assert_ne!(assistant_cell.fg, DIM);
+            }
+            let status_row = row_text(height - 1);
+            assert!(
+                status_row.contains("Search") || status_row.contains("Browse"),
+                "width={width} height={height} status={status_row:?}"
+            );
+        }
     }
 
     #[test]
@@ -1994,6 +3326,7 @@ mod tests {
             list_offset: 0,
             query: &Query::default(),
             finder: None,
+            window: WindowScope::Days(7),
             scope: "",
             state: &state,
             status: "",
@@ -2091,6 +3424,156 @@ mod tests {
     }
 
     #[test]
+    fn compact_entry_meta_distinguishes_model_versions_and_keeps_place() {
+        let make = |provider: &str, model: &str, place: &str| Entry {
+            title: "Session".into(),
+            provider: provider.into(),
+            model: model.into(),
+            day: "Today".into(),
+            time: "2026-01-14 14:20".into(),
+            count: "12 msgs".into(),
+            place: place.into(),
+            snippet: String::new(),
+            meta: String::new(),
+            uri: "claude://s1".into(),
+        };
+
+        // 90-col split list width (avail=30): claude-sonnet-4-5 vs -4-6 stay distinct.
+        let s45 = format_entry_meta(
+            &make(
+                "Claude Code",
+                "claude-sonnet-4-5",
+                "payments-infrastructure",
+            ),
+            11,
+            30,
+        );
+        let s46 = format_entry_meta(
+            &make(
+                "Claude Code",
+                "claude-sonnet-4-6",
+                "payments-infrastructure",
+            ),
+            11,
+            30,
+        );
+        assert_ne!(s45, s46);
+        assert!(s45.width() <= 30 && s46.width() <= 30, "{s45:?} / {s46:?}");
+        assert!(
+            s45.contains("4-5") && s46.contains("4-6"),
+            "{s45:?} / {s46:?}"
+        );
+
+        // 20-col narrow list (avail=16): version digits stay distinct for
+        // suffix versions (`gpt-5.4` vs `gpt-5.5`) and mid-name versions
+        // (`gpt-5.1-codex` vs `gpt-5.2-codex`), and longer provider names
+        // shorten rather than disappearing next to a full model name.
+        let g54 = format_entry_meta(
+            &make("Codex", "gpt-5.4", "payments-infrastructure"),
+            5,
+            16,
+        );
+        let g55 = format_entry_meta(
+            &make("Codex", "gpt-5.5", "payments-infrastructure"),
+            5,
+            16,
+        );
+        assert_ne!(g54, g55);
+        assert!(g54.width() <= 16 && g55.width() <= 16, "{g54:?} / {g55:?}");
+        assert!(
+            g54.contains("5.4") && g55.contains("5.5"),
+            "{g54:?} / {g55:?}"
+        );
+
+        let c51 = format_entry_meta(
+            &make("Codex", "gpt-5.1-codex", "payments-infrastructure"),
+            5,
+            16,
+        );
+        let c52 = format_entry_meta(
+            &make("Codex", "gpt-5.2-codex", "payments-infrastructure"),
+            5,
+            16,
+        );
+        assert_ne!(c51, c52);
+        assert!(c51.width() <= 16 && c52.width() <= 16, "{c51:?} / {c52:?}");
+        assert!(
+            c51.contains("5.1") && c52.contains("5.2"),
+            "{c51:?} / {c52:?}"
+        );
+
+        let oc = format_entry_meta(
+            &make("OpenCode", "gpt-5.4", "payments-infrastructure"),
+            8,
+            16,
+        );
+        assert!(oc.width() <= 16, "{oc:?}");
+        assert!(oc.contains("Open"), "{oc:?}");
+        assert!(oc.contains("gpt-5.4"), "{oc:?}");
+
+        // 21-col and 22-col narrow lists (avail=17, 18): same-version variants
+        // (`flash` vs `pro`) and same-variant versions (`2.5` vs `2.6`) stay
+        // distinct.
+        for avail in [17, 18] {
+            let g25f = format_entry_meta(
+                &make(
+                    "Gemini CLI",
+                    "gemini-2.5-flash",
+                    "payments-infrastructure",
+                ),
+                10,
+                avail,
+            );
+            let g25p = format_entry_meta(
+                &make(
+                    "Gemini CLI",
+                    "gemini-2.5-pro",
+                    "payments-infrastructure",
+                ),
+                10,
+                avail,
+            );
+            let g26p = format_entry_meta(
+                &make(
+                    "Gemini CLI",
+                    "gemini-2.6-pro",
+                    "payments-infrastructure",
+                ),
+                10,
+                avail,
+            );
+            assert_ne!(g25f, g25p);
+            assert_ne!(g25p, g26p);
+            assert!(
+                g25f.width() <= avail
+                    && g25p.width() <= avail
+                    && g26p.width() <= avail
+            );
+            assert!(
+                g25f.contains("2.5-f") && g25p.contains("2.5-p"),
+                "avail={avail}: {g25f:?} / {g25p:?}"
+            );
+            assert!(g26p.contains("2.6-p"), "avail={avail}: {g26p:?}");
+        }
+
+        // 140-col split list width (avail=46): both truncated long workspaces
+        // and short workspaces that fit verbatim stay visible.
+        let wide = format_entry_meta(
+            &make("Codex", "gpt-5.4", "payments-infrastructure"),
+            5,
+            46,
+        );
+        assert!(wide.width() <= 46, "{wide:?}");
+        assert!(wide.contains("gpt-5.4"), "{wide:?}");
+        assert!(wide.contains("payment"), "{wide:?}");
+
+        let short_place =
+            format_entry_meta(&make("Codex", "gpt-5.4-codex", "go"), 5, 46);
+        assert!(short_place.width() <= 46, "{short_place:?}");
+        assert!(short_place.ends_with(" · go"), "{short_place:?}");
+    }
+
+    #[test]
     #[ignore = "Manual release benchmark; run scripts/benchmark_reader_redraw.py"]
     fn benchmark_reader_redraw() {
         use std::hash::{DefaultHasher, Hash, Hasher};
@@ -2109,6 +3592,7 @@ mod tests {
                 .map(|i| Entry {
                     title: format!("Reader benchmark session {i}"),
                     provider: "Codex".into(),
+                    model: String::new(),
                     day: "10-02".into(),
                     time: "12:00".into(),
                     count: "1".into(),
@@ -2153,6 +3637,7 @@ mod tests {
                     list_offset: 0,
                     query: &query,
                     finder: None,
+                    window: WindowScope::Days(7),
                     scope: "",
                     state: &state,
                     status: "benchmark",

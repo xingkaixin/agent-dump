@@ -3,7 +3,7 @@ use agent_dump_core::output::{
     diagnostics, formats::OutputFormat, i18n::t, render,
 };
 use agent_dump_core::query::{
-    Query, TimeField, filter,
+    HasFlag, Query, TimeField, filter, project_path,
     scanner::{self, Scan, WindowScope},
     text::Mode,
 };
@@ -12,6 +12,7 @@ use agent_dump_core::session::{
 };
 use std::collections::BTreeSet;
 use std::io::Write;
+use std::path::Path;
 
 struct Results {
     positions: Vec<(usize, usize)>,
@@ -132,6 +133,26 @@ struct Days {
     time_field: TimeField,
 }
 
+fn compact_model(raw: &str) -> String {
+    let clean = render::safe_line(raw);
+    if clean.is_empty() {
+        return clean;
+    }
+    let name = clean
+        .rsplit_once('/')
+        .map_or(clean.as_str(), |(_, tail)| tail);
+    let trimmed = name
+        .rsplit_once('-')
+        .and_then(|(prefix, suffix)| {
+            let is_date = suffix.len() == 8
+                && suffix.starts_with("20")
+                && suffix.bytes().all(|b| b.is_ascii_digit());
+            (is_date && !prefix.is_empty()).then_some(prefix)
+        })
+        .unwrap_or(name);
+    trimmed.to_owned()
+}
+
 fn entry(
     provider: &str,
     scheme: &str,
@@ -189,6 +210,7 @@ fn entry(
             &session.title
         }),
         provider: render::safe_line(provider),
+        model: compact_model(&session.model),
         time: shown.format_local(if days.grouped {
             "%H:%M"
         } else {
@@ -327,6 +349,37 @@ fn next_days(windows: &[i64], current: i64) -> i64 {
     windows[index]
 }
 
+fn can_toggle_here(query: &Query, cwd: Option<&Path>) -> bool {
+    query.path.is_none()
+        || cwd.is_some_and(|dir| query.path.as_deref() == Some(dir))
+}
+
+fn toggle_here(
+    query: &Query,
+    cwd: Option<&Path>,
+    toggleable: bool,
+) -> Option<Query> {
+    if !toggleable {
+        return None;
+    }
+    let dir = cwd?;
+    let mut next = query.clone();
+    next.path = if next.path.is_some() {
+        None
+    } else {
+        Some(dir.to_path_buf())
+    };
+    Some(next)
+}
+
+fn toggle_error_filter(query: &Query) -> Query {
+    let mut next = query.clone();
+    if !next.has.remove(&HasFlag::Error) {
+        next.has.insert(HasFlag::Error);
+    }
+    next
+}
+
 fn format_status(base: String, scan_warnings: &[u8], notices: &str) -> String {
     let mut parts = vec![base];
     let warning = render::safe_line(&String::from_utf8_lossy(scan_warnings));
@@ -417,6 +470,8 @@ pub fn run(
         return Ok(false);
     }
     let mut query = operation.query.clone().unwrap_or_default();
+    let cwd = project_path(".").ok();
+    let here_toggleable = can_toggle_here(&query, cwd.as_deref());
     let base_providers = query.providers.clone();
     let mut active_provider: Option<String> = None;
     let mut window = operation.scope;
@@ -438,8 +493,13 @@ pub fn run(
     let selected = results(&scan, &query, zh)?;
     let mut positions = selected.positions;
     out.flush()?;
-    let mut reader =
-        Reader::new(selected.rows, &query, scope(&query, window, zh), zh)?;
+    let mut reader = Reader::new(
+        selected.rows,
+        &query,
+        window,
+        scope(&query, window, zh),
+        zh,
+    )?;
     reader.status = selected.status;
     reader.partial = selected.partial;
     let mut cache = SessionDataCache::default();
@@ -617,6 +677,7 @@ pub fn run(
                             &query,
                             current_uri.as_deref(),
                         );
+                        reader.set_window(window);
                         reader.set_scope(scope(&query, window, zh));
                         reader.partial = selected.partial;
                         reader.status = format_status(
@@ -631,6 +692,100 @@ pub fn run(
                             &scan_warnings,
                             &selected.notices,
                         );
+                    }
+                    Err(error) => {
+                        reader.status = render::safe_line(&error.to_string());
+                    }
+                }
+            }
+            Action::ToggleHere => {
+                let Some(next) =
+                    toggle_here(&query, cwd.as_deref(), here_toggleable)
+                else {
+                    reader.status = t("READER_PATH_FIXED", zh, &[]);
+                    continue;
+                };
+                match results(&scan, &next, zh) {
+                    Ok(selected) => {
+                        let current_uri =
+                            reader.selected_uri().map(str::to_owned);
+                        let count = selected.rows.len();
+                        query = next;
+                        positions = selected.positions;
+                        reader.set_results_preserving(
+                            selected.rows,
+                            &query,
+                            current_uri.as_deref(),
+                        );
+                        reader.set_scope(scope(&query, window, zh));
+                        reader.partial = selected.partial;
+                        let base = query.path.as_ref().map_or_else(
+                            || {
+                                t(
+                                    "READER_HERE_OFF",
+                                    zh,
+                                    &[("count", count.to_string())],
+                                )
+                            },
+                            |path| {
+                                let label = path
+                                    .file_name()
+                                    .map(|part| {
+                                        part.to_string_lossy().into_owned()
+                                    })
+                                    .filter(|part| !part.trim().is_empty())
+                                    .unwrap_or_else(|| {
+                                        path.display().to_string()
+                                    });
+                                t(
+                                    "READER_HERE_ON",
+                                    zh,
+                                    &[
+                                        ("path", render::safe_line(&label)),
+                                        ("count", count.to_string()),
+                                    ],
+                                )
+                            },
+                        );
+                        reader.status =
+                            format_status(base, &[], &selected.notices);
+                    }
+                    Err(error) => {
+                        reader.status = render::safe_line(&error.to_string());
+                    }
+                }
+            }
+            Action::ToggleError => {
+                let next = toggle_error_filter(&query);
+                match results(&scan, &next, zh) {
+                    Ok(selected) => {
+                        let current_uri =
+                            reader.selected_uri().map(str::to_owned);
+                        let count = selected.rows.len();
+                        query = next;
+                        positions = selected.positions;
+                        reader.set_results_preserving(
+                            selected.rows,
+                            &query,
+                            current_uri.as_deref(),
+                        );
+                        reader.set_scope(scope(&query, window, zh));
+                        reader.partial = selected.partial;
+                        let base = if query.requires_error() {
+                            t(
+                                "READER_ERROR_FILTER_ON",
+                                zh,
+                                &[("count", count.to_string())],
+                            )
+                        } else {
+                            t(
+                                "READER_ERROR_FILTER_OFF",
+                                zh,
+                                &[("count", count.to_string())],
+                            )
+                        };
+                        reader.status =
+                            format_status(base, &[], &selected.notices);
                     }
                     Err(error) => {
                         reader.status = render::safe_line(&error.to_string());
@@ -956,5 +1111,92 @@ mod tests {
         assert_eq!(custom, vec![7, 14, 30, 90, 365]);
         assert_eq!(next_days(&custom, 14), 30);
         assert_eq!(next_days(&custom, 7), 14);
+    }
+
+    #[test]
+    fn compact_model_strips_provider_prefix_and_date_suffix() {
+        assert_eq!(
+            compact_model("anthropic/claude-sonnet-4-20250514"),
+            "claude-sonnet-4"
+        );
+        assert_eq!(compact_model("openai/gpt-5-codex"), "gpt-5-codex");
+        assert_eq!(compact_model("claude-opus-4-6"), "claude-opus-4-6");
+        assert_eq!(compact_model("   "), "");
+    }
+
+    #[test]
+    fn here_toggle_switches_cwd_filter_and_respects_fixed_custom_path() {
+        let now = Timestamp::now();
+        let cwd = project_path(".").unwrap();
+        let other = cwd.join("other-repo");
+
+        let mut in_cwd = test_session("in-cwd", now, now);
+        in_cwd.directory = cwd.display().to_string();
+        let mut elsewhere = test_session("elsewhere", now, now);
+        elsewhere.directory = "/tmp/unrelated-project".into();
+        let scan = Scan {
+            groups: vec![ScannedProvider {
+                info: &TEST_PROVIDER,
+                provider: Box::new(StubProvider),
+                sessions: vec![in_cwd, elsewhere],
+            }],
+            failed_providers: Vec::new(),
+        };
+
+        // Started without explicit path: toggleable on and off.
+        let initial = Query::default();
+        assert!(can_toggle_here(&initial, Some(&cwd)));
+        let narrowed = toggle_here(&initial, Some(&cwd), true).unwrap();
+        assert_eq!(narrowed.path.as_deref(), Some(cwd.as_path()));
+        let filtered = results(&scan, &narrowed, false).unwrap();
+        assert_eq!(
+            filtered
+                .rows
+                .iter()
+                .map(|row| row.uri.as_str())
+                .collect::<Vec<_>>(),
+            ["codex://in-cwd"]
+        );
+
+        let widened = toggle_here(&narrowed, Some(&cwd), true).unwrap();
+        assert!(widened.path.is_none());
+        assert_eq!(results(&scan, &widened, false).unwrap().rows.len(), 2);
+
+        // Started with --here / path:. (matches cwd): also toggleable.
+        let started_here = Query {
+            path: Some(cwd.clone()),
+            ..Query::default()
+        };
+        assert!(can_toggle_here(&started_here, Some(&cwd)));
+        assert!(
+            toggle_here(&started_here, Some(&cwd), true)
+                .unwrap()
+                .path
+                .is_none()
+        );
+
+        // Started with a custom explicit path: fixed and not toggleable.
+        let custom_path = Query {
+            path: Some(other),
+            ..Query::default()
+        };
+        assert!(!can_toggle_here(&custom_path, Some(&cwd)));
+        assert!(toggle_here(&custom_path, Some(&cwd), false).is_none());
+    }
+
+    #[test]
+    fn error_filter_toggle_preserves_other_has_flags() {
+        let mut base = Query {
+            roles: Some(BTreeSet::from(["assistant".into()])),
+            ..Query::default()
+        };
+        base.has.insert(HasFlag::Subagent);
+        let toggled_on = toggle_error_filter(&base);
+        assert!(toggled_on.requires_error());
+        assert!(toggled_on.requires_subagent());
+
+        let toggled_off = toggle_error_filter(&toggled_on);
+        assert!(!toggled_off.requires_error());
+        assert!(toggled_off.requires_subagent());
     }
 }
