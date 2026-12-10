@@ -59,6 +59,8 @@ pub struct Args {
     #[arg(long)]
     pub reindex: bool,
     #[arg(long)]
+    pub mcp: bool,
+    #[arg(long)]
     pub collect: bool,
     #[arg(long, value_enum, default_value = "pm")]
     pub collect_mode: collect_model::Mode,
@@ -100,7 +102,7 @@ pub struct Args {
     pub lang: Option<String>,
 }
 
-const SUBCOMMANDS: [(&str, &str); 13] = [
+const SUBCOMMANDS: [(&str, &str); 14] = [
     ("list", "--list"),
     ("search", "--search"),
     ("browse", "--browse"),
@@ -114,6 +116,7 @@ const SUBCOMMANDS: [(&str, &str); 13] = [
     ("config", "--config"),
     ("reindex", "--reindex"),
     ("shortcut", "--shortcut"),
+    ("mcp", "--mcp"),
 ];
 
 struct SubcommandHelp {
@@ -330,6 +333,14 @@ const SUBCOMMAND_HELP: &[SubcommandHelp] = &[
             "agent-dump shortcut weekly --dry-run",
         ],
     },
+    SubcommandHelp {
+        name: "mcp",
+        usage: "agent-dump mcp [OPTIONS]",
+        desc_key: "CLI_SUBCMD_MCP_DESC",
+        options: &[],
+        notes_key: "CLI_SUBCMD_MCP_NOTES",
+        examples: &["agent-dump mcp", "agent-dump --mcp"],
+    },
 ];
 
 pub fn subcommand_help(arguments: &[OsString]) -> Option<String> {
@@ -540,6 +551,7 @@ pub fn command(zh: bool) -> clap::Command {
         ("query", "QUERY"),
         ("search", "SEARCH"),
         ("reindex", "REINDEX"),
+        ("mcp", "MCP"),
         ("lang", "LANG"),
         ("version", "VERSION"),
     ] {
@@ -562,6 +574,7 @@ pub fn command(zh: bool) -> clap::Command {
   config <view|edit>      --config <view|edit>
   reindex                 --reindex
   shortcut <NAME> [ARGS]  --shortcut <NAME> [ARGS]
+  mcp                     --mcp
 
 兼容别名：-days、-output、-format、-summary、-since、-until、-config、\
 -page-size、-query、-v；--capabilities 等同于 --providers。"
@@ -580,6 +593,7 @@ pub fn command(zh: bool) -> clap::Command {
   config <view|edit>      --config <view|edit>
   reindex                 --reindex
   shortcut <NAME> [ARGS]  --shortcut <NAME> [ARGS]
+  mcp                     --mcp
 
 Compatibility aliases: -days, -output, -format, -summary, -since, -until, \
 -config, -page-size, -query, -v; --capabilities is an alias for --providers."

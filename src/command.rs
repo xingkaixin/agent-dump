@@ -5,6 +5,7 @@ use crate::workflows::collect as collect_workflow;
 use crate::workflows::config as config_command;
 use crate::workflows::list as list_workflow;
 use crate::workflows::maintenance;
+use crate::workflows::mcp as mcp_workflow;
 use crate::workflows::uri as uri_workflow;
 use agent_dump_core::output::diagnostics;
 use agent_dump_core::output::formats as output_formats;
@@ -45,6 +46,7 @@ pub fn shell_command(argv: &[String]) -> String {
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
+    Mcp,
     Providers,
     Config,
     Collect,
@@ -73,6 +75,7 @@ fn candidates(args: &Args) -> Vec<(Mode, &'static str)> {
         .is_some_and(|s| s.starts_with("agents://"));
     let mut result = Vec::new();
     for (present, mode, label) in [
+        (args.mcp, Mode::Mcp, "--mcp"),
         (args.providers, Mode::Providers, "--providers"),
         (args.config.is_some(), Mode::Config, "--config"),
         (args.collect, Mode::Collect, "--collect"),
@@ -122,12 +125,16 @@ fn mode(args: &Args) -> Mode {
 pub fn run(args: Args, out: &mut impl Write) -> Result<bool> {
     let zh = chinese(args.lang.as_deref());
     let mut plan_stderr = io::stderr();
-    let plan_out: &mut dyn Write =
-        if args.emit_prompt || args.json || args.read || args.read_prompt {
-            &mut plan_stderr
-        } else {
-            out
-        };
+    let plan_out: &mut dyn Write = if args.emit_prompt
+        || args.json
+        || args.read
+        || args.read_prompt
+        || args.mcp
+    {
+        &mut plan_stderr
+    } else {
+        out
+    };
     let mode = mode(&args);
     if let Some(message) = stderr_error(&args, mode, zh) {
         eprintln!("{message}");
@@ -138,6 +145,14 @@ pub fn run(args: Args, out: &mut impl Write) -> Result<bool> {
         return Ok(false);
     }
     warn_ignored(&args, mode, zh, plan_out)?;
+    if mode == Mode::Mcp {
+        return mcp_workflow::run(
+            zh,
+            &mut io::stdin().lock(),
+            out,
+            &mut io::stderr(),
+        );
+    }
     if mode == Mode::Providers {
         return maintenance::providers(args.json, zh, out);
     }
@@ -206,6 +221,7 @@ fn chinese(lang: Option<&str>) -> bool {
 
 fn mode_label(args: &Args, mode: Mode, zh: bool) -> String {
     match mode {
+        Mode::Mcp => "--mcp",
         Mode::Providers => "--providers",
         Mode::Config => "--config",
         Mode::Collect => {
@@ -262,7 +278,55 @@ fn push_unique(items: &mut Vec<&'static str>, label: &'static str) {
     }
 }
 
+fn mcp_conflict_error(args: &Args, zh: bool) -> Option<String> {
+    if !args.mcp {
+        return None;
+    }
+    let mut conflicts = Vec::new();
+    for (candidate, label) in candidates(args) {
+        if candidate != Mode::Mcp {
+            push_unique(&mut conflicts, label);
+        }
+    }
+    for (present, label) in [
+        (args.json, "--json"),
+        (args.read, "--read"),
+        (args.read_prompt, "--read-prompt"),
+        (args.head, "--head"),
+        (args.summary, "--summary"),
+        (args.message.is_some(), "--message"),
+        (args.locate, "--locate"),
+        (args.search.is_some(), "--search"),
+        (args.days.is_some(), "--days"),
+        (args.since.is_some(), "--since"),
+        (args.until.is_some(), "--until"),
+        (args.time_field.is_some(), "--time-field"),
+        (args.query.is_some(), "--query"),
+        (args.format.is_some(), "--format"),
+        (args.output.is_some(), "--output"),
+        (args.save.is_some(), "--save"),
+        (args.dry_run, "--dry-run"),
+        (args.emit_prompt, "--emit-prompt"),
+        (args.verify_manifest.is_some(), "--verify-manifest"),
+        (args.no_metadata_summary, "--no-metadata-summary"),
+    ] {
+        if present {
+            push_unique(&mut conflicts, label);
+        }
+    }
+    (!conflicts.is_empty()).then(|| {
+        i18n::t(
+            "MCP_OPTION_CONFLICT",
+            zh,
+            &[("options", conflicts.join(", "))],
+        )
+    })
+}
+
 fn stderr_error(args: &Args, mode: Mode, zh: bool) -> Option<String> {
+    if let Some(message) = mcp_conflict_error(args, zh) {
+        return Some(message);
+    }
     if args.time_field.is_some()
         && !matches!(mode, Mode::List | Mode::Interactive | Mode::Browse)
     {
@@ -610,20 +674,13 @@ fn validate_days(days: Option<i64>, mode: Mode, zh: bool) -> Result<()> {
             | Mode::Interactive
             | Mode::Browse
     ) && let Some(days) = days
+        && !crate::date_input::is_valid_days(days)?
     {
-        let maximum = i64::from(
-            jiff::ZonedDateTime::now()
-                .date()
-                .since((jiff::Unit::Day, jiff::civil::date(1, 1, 1)))?
-                .get_days(),
-        ) + 1;
-        if days <= 0 || days >= maximum {
-            return Err(clap::Error::raw(
-                clap::error::ErrorKind::ValueValidation,
-                i18n::t("CLI_DAYS_INVALID", zh, &[("value", days.to_string())]),
-            )
-            .into());
-        }
+        return Err(clap::Error::raw(
+            clap::error::ErrorKind::ValueValidation,
+            i18n::t("CLI_DAYS_INVALID", zh, &[("value", days.to_string())]),
+        )
+        .into());
     }
     Ok(())
 }
@@ -752,7 +809,7 @@ fn dispatch(
             Ok(true)
         }
         Mode::Uri => uri(args, read_dates, zh, out),
-        Mode::Providers | Mode::Config => {
+        Mode::Mcp | Mode::Providers | Mode::Config => {
             unreachable!("dispatched before query normalization")
         }
     }

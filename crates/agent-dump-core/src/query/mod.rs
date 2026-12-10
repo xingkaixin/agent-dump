@@ -82,6 +82,10 @@ fn providers(raw: &str, zh: bool) -> crate::Result<BTreeSet<String>> {
     Ok(names.into_iter().filter_map(provider_name).collect())
 }
 
+pub fn parse_providers(raw: &str, zh: bool) -> crate::Result<BTreeSet<String>> {
+    providers(raw, zh)
+}
+
 fn roles(raw: &str, zh: bool) -> crate::Result<BTreeSet<String>> {
     let roles: BTreeSet<_> = raw
         .split(',')

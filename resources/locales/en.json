@@ -451,5 +451,9 @@
   "CLI_SUBCMD_REINDEX_DESC": "Force rebuild the local full-text search index.",
   "CLI_SUBCMD_REINDEX_NOTES": "Equivalent to --reindex.\nRebuilds agent-dump's own SQLite FTS5 index; provider sources remain read-only.\nDoes not accept --time-field or --json.",
   "CLI_SUBCMD_SHORTCUT_DESC": "Run a named shortcut preset defined in config.",
-  "CLI_SUBCMD_SHORTCUT_NOTES": "Equivalent to --shortcut <NAME> [ARGS].\nExpands [shortcuts.<NAME>] from config and forwards extra options; date parameters accept YYYY-MM-DD or YYYYMMDD."
+  "CLI_SUBCMD_SHORTCUT_NOTES": "Equivalent to --shortcut <NAME> [ARGS].\nExpands [shortcuts.<NAME>] from config and forwards extra options; date parameters accept YYYY-MM-DD or YYYYMMDD.",
+  "CLI_MCP_HELP": "Start the strictly read-only local stdio MCP server",
+  "CLI_SUBCMD_MCP_DESC": "Run the local read-only MCP server over stdio.",
+  "CLI_SUBCMD_MCP_NOTES": "Equivalent to --mcp; communicates using line-delimited JSON-RPC 2.0 on stdin/stdout.\nExposes 5 strictly read-only tools: list_sessions, search_sessions, head_session, read_session_page, and get_message_context.\nNever modifies provider sources; diagnostics go to stderr only.",
+  "MCP_OPTION_CONFLICT": "--mcp cannot be used with {options}."
 }

@@ -451,5 +451,9 @@
   "CLI_SUBCMD_REINDEX_DESC": "强制重建本地全文搜索索引。",
   "CLI_SUBCMD_REINDEX_NOTES": "等同于 --reindex。\n重建 agent-dump 自身的 SQLite FTS5 索引，Provider 数据源保持只读。\n不接受 --time-field 或 --json。",
   "CLI_SUBCMD_SHORTCUT_DESC": "运行配置中定义的快捷预设。",
-  "CLI_SUBCMD_SHORTCUT_NOTES": "等同于 --shortcut <NAME> [ARGS]。\n展开配置中的 [shortcuts.<NAME>] 并透传额外参数；date 参数支持 YYYY-MM-DD 或 YYYYMMDD。"
+  "CLI_SUBCMD_SHORTCUT_NOTES": "等同于 --shortcut <NAME> [ARGS]。\n展开配置中的 [shortcuts.<NAME>] 并透传额外参数；date 参数支持 YYYY-MM-DD 或 YYYYMMDD。",
+  "CLI_MCP_HELP": "启动严格只读的本地 stdio MCP 服务器",
+  "CLI_SUBCMD_MCP_DESC": "通过 stdio 运行本地只读 MCP 服务器。",
+  "CLI_SUBCMD_MCP_NOTES": "等同于 --mcp；通过 stdin/stdout 使用按行分隔的 JSON-RPC 2.0 通信。\n提供 5 个严格只读工具：list_sessions、search_sessions、head_session、read_session_page 和 get_message_context。\n不会修改 Provider 数据源；诊断信息仅输出到 stderr。",
+  "MCP_OPTION_CONFLICT": "--mcp 不能与 {options} 同时使用。"
 }
