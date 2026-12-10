@@ -5,6 +5,9 @@ const locales = [
     name: "English",
     path: "/",
     htmlLang: "en",
+    heroH1: "Local AI sessions, ready for your next Agent.",
+    agentModeLabel: "For AI Agents",
+    excerptTabLabel: "Excerpt",
     blogLabel: "Blog",
     blogHref: "https://xingkaixin.me/en/",
   },
@@ -12,6 +15,9 @@ const locales = [
     name: "Chinese",
     path: "/zh/",
     htmlLang: "zh-Hans",
+    heroH1: "让本地 AI 对话，随时接力给下一个 Agent。",
+    agentModeLabel: "给 AI Agent 装能力",
+    excerptTabLabel: "摘录",
     blogLabel: "博客",
     blogHref: "https://xingkaixin.me/",
   },
@@ -19,6 +25,9 @@ const locales = [
     name: "Japanese",
     path: "/ja/",
     htmlLang: "ja",
+    heroH1: "ローカルの AI 対話を、次の Agent の文脈へ。",
+    agentModeLabel: "AI Agent 向け",
+    excerptTabLabel: "抜粋",
     blogLabel: "ブログ",
     blogHref: "https://xingkaixin.me/en/",
   },
@@ -37,6 +46,59 @@ for (const locale of locales) {
     const response = await page.goto(locale.path);
     expect(response?.ok()).toBe(true);
     await expect(page.locator("html")).toHaveAttribute("lang", locale.htmlLang);
+    await expect(page.locator("#hero h1")).toHaveText(locale.heroH1);
+
+    const heroQuick = page.locator("[data-hero-quick]");
+    await expect(heroQuick.locator("[data-hero-cmd-text]")).toHaveText(
+      "npx @agent-dump/cli browse --days 7",
+    );
+    await heroQuick.locator("[data-quick-copy]").click();
+    await expect
+      .poll(() => page.evaluate(() => navigator.clipboard.readText()))
+      .toBe("npx @agent-dump/cli browse --days 7");
+
+    const agentTab = heroQuick.getByRole("tab", {
+      name: locale.agentModeLabel,
+      exact: true,
+    });
+    await agentTab.click();
+    await expect(agentTab).toHaveAttribute("aria-selected", "true");
+    await expect(heroQuick.locator("[data-hero-cmd-text]")).toHaveText(
+      "npx skills add xingkaixin/agent-dump",
+    );
+    await heroQuick.locator("[data-quick-copy]").click();
+    await expect
+      .poll(() => page.evaluate(() => navigator.clipboard.readText()))
+      .toBe("npx skills add xingkaixin/agent-dump");
+
+    await expect(
+      page.locator('#hero a[href="https://codesesh.xingkaixin.me/"]'),
+    ).toBeVisible();
+    await expect(
+      page.locator('.bnd a[href="https://codesesh.xingkaixin.me/"]'),
+    ).toBeVisible();
+
+    const wb = page.locator("[data-hero-workbench]");
+    await wb.locator('[data-hit-uri="claude://7f3c91"]').click();
+    await expect(wb.locator("[data-wb-uri]")).toHaveText("claude://7f3c91");
+    await expect(wb.locator("[data-wb-source]")).toContainText(
+      "source: claude://7f3c91#msg-14",
+    );
+
+    await wb.getByRole("tab", { name: "JSON", exact: true }).click();
+    const jsonPane = wb.locator('[data-wb-pane="json"]');
+    await expect(jsonPane).toBeVisible();
+    await expect(jsonPane).toContainText('"schema_version": 1');
+    await expect(jsonPane).toContainText('"status": "ok"');
+    await expect(jsonPane).toContainText('"has_more": true');
+    await expect(jsonPane).toContainText('"next_cursor"');
+    await expect(jsonPane).toContainText("claude://7f3c91");
+
+    await wb.getByRole("tab", { name: locale.excerptTabLabel, exact: true }).click();
+    const excerptPane = wb.locator('[data-wb-pane="excerpt"]');
+    await expect(excerptPane).toBeVisible();
+    await expect(excerptPane).toContainText("source: claude://7f3c91#msg-14");
+    await expect(excerptPane).toContainText("--message rev2:14");
 
     const install = page.locator("#install");
     for (const [label, command] of [
