@@ -54,6 +54,7 @@ const readJsonFor = (hit: (typeof hits)[number]) => {
             end: chars,
             total_chars: chars,
             truncated: false,
+            text_spans: [{ start: 0, end: chars, date: "2026-11-22" }],
           },
         ],
         next_cursor: null,
@@ -213,7 +214,12 @@ const titleJoined = locale === "en" ? `${t.heroTitle} ` : t.heroTitle;
               <span class="tok" aria-hidden="true">$</span>
               <span>agent-dump search "auth timeout" --locate --days 30</span>
             </div>
-            <div class="wb-hits" role="tablist" aria-label={l.stage.sample}>
+            <div
+              class="wb-hits"
+              role="tablist"
+              aria-orientation="vertical"
+              aria-label={l.stage.sample}
+            >
               {hits.map((hit, index) => (
                 <button
                   type="button"
@@ -555,6 +561,7 @@ const titleJoined = locale === "en" ? `${t.heroTitle} ` : t.heroTitle;
                     end: chars,
                     total_chars: chars,
                     truncated: false,
+                    text_spans: [{ start: 0, end: chars, date: "2026-11-22" }],
                   },
                 ],
                 next_cursor: null,

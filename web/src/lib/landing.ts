@@ -159,7 +159,7 @@ export const landing: Record<Locale, LandingCopy> = {
           match: "auth timeout",
           tail: " triggers backoff after 30s; wire up cancellation context.",
           file: "./sessions/claude/7f3c91.md",
-          user: "Login retries pile up when the auth upstream stalls past 30s.",
+          user: "Login retries pile up after auth timeout when the auth upstream stalls past 30s.",
           assistant: "Pass the request AbortSignal into the retry loop so canceled logins stop immediately after auth timeout.",
         },
         {
@@ -345,7 +345,7 @@ export const landing: Record<Locale, LandingCopy> = {
           match: "auth timeout",
           tail: " 在 30s 后触发退避，需补齐取消信号。",
           file: "./sessions/claude/7f3c91.md",
-          user: "鉴权上游超过 30s 无响应时，登录重试会一直堆积。",
+          user: "鉴权上游触发 auth timeout（超过 30s 无响应）时，登录重试会一直堆积。",
           assistant: "把请求的取消信号透传进重试循环，触发 auth timeout 后立即终止已取消的登录尝试。",
         },
         {
@@ -527,7 +527,7 @@ export const landing: Record<Locale, LandingCopy> = {
           match: "auth timeout",
           tail: " は 30 秒後にバックオフするため中断信号を伝播。",
           file: "./sessions/claude/7f3c91.md",
-          user: "認証の上流が 30 秒止まるとログイン再試行が積み上がります。",
+          user: "認証の上流が 30 秒止まって auth timeout になると、ログイン再試行が積み上がります。",
           assistant: "再試行ループに中断シグナルを渡し、auth timeout 後にキャンセル済み要求を即座に止めます。",
         },
         {
