@@ -51,8 +51,10 @@ Prefer `--emit-bundle` to write a deterministic, pre-sliced input pack (no pagin
 
 ```bash
 agent-dump collect --since 2026-01-01 --until 2026-01-07 \
-  --emit-bundle --output ./bundle --save ./report.md --json
+  --emit-bundle --output ./bundle-2026-01-01 --save ./report.md --json
 ```
+
+- Pass a fresh directory (or an empty `0700` directory) to `--output`; reusing a non-empty directory is rejected so stale units cannot linger.
 
 - Read `data.manifest_path` and `data.instructions_path` from the JSON response; if `data.manifest_path` is `null` (0 matching candidates), stop cleanly without reading any prior directory contents.
 - Otherwise read `INSTRUCTIONS.md` and `manifest.json` from those returned paths, then read each pre-sliced file in `units[].file` directly (`<uri>#msg-<N>` locators preserved).

@@ -325,12 +325,26 @@ def test_emit_bundle_rejects_source_dir_regular_file_and_symlinks(cli: CliFixtur
     real_dir.mkdir(mode=0o700)
     symlink_dir = cli.root / "bundle-link"
     symlink_dir.symlink_to(real_dir)
-    for bad_target in [str(symlink_dir), f"{symlink_dir}/", str(symlink_dir / "nested")]:
+    for bad_target in [
+        str(symlink_dir),
+        f"{symlink_dir}/",
+        str(symlink_dir / "nested"),
+        str(cli.root / "missing-dir" / ".." / "bundle-link"),
+        str(symlink_dir / ".." / "escaped-bundle"),
+    ]:
         link_fail = cli.run(*ARGS, "--emit-bundle", "--output", bad_target, "--lang", "en")
         assert link_fail.returncode == 1
         assert not link_fail.stdout
         assert "symlink" in link_fail.stderr
     assert not any(real_dir.iterdir())
+    assert not (cli.root / "escaped-bundle").exists()
+
+    # Path with .. traversing through a missing dir under source must not create directories inside source
+    dotdot_out = cli.root / "sources" / "codex" / "phantom" / ".." / ".." / ".." / "folded-bundle"
+    dotdot_ok = cli.run(*ARGS, "--emit-bundle", "--output", str(dotdot_out), "--json")
+    assert dotdot_ok.returncode == 0, dotdot_ok.stdout + dotdot_ok.stderr
+    assert not (cli.root / "sources" / "codex" / "phantom").exists()
+    assert (cli.root / "folded-bundle" / "manifest.json").is_file()
 
     # Pre-existing 0755 directory is rejected
     permissive_dir = cli.root / "permissive-dir"

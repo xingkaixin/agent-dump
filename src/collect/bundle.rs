@@ -72,13 +72,28 @@ struct RenderedUnit {
     manifest: ManifestUnit,
 }
 
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 pub fn prepare_output_dir(output: &Path) -> crate::Result<PathBuf> {
     if output.as_os_str().is_empty() {
         return Err("Collect bundle output directory must not be empty".into());
     }
     let abs = std::path::absolute(output)?;
-    guard_output_dir(output, &abs)?;
-    Ok(abs)
+    let normalized = normalize_lexical(&abs);
+    guard_output_dir(output, &normalized)?;
+    Ok(normalized)
 }
 
 fn check_no_symlink_components(path: &Path) -> crate::Result<()> {
@@ -125,7 +140,8 @@ fn check_private_dir_mode(path: &Path) -> crate::Result<()> {
 }
 
 pub fn guard_output_dir(raw: &Path, abs: &Path) -> crate::Result<()> {
-    check_no_symlink_components(raw)?;
+    let raw_abs = std::path::absolute(raw)?;
+    check_no_symlink_components(&raw_abs)?;
     check_no_symlink_components(abs)?;
     if abs.exists() {
         if !abs.is_dir() {
