@@ -5,7 +5,7 @@ use agent_dump_core::{
         Query, context,
         scanner::WindowScope,
         text::{Mode, TextQuery},
-        transcript::{message_texts, visible_texts},
+        transcript::{message_texts, tool_has_error},
     },
     session::{Message, Part, SessionData, ToolPart},
 };
@@ -146,6 +146,7 @@ struct Body {
     chunks: Vec<Chunk>,
     rows: Vec<Option<Vec<Row>>>,
     notice: String,
+    provider: String,
     width: usize,
     top: (usize, usize),
     active: Option<(usize, usize)>,
@@ -360,6 +361,10 @@ impl Reader {
         error: Option<&str>,
         jump: bool,
     ) -> crate::Result<()> {
+        self.state.body.provider = self
+            .selected_uri()
+            .and_then(|uri| uri.split_once("://"))
+            .map_or_else(String::new, |(scheme, _)| scheme.to_owned());
         self.state.rebuild(data, error, self.zh);
         self.measure()?;
         if jump {
@@ -981,7 +986,7 @@ impl State {
             if !matches!(message.role.as_str(), "user" | "assistant") {
                 continue;
             }
-            let body = visible_texts(message).join("\n\n");
+            let body = cited_message_text(message);
             if !body.is_empty() {
                 blocks.push(format!(
                     "### #{} {}\n{}",
@@ -1053,6 +1058,22 @@ impl CopyTarget {
     }
 }
 
+fn cited_message_text(message: &Message) -> String {
+    let mut parts = Vec::new();
+    for part in &message.parts {
+        match part {
+            Part::Text(text) if !text.text.is_empty() => {
+                parts.push(text.text.as_str());
+            }
+            Part::Plan(plan) if !plan.input.trim().is_empty() => {
+                parts.push(plan.input.trim());
+            }
+            _ => {}
+        }
+    }
+    parts.join("\n\n")
+}
+
 fn message_copy_text(message: &Message) -> String {
     let text = message_texts(message).join("\n\n");
     if !text.is_empty() {
@@ -1079,8 +1100,9 @@ impl Body {
 
     fn rows_of(&mut self, data: &SessionData, chunk: usize) -> &[Row] {
         let (span, width, zh) = (self.chunks[chunk], self.width, self.zh);
+        let provider = self.provider.as_str();
         self.rows[chunk]
-            .get_or_insert_with(|| chunk_rows(data, span, width, zh))
+            .get_or_insert_with(|| chunk_rows(provider, data, span, width, zh))
     }
 
     fn focused_chunk_index(&mut self, data: &SessionData) -> Option<usize> {
@@ -1125,7 +1147,7 @@ impl Body {
         let next = !span.detailed;
         self.chunks[index].detailed = next;
         self.rows[index] = None;
-        if !next && self.top.0 == index {
+        if self.top.0 == index {
             self.top.1 = 0;
         }
         true
@@ -1292,6 +1314,7 @@ fn role_header(message: &Message, zh: bool) -> (Kind, String) {
 }
 
 fn chunk_rows(
+    provider: &str,
     data: &SessionData,
     chunk: Chunk,
     width: usize,
@@ -1301,7 +1324,8 @@ fn chunk_rows(
     let messages = &data.messages[chunk.first..=chunk.last];
     let mut rows = Vec::new();
     if chunk.folded && !chunk.detailed {
-        let tool_rows = collapsed_tool_rows(&gutter, messages, width, zh);
+        let tool_rows =
+            collapsed_tool_rows(provider, &gutter, messages, width, zh);
         if tool_rows.is_empty() {
             rows.push(Row::new(
                 gutter,
@@ -1319,7 +1343,7 @@ fn chunk_rows(
                 kind,
                 label,
             ));
-            append_detailed_tools(&mut rows, message, width);
+            append_detailed_tools(provider, &mut rows, message, width);
         }
     } else {
         let message = &messages[0];
@@ -1334,9 +1358,9 @@ fn chunk_rows(
             );
         }
         if chunk.detailed {
-            append_detailed_tools(&mut rows, message, width);
+            append_detailed_tools(provider, &mut rows, message, width);
         } else {
-            rows.extend(collapsed_tool_rows("", messages, width, zh));
+            rows.extend(collapsed_tool_rows(provider, "", messages, width, zh));
         }
     }
     rows.push(Row::new(String::new(), Kind::Blank, String::new()));
@@ -1368,87 +1392,15 @@ impl ToolStatus {
     }
 }
 
-fn value_is_error(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(flag) => *flag,
-        Value::Number(_) => true,
-        Value::String(text) => !text.trim().is_empty(),
-        Value::Array(items) => !items.is_empty(),
-        Value::Object(map) => !map.is_empty(),
+fn tool_status(provider: &str, tool: &ToolPart) -> ToolStatus {
+    if tool_has_error(provider, tool) {
+        return ToolStatus::Error;
     }
-}
-
-fn shell_output_nonzero_exit(tool: &ToolPart) -> bool {
-    let bare = tool
-        .tool
-        .strip_prefix("functions.")
-        .unwrap_or(tool.tool.as_str());
-    if !matches!(
-        bare,
-        "bash" | "exec_command" | "shell" | "shell_command" | "write_stdin"
-    ) {
-        return false;
-    }
-    let Some(items) = tool.state.get("output").and_then(Value::as_array) else {
-        return false;
-    };
-    items.iter().any(|item| {
-        item.get("type").and_then(Value::as_str) == Some("text")
-            && item
-                .get("text")
-                .and_then(Value::as_str)
-                .is_some_and(codex_header_nonzero_exit)
-    })
-}
-
-fn codex_header_nonzero_exit(output: &str) -> bool {
-    let mut exit_code: Option<i64> = None;
-    let mut saw_header = false;
-    let mut saw_marker = false;
-    for line in output.lines().take(12) {
-        let trimmed = line.trim();
-        if trimmed == "Output:" || trimmed == "Final output:" {
-            saw_marker = true;
-            break;
-        }
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix("Process exited with code ")
-            && let Some(code_str) = rest.split_whitespace().next()
-            && let Ok(code) = code_str.parse::<i64>()
-        {
-            exit_code = Some(code);
-            continue;
-        }
-        if trimmed.starts_with("Chunk ID:")
-            || trimmed.starts_with("Wall time:")
-            || trimmed.starts_with("Original token count:")
-            || trimmed.starts_with("Total output lines:")
-        {
-            saw_header = true;
-            continue;
-        }
-        return false;
-    }
-    exit_code.is_some_and(|code| code != 0) && (saw_marker || saw_header)
-}
-
-fn tool_status(tool: &ToolPart) -> ToolStatus {
     let raw_status = tool
         .state
         .get("status")
         .and_then(Value::as_str)
         .map(str::trim);
-    if raw_status.is_some_and(|s| {
-        s.eq_ignore_ascii_case("error") || s.eq_ignore_ascii_case("failed")
-    }) || tool.state.get("is_error").and_then(Value::as_bool) == Some(true)
-        || tool.state.get("error").is_some_and(value_is_error)
-        || shell_output_nonzero_exit(tool)
-    {
-        return ToolStatus::Error;
-    }
     if raw_status.is_some_and(|s| {
         s.eq_ignore_ascii_case("completed")
             || s.eq_ignore_ascii_case("ok")
@@ -1588,8 +1540,12 @@ fn tool_target(tool: &ToolPart) -> String {
     String::new()
 }
 
-fn format_tool_summary(tool: &ToolPart, width: usize) -> (Kind, String) {
-    let status = tool_status(tool);
+fn format_tool_summary(
+    provider: &str,
+    tool: &ToolPart,
+    width: usize,
+) -> (Kind, String) {
+    let status = tool_status(provider, tool);
     let name = render::safe_line(&tool.tool);
     let target = tool_target(tool);
     let raw = if target.is_empty() {
@@ -1602,6 +1558,7 @@ fn format_tool_summary(tool: &ToolPart, width: usize) -> (Kind, String) {
 }
 
 fn collapsed_tool_rows(
+    provider: &str,
     gutter: &str,
     messages: &[Message],
     width: usize,
@@ -1621,7 +1578,7 @@ fn collapsed_tool_rows(
     let mut rows = Vec::new();
     let shown = parts.len().min(MAX_COLLAPSED_TOOLS);
     for (index, tool) in parts.iter().take(shown).enumerate() {
-        let (kind, text) = format_tool_summary(tool, width);
+        let (kind, text) = format_tool_summary(provider, tool, width);
         rows.push(Row::new(
             if index == 0 {
                 gutter.to_owned()
@@ -1636,7 +1593,7 @@ fn collapsed_tool_rows(
     if remaining > 0 {
         let errors = parts[shown..]
             .iter()
-            .filter(|tool| tool_status(tool) == ToolStatus::Error)
+            .filter(|tool| tool_status(provider, tool) == ToolStatus::Error)
             .count();
         let summary = if errors > 0 {
             t(
@@ -1668,10 +1625,15 @@ fn collapsed_tool_rows(
     rows
 }
 
-fn append_detailed_tools(rows: &mut Vec<Row>, message: &Message, width: usize) {
+fn append_detailed_tools(
+    provider: &str,
+    rows: &mut Vec<Row>,
+    message: &Message,
+    width: usize,
+) {
     for part in &message.parts {
         if let Part::Tool(tool) = part {
-            let status = tool_status(tool);
+            let status = tool_status(provider, tool);
             let name = render::safe_line(&tool.tool);
             let target = tool_target(tool);
             let header = if target.is_empty() {
@@ -2328,6 +2290,76 @@ fn draw_list(frame: &mut Frame<'_>, area: Rect, screen: &Screen) {
     frame.render_widget(Paragraph::new(lines), area);
 }
 
+fn compact_time(time: &str, tight: bool) -> &str {
+    // Search rows format time as `YYYY-MM-DD HH:MM` or `MM-DD HH:MM`.
+    // Strip the leading year first, and drop the clock when very tight.
+    let without_year = if time.len() >= 11
+        && time.as_bytes()[4] == b'-'
+        && time.as_bytes()[7] == b'-'
+    {
+        &time[5..]
+    } else {
+        time
+    };
+    if tight {
+        without_year
+            .split_once(' ')
+            .map_or(without_year, |(date, _)| date)
+    } else {
+        without_year
+    }
+}
+
+fn format_entry_meta(entry: &Entry, provider: usize, avail: usize) -> String {
+    let mut tail = Vec::new();
+    if !entry.model.is_empty() {
+        let model = if entry.place.is_empty() {
+            entry.model.clone()
+        } else {
+            fit(&entry.model, 16)
+        };
+        tail.push(model);
+    }
+    if !entry.place.is_empty() {
+        tail.push(entry.place.clone());
+    }
+    let full = if tail.is_empty() {
+        format!(
+            "{} {} {:>7}",
+            pad(&entry.provider, provider + 1),
+            entry.time,
+            entry.count
+        )
+    } else {
+        format!(
+            "{} {} {:>7} · {}",
+            pad(&entry.provider, provider + 1),
+            entry.time,
+            entry.count,
+            tail.join(" · ")
+        )
+    };
+    if full.width() <= avail || entry.model.is_empty() {
+        return full;
+    }
+    // Narrow list (e.g. 90-column split in search mode): keep provider,
+    // compact date/time, and model visible instead of letting padding push
+    // the model off the right edge.
+    let prov = fit(&entry.provider, 12);
+    let model = fit(&entry.model, 14);
+    let med_time = compact_time(&entry.time, false);
+    let with_count = format!("{prov} {med_time} {} · {model}", entry.count);
+    if with_count.width() <= avail {
+        return with_count;
+    }
+    let with_time = format!("{prov} {med_time} · {model}");
+    if with_time.width() <= avail {
+        return with_time;
+    }
+    let short_time = compact_time(&entry.time, true);
+    format!("{prov} {short_time} · {model}")
+}
+
 fn entry_lines(
     entry: &Entry,
     index: usize,
@@ -2351,34 +2383,8 @@ fn entry_lines(
     } else {
         ""
     };
-    let mut tail = Vec::new();
-    if !entry.model.is_empty() {
-        let model = if entry.place.is_empty() {
-            entry.model.clone()
-        } else {
-            fit(&entry.model, 16)
-        };
-        tail.push(model);
-    }
-    if !entry.place.is_empty() {
-        tail.push(entry.place.clone());
-    }
-    let meta = if tail.is_empty() {
-        format!(
-            "{} {} {:>7}",
-            pad(&entry.provider, provider + 1),
-            entry.time,
-            entry.count
-        )
-    } else {
-        format!(
-            "{} {} {:>7} · {}",
-            pad(&entry.provider, provider + 1),
-            entry.time,
-            entry.count,
-            tail.join(" · ")
-        )
-    };
+    let avail = width.saturating_sub(2);
+    let meta = format_entry_meta(entry, provider, avail);
     let mut lines = vec![
         Line::from(vec![
             bar.clone(),
@@ -2388,10 +2394,7 @@ fn entry_lines(
             ),
             Span::styled(mark, Style::default().fg(ACCENT)),
         ]),
-        Line::from(vec![
-            bar.clone(),
-            Span::styled(fit(&meta, width.saturating_sub(2)), dim()),
-        ]),
+        Line::from(vec![bar.clone(), Span::styled(fit(&meta, avail), dim())]),
     ];
     if !entry.snippet.is_empty() {
         let mut spans = vec![bar];
@@ -2887,10 +2890,12 @@ mod tests {
             ]
         );
 
-        // Expand only chunk 1; chunk 3 must stay collapsed.
-        state.body.top = (1, 0);
+        // Expand only chunk 1 from a non-zero row offset; viewport resets to
+        // row 0 so the tool header stays visible, while chunk 3 stays collapsed.
+        state.body.top = (1, 1);
         assert!(state.body.toggle_focused(&data));
         assert!(state.body.chunks[1].detailed);
+        assert_eq!(state.body.top, (1, 0));
         assert!(!state.body.chunks[3].detailed);
         let expanded_chunk1: Vec<_> = state
             .body
@@ -2979,9 +2984,20 @@ mod tests {
             })],
         );
         reasoning_only.role = "assistant".into();
+        let plan_msg = Message::new(
+            "p".into(),
+            "assistant",
+            0,
+            vec![Part::Plan(agent_dump_core::session::PlanPart {
+                input: "1. Reuse HTTP pool\n2. Add singleflight lock".into(),
+                output: serde_json::Value::Null,
+                approval_status: "ok".into(),
+                time_created: 0,
+            })],
+        );
         let data = session(vec![
             text("user", "question one"),
-            text("assistant", "answer one"),
+            plan_msg,
             tool("Bash"),
             text("user", "follow up needle"),
             text("assistant", "final reply"),
@@ -2990,14 +3006,14 @@ mod tests {
         state.rebuild(Some(&data), None, false);
         state.body.set_width(50);
 
-        // Focused on message #2 (index 1) -> surrounding range #1..=#3.
+        // Focused on message #2 (plan) -> surrounding range #1..=#3 includes plan body.
         state.body.top = (1, 0);
         assert_eq!(
             state.copy_cited("codex://sess-42", &data),
             Some(CopyTarget::Cited {
                 start: 1,
                 end: 3,
-                text: "source: codex://sess-42#msg-1-3\n\n### #1 user\nquestion one\n\n### #2 assistant\nanswer one".into(),
+                text: "source: codex://sess-42#msg-1-3\n\n### #1 user\nquestion one\n\n### #2 assistant\n1. Reuse HTTP pool\n2. Add singleflight lock".into(),
             })
         );
 

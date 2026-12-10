@@ -379,6 +379,11 @@ def test_browse_filter_strip_toggles_and_cited_copy(cli):
         [
             header("here-err", timestamp=here_time.isoformat(), cwd=str(cli.root)),
             message("user", "HereErrorPrompt", stamp=here_time.isoformat()),
+            message(
+                "assistant",
+                "<proposed_plan>PlanStepOne</proposed_plan>",
+                stamp=(here_time + timedelta(seconds=2)).isoformat(),
+            ),
             {
                 "type": "response_item",
                 "timestamp": (here_time + timedelta(seconds=5)).isoformat(),
@@ -439,5 +444,7 @@ def test_browse_filter_strip_toggles_and_cited_copy(cli):
         send("q")
         code, output = finish()
         assert code == 0
-        expected_cited = base64.b64encode(b"source: codex://here-err#msg-1-2\n\n### #1 user\nHereErrorPrompt").decode()
+        expected_cited = base64.b64encode(
+            b"source: codex://here-err#msg-1-2\n\n### #1 user\nHereErrorPrompt\n\n### #2 assistant\nPlanStepOne"
+        ).decode()
         assert expected_cited in output

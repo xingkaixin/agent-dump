@@ -147,7 +147,7 @@ fn value_is_error(value: &Value) -> bool {
     }
 }
 
-fn tool_has_error(provider: &str, tool: &ToolPart) -> bool {
+pub fn tool_has_error(provider: &str, tool: &ToolPart) -> bool {
     if tool
         .state
         .get("status")

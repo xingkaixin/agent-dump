@@ -1185,87 +1185,7 @@ mod tests {
     }
 
     #[test]
-    fn error_filter_toggle_updates_has_flag_and_filters_tool_error_sessions() {
-        use agent_dump_core::session::{Message, Part, Stats};
-
-        struct ErrorStubProvider;
-
-        impl Provider for ErrorStubProvider {
-            fn discover(
-                &mut self,
-                _window: Window,
-                _diagnostics: &mut DiagnosticSink<'_>,
-            ) -> crate::Result<Discovery> {
-                Ok(Discovery::default())
-            }
-
-            fn find(
-                &mut self,
-                _id: &str,
-                _diagnostics: &mut DiagnosticSink<'_>,
-            ) -> crate::Result<Lookup> {
-                Ok(Lookup::default())
-            }
-
-            fn read(
-                &self,
-                session: &Session,
-                _zh: bool,
-                _diagnostics: &mut DiagnosticSink<'_>,
-            ) -> crate::Result<SessionData> {
-                let parts = if session.id == "has-err" {
-                    vec![
-                        Part::text("ran test".into(), 0),
-                        Part::tool(
-                            "Bash",
-                            "c1",
-                            serde_json::json!({
-                                "status": "error",
-                                "input": {"command": "cargo test"},
-                                "error": "boom"
-                            }),
-                            0,
-                        ),
-                    ]
-                } else {
-                    vec![Part::text("all green".into(), 0)]
-                };
-                Ok(session.payload(
-                    vec![Message::new("m1".into(), "assistant", 0, parts)],
-                    Stats::default(),
-                ))
-            }
-
-            fn source_root(&self) -> &Path {
-                Path::new("")
-            }
-
-            fn select_source(&mut self) -> crate::Result<Option<&Path>> {
-                Ok(None)
-            }
-
-            fn search_roots(
-                &self,
-            ) -> crate::Result<Vec<(&'static str, PathBuf)>> {
-                Ok(Vec::new())
-            }
-        }
-
-        let now = Timestamp::now();
-        let scan = Scan {
-            groups: vec![ScannedProvider {
-                info: &TEST_PROVIDER,
-                provider: Box::new(ErrorStubProvider),
-                sessions: vec![
-                    test_session("has-err", now, now),
-                    test_session("clean", now, now),
-                ],
-            }],
-            failed_providers: Vec::new(),
-        };
-
-        // Keep roles set so filter::select uses in-memory fallback without
-        // touching any on-disk search index.
+    fn error_filter_toggle_preserves_other_has_flags() {
         let mut base = Query {
             roles: Some(BTreeSet::from(["assistant".into()])),
             ..Query::default()
@@ -1275,22 +1195,8 @@ mod tests {
         assert!(toggled_on.requires_error());
         assert!(toggled_on.requires_subagent());
 
-        let only_error = toggle_error_filter(&Query {
-            roles: Some(BTreeSet::from(["assistant".into()])),
-            ..Query::default()
-        });
-        let filtered = results(&scan, &only_error, false).unwrap();
-        assert_eq!(
-            filtered
-                .rows
-                .iter()
-                .map(|row| row.uri.as_str())
-                .collect::<Vec<_>>(),
-            ["codex://has-err"]
-        );
-
-        let toggled_off = toggle_error_filter(&only_error);
+        let toggled_off = toggle_error_filter(&toggled_on);
         assert!(!toggled_off.requires_error());
-        assert_eq!(results(&scan, &toggled_off, false).unwrap().rows.len(), 2);
+        assert!(toggled_off.requires_subagent());
     }
 }
