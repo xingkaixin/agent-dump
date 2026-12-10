@@ -88,76 +88,28 @@ fn check_prefix_not_symlink(prefix: &Path) -> crate::Result<()> {
     }
 }
 
-fn normalize_and_check_symlinks(path: &Path) -> crate::Result<PathBuf> {
-    let mut out = PathBuf::new();
+fn check_no_symlink_components(path: &Path) -> crate::Result<()> {
+    let mut prefix = PathBuf::new();
     for component in path.components() {
-        match component {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                out.pop();
-                if !out.as_os_str().is_empty() {
-                    check_prefix_not_symlink(&out)?;
-                }
-            }
-            other => {
-                out.push(other.as_os_str());
-                check_prefix_not_symlink(&out)?;
-            }
-        }
+        prefix.push(component.as_os_str());
+        check_prefix_not_symlink(&prefix)?;
     }
-    Ok(out)
-}
-
-fn uncollapsed_absolute(path: &Path) -> crate::Result<PathBuf> {
-    // Avoid `std::path::absolute` on paths containing `..`, since Windows
-    // `GetFullPathNameW` collapses `..` before symlink components are checked.
-    if !path
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return Ok(std::path::absolute(path)?);
-    }
-    let mut comps = path.components();
-    match comps.next() {
-        Some(std::path::Component::Prefix(prefix)) => {
-            let rest: Vec<_> = comps.collect();
-            if matches!(rest.first(), Some(std::path::Component::RootDir)) {
-                Ok(path.to_path_buf())
-            } else {
-                let mut drive_dot =
-                    std::ffi::OsString::from(prefix.as_os_str());
-                drive_dot.push(".");
-                let mut base = std::path::absolute(Path::new(&drive_dot))?;
-                for comp in rest {
-                    base.push(comp.as_os_str());
-                }
-                Ok(base)
-            }
-        }
-        Some(std::path::Component::RootDir) => {
-            let mut base = std::path::absolute(Path::new("/"))?;
-            for comp in comps {
-                base.push(comp.as_os_str());
-            }
-            Ok(base)
-        }
-        _ => Ok(std::env::current_dir()?.join(path)),
-    }
+    Ok(())
 }
 
 pub fn prepare_output_dir(output: &Path) -> crate::Result<PathBuf> {
     if output.as_os_str().is_empty() {
         return Err("Collect bundle output directory must not be empty".into());
     }
-    let abs = uncollapsed_absolute(output)?;
-    let normalized = normalize_and_check_symlinks(&abs)?;
-    guard_output_dir(output, &normalized)?;
-    Ok(normalized)
-}
-
-fn check_no_symlink_components(path: &Path) -> crate::Result<()> {
-    let _ = normalize_and_check_symlinks(path)?;
-    Ok(())
+    if output
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("Collect bundle output path must not contain '..'".into());
+    }
+    let abs = std::path::absolute(output)?;
+    guard_output_dir(output, &abs)?;
+    Ok(abs)
 }
 
 fn check_private_dir_mode(path: &Path) -> crate::Result<()> {
@@ -179,8 +131,12 @@ fn check_private_dir_mode(path: &Path) -> crate::Result<()> {
 }
 
 pub fn guard_output_dir(raw: &Path, abs: &Path) -> crate::Result<()> {
-    let raw_abs = uncollapsed_absolute(raw)?;
-    check_no_symlink_components(&raw_abs)?;
+    if raw
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("Collect bundle output path must not contain '..'".into());
+    }
     check_no_symlink_components(abs)?;
     if abs.exists() {
         if !abs.is_dir() {
