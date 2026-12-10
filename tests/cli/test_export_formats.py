@@ -1,9 +1,24 @@
 """Export boundaries: byte preservation, partial success and source protection."""
 
+import hashlib
 import json
+import re
 
-from cli_fixture import IDENTITY, header, message
+from cli_fixture import IDENTITY, header, message, write_jsonl
 import pytest
+
+
+def _parse_frontmatter(markdown: str) -> tuple[dict[str, object], str]:
+    assert markdown.startswith("---\n"), markdown[:120]
+    raw_meta, body = markdown[4:].split("\n---\n\n", 1)
+    parsed: dict[str, object] = {}
+    for line in raw_meta.splitlines():
+        key, raw_value = line.split(": ", 1)
+        if raw_value.startswith('"'):
+            parsed[key] = json.loads(raw_value)
+        else:
+            parsed[key] = int(raw_value)
+    return parsed, body
 
 
 @pytest.mark.parametrize("blocked", [(".json",), (".json", ".md", ".raw.jsonl")])
@@ -70,3 +85,201 @@ def test_codex_reply_after_a_closed_plan_stays_a_message(cli):
     assert texts == ["Plan it", "Anything to adjust?", "Use the other approach"]
     plan = next(part for item in messages for part in item["parts"] if part["type"] == "plan")
     assert (plan["approval_status"], plan["output"]) == ("fail", None)
+
+
+def test_default_markdown_export_has_no_frontmatter_and_keeps_id_filename(cli):
+    cli.write([header(), message("user", "Plain export"), message("assistant", "Reply")])
+    result = cli.run("export", f"codex://{IDENTITY}", "--format", "markdown", "--output", "exports")
+    assert result.returncode == 0, result.stdout + result.stderr
+    exported = cli.root / "exports" / "codex" / f"{IDENTITY}.md"
+    assert exported.is_file()
+    content = exported.read_text(encoding="utf-8")
+    assert content.startswith("# Session Dump\n")
+
+
+def test_frontmatter_full_session_and_excerpt_markdown(cli):
+    session_id = "019c213e-c251-73a3-af66-0000000000ff"
+    tricky_title = 'Fix: "auth" --- injected: true \\path'
+    records = [
+        header(session_id),
+        message("user", tricky_title),
+        message("assistant", "Resolved needle-fm-ok"),
+    ]
+    rollout = cli.source.parent / f"rollout-2026-01-15T12-00-00-{session_id}.jsonl"
+    write_jsonl(rollout, records)
+    before = cli.fixtures.source_manifest(cli.root)
+
+    # Alias URI (codex://threads/<id>) must still emit canonical codex://<id> in frontmatter.
+    result = cli.run(
+        "export",
+        f"codex://threads/{session_id}",
+        "--format",
+        "json,markdown",
+        "--frontmatter",
+        "--output",
+        "exports",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    md_path = cli.root / "exports" / "codex" / f"{session_id}.md"
+    json_path = cli.root / "exports" / "codex" / f"{session_id}.json"
+    assert json.loads(json_path.read_text(encoding="utf-8"))["id"] == session_id
+
+    meta, body = _parse_frontmatter(md_path.read_text(encoding="utf-8"))
+    assert body.startswith("# Session Dump\n")
+    assert meta["uri"] == f"codex://{session_id}"
+    assert meta["provider"] == "codex"
+    assert meta["id"] == session_id
+    assert meta["title"] == tricky_title
+    assert str(meta["created_at"]).endswith("+00:00")
+    assert str(meta["updated_at"]).endswith("+00:00")
+    assert meta["working_directory"] == "/project"
+    assert meta["message_count"] == 2
+    assert "locator" not in meta and "range" not in meta and "status" not in meta
+
+    search = cli.run("search", "needle-fm-ok", "--locate", "--json", "-d", "36500", "-q", "provider:codex")
+    assert search.returncode == 0, search.stderr
+    item = next(row for row in json.loads(search.stdout)["data"] if row["id"] == session_id)
+    locator = item["locations"][0]["locator"]
+
+    excerpt = cli.run(
+        f"codex://{session_id}",
+        "--message",
+        locator,
+        "--before",
+        "1",
+        "--after",
+        "0",
+        "--format",
+        "markdown",
+        "--frontmatter",
+        "--output",
+        "excerpts",
+    )
+    assert excerpt.returncode == 0, excerpt.stdout + excerpt.stderr
+    excerpt_path = cli.root / "excerpts" / "codex" / f"{session_id}.messages-1-2.md"
+    ex_meta, ex_body = _parse_frontmatter(excerpt_path.read_text(encoding="utf-8"))
+    assert ex_body.startswith("# Session Context\n")
+    assert ex_meta["uri"] == f"codex://{session_id}"
+    assert ex_meta["provider"] == "codex"
+    assert ex_meta["id"] == session_id
+    assert ex_meta["locator"] == locator
+    assert ex_meta["range"] == "1-2"
+    assert ex_meta["status"] == "ok"
+
+    assert cli.fixtures.source_manifest(cli.root) == before
+
+    # Recoverable corrupt line produces status: "partial" in excerpt frontmatter.
+    write_jsonl(rollout, records, suffix=b"{corrupt jsonl\n")
+    search_partial = cli.run("search", "needle-fm-ok", "--locate", "--json", "-d", "36500", "-q", "provider:codex")
+    assert search_partial.returncode == 0, search_partial.stderr
+    partial_item = next(row for row in json.loads(search_partial.stdout)["data"] if row["id"] == session_id)
+    partial_locator = partial_item["locations"][0]["locator"]
+    partial_excerpt = cli.run(
+        f"codex://{session_id}",
+        "--message",
+        partial_locator,
+        "--before",
+        "0",
+        "--after",
+        "0",
+        "--format",
+        "markdown",
+        "--frontmatter",
+        "--output",
+        "excerpts-partial",
+    )
+    assert partial_excerpt.returncode == 0, partial_excerpt.stdout + partial_excerpt.stderr
+    partial_md = cli.root / "excerpts-partial" / "codex" / f"{session_id}.messages-2-2.md"
+    partial_meta, _ = _parse_frontmatter(partial_md.read_text(encoding="utf-8"))
+    assert partial_meta["range"] == "2-2"
+    assert partial_meta["status"] == "partial"
+
+
+def test_readable_names_deterministic_collision_free_and_interactive(cli):
+    id_a = "019c213e-c251-73a3-af66-00000000000a"
+    id_b = "019c213e-c251-73a3-af66-00000000000b"
+    same_title = "Fix Auth: Timeout / Retry"
+    sessions_dir = cli.source.parent
+    write_jsonl(
+        sessions_dir / f"rollout-2026-01-15T12-00-00-{id_a}.jsonl",
+        [header(id_a), message("user", same_title), message("assistant", "reply-a")],
+    )
+    write_jsonl(
+        sessions_dir / f"rollout-2026-01-15T12-00-00-{id_b}.jsonl",
+        [header(id_b), message("user", same_title), message("assistant", "reply-b")],
+    )
+    before = cli.fixtures.source_manifest(cli.root)
+
+    for sid in (id_a, id_b):
+        for _ in range(2):
+            res = cli.run(
+                "export",
+                f"codex://{sid}",
+                "--format",
+                "json,markdown",
+                "--frontmatter",
+                "--readable-names",
+                "--output",
+                "readable",
+            )
+            assert res.returncode == 0, res.stdout + res.stderr
+
+    out_dir = cli.root / "readable" / "codex"
+    md_files = sorted(path.name for path in out_dir.glob("*.md"))
+    json_files = sorted(path.name for path in out_dir.glob("*.json"))
+    assert len(md_files) == 2 and len(json_files) == 2
+
+    short_a = hashlib.sha256(id_a.encode()).hexdigest()[:8]
+    short_b = hashlib.sha256(id_b.encode()).hexdigest()[:8]
+    assert short_a != short_b
+    for name in md_files:
+        assert re.match(r"^\d{4}-\d{2}-\d{2}-fix-auth-timeout-retry-[0-9a-f]{8}\.md$", name), name
+    assert any(name.endswith(f"-{short_a}.md") for name in md_files)
+    assert any(name.endswith(f"-{short_b}.md") for name in md_files)
+
+    # Interactive batch export honors both --frontmatter and --readable-names.
+    batch = cli.run(
+        "export",
+        "-d",
+        "36500",
+        "-q",
+        "provider:codex reply-a",
+        "--format",
+        "markdown",
+        "--frontmatter",
+        "--readable-names",
+        "--output",
+        "batch",
+        stdin="1\n",
+    )
+    assert batch.returncode == 0, batch.stdout + batch.stderr
+    batch_files = list((cli.root / "batch" / "codex").glob("*.md"))
+    assert len(batch_files) == 1
+    assert batch_files[0].name.endswith(f"-{short_a}.md")
+    batch_meta, _ = _parse_frontmatter(batch_files[0].read_text(encoding="utf-8"))
+    assert batch_meta["uri"] == f"codex://{id_a}"
+
+    # Excerpt export also honors --readable-names.
+    search = cli.run("search", "reply-b", "--locate", "--json", "-d", "36500", "-q", "provider:codex")
+    assert search.returncode == 0, search.stderr
+    item_b = next(row for row in json.loads(search.stdout)["data"] if row["id"] == id_b)
+    loc_b = item_b["locations"][0]["locator"]
+    ex_res = cli.run(
+        f"codex://{id_b}",
+        "--message",
+        loc_b,
+        "--format",
+        "markdown",
+        "--frontmatter",
+        "--readable-names",
+        "--output",
+        "readable-excerpts",
+    )
+    assert ex_res.returncode == 0, ex_res.stdout + ex_res.stderr
+    ex_files = list((cli.root / "readable-excerpts" / "codex").glob("*.md"))
+    assert len(ex_files) == 1
+    assert re.match(
+        rf"^\d{{4}}-\d{{2}}-\d{{2}}-fix-auth-timeout-retry-{short_b}\.messages-1-2\.md$",
+        ex_files[0].name,
+    ), ex_files[0].name
+    assert cli.fixtures.source_manifest(cli.root) == before
