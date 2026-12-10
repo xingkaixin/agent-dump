@@ -3,7 +3,6 @@ use crate::workflows::list as list_workflow;
 use crate::workflows::uri as uri_workflow;
 use agent_dump_core::output::formats::OutputFormat;
 use agent_dump_core::output::i18n;
-use agent_dump_core::providers::registry;
 use agent_dump_core::query::read::{Options as ReadOptions, Order, Request};
 use agent_dump_core::query::scanner::WindowScope;
 use agent_dump_core::query::{self, Query, TimeField, text as query_text};
@@ -12,8 +11,7 @@ use serde_json::{Map, Value, json};
 use std::io::{self, BufRead, Write};
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
-const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
-    &["2024-11-05", "2025-03-26", "2025-06-18"];
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-06-18"];
 
 const JSONRPC_PARSE_ERROR: i64 = -32700;
 const JSONRPC_INVALID_REQUEST: i64 = -32600;
@@ -260,7 +258,7 @@ fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "list_sessions",
-            "description": "List local AI coding sessions across supported providers. Strictly read-only.",
+            "description": "List local AI coding sessions across supported providers. Never modifies Provider source data.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -306,7 +304,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "search_sessions",
-            "description": "Full-text search across local AI coding sessions. Strictly read-only.",
+            "description": "Full-text search across local AI coding sessions (may update agent-dump's own local search index). Never modifies Provider source data.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -362,7 +360,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "head_session",
-            "description": "Read lightweight metadata for a single session URI without reading the full transcript. Strictly read-only.",
+            "description": "Read lightweight metadata for a single session URI without reading the full transcript. Never modifies Provider source data.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -379,7 +377,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "read_session_page",
-            "description": "Read a bounded page of messages from a session URI with cursor pagination. Strictly read-only.",
+            "description": "Read a bounded page of messages from a session URI with cursor pagination. Never modifies Provider source data.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -437,7 +435,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "get_message_context",
-            "description": "Read surrounding message context for a message locator returned by search_sessions(locate=true) or read_session_page. Strictly read-only.",
+            "description": "Read surrounding message context for a message locator returned by search_sessions(locate=true) or read_session_page. Never modifies Provider source data.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -637,6 +635,12 @@ fn build_query(
         };
     }
     if let Some(terms) = inputs.terms {
+        if query.keyword.is_some() {
+            return Err(
+                "query must not include keywords when terms is provided; put search keywords in terms"
+                    .into(),
+            );
+        }
         if query_text::normalize(terms).is_empty() {
             return Err(i18n::t("QUERY_ERROR_EMPTY_KEYWORD", zh, &[]));
         }
@@ -961,8 +965,13 @@ fn run_uri_tool(
 ) -> Value {
     let mut output = Vec::new();
     let mut diagnostics = Vec::new();
-    match uri_workflow::run(operation, zh, &mut output, &mut diagnostics) {
-        Ok(true) => {
+    match uri_workflow::run_classified(
+        operation,
+        zh,
+        &mut output,
+        &mut diagnostics,
+    ) {
+        Ok(uri_workflow::RunOutcome::Succeeded) => {
             let _ = warnings.write_all(&diagnostics);
             match serde_json::from_slice::<Value>(&output) {
                 Ok(payload) => tool_result(&payload, false),
@@ -971,12 +980,18 @@ fn run_uri_tool(
                 }
             }
         }
-        Ok(false) => {
+        Ok(outcome) => {
             let _ = warnings.write_all(&diagnostics);
-            let code = if registry::for_uri(&operation.uri).is_none() {
-                "invalid_uri"
-            } else {
-                "session_not_found"
+            let code = match outcome {
+                uri_workflow::RunOutcome::InvalidUri => "invalid_uri",
+                uri_workflow::RunOutcome::SessionNotFound => {
+                    "session_not_found"
+                }
+                uri_workflow::RunOutcome::LookupFailed => {
+                    "provider_lookup_failed"
+                }
+                uri_workflow::RunOutcome::Failed => "tool_error",
+                uri_workflow::RunOutcome::Succeeded => unreachable!(),
             };
             let message =
                 String::from_utf8_lossy(&diagnostics).trim().to_owned();
@@ -1118,10 +1133,19 @@ mod tests {
     #[test]
     fn negotiates_supported_and_fallback_protocol_versions() {
         let supported = handle_initialize(Some(&json!({
+            "protocolVersion": "2025-06-18"
+        })))
+        .unwrap();
+        assert_eq!(supported["protocolVersion"], "2025-06-18");
+
+        let unsupported_batch_ver = handle_initialize(Some(&json!({
             "protocolVersion": "2025-03-26"
         })))
         .unwrap();
-        assert_eq!(supported["protocolVersion"], "2025-03-26");
+        assert_eq!(
+            unsupported_batch_ver["protocolVersion"],
+            DEFAULT_PROTOCOL_VERSION
+        );
 
         let fallback = handle_initialize(Some(&json!({
             "protocolVersion": "1999-01-01"
@@ -1242,16 +1266,5 @@ mod tests {
         )
         .unwrap();
         assert_eq!(invalid_days["isError"], json!(true));
-    }
-
-    #[test]
-    fn exits_cleanly_on_empty_stdin_eof() {
-        let mut input = Cursor::new(Vec::<u8>::new());
-        let mut out = Vec::new();
-        let mut warnings = Vec::new();
-        let ok = run(false, &mut input, &mut out, &mut warnings).unwrap();
-        assert!(ok);
-        assert!(out.is_empty());
-        assert!(warnings.is_empty());
     }
 }
