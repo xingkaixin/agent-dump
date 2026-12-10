@@ -830,6 +830,7 @@ pub fn run(
                         json: false,
                         formats: operation.formats.clone(),
                         output: operation.output.clone(),
+                        export: operation.export,
                     },
                     zh,
                     &mut result,

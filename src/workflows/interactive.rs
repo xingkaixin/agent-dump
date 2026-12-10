@@ -22,6 +22,7 @@ pub struct Operation {
     pub formats: Vec<OutputFormat>,
     pub output: Option<PathBuf>,
     pub metadata: bool,
+    pub export: export::ExportOptions,
 }
 
 pub fn run(
@@ -357,10 +358,11 @@ impl Batch<'_> {
                 )
                 .join(group.info.name);
                 let path = export::target(
-                    &session.id,
+                    session,
                     &base,
                     format,
                     raw.as_ref().ok(),
+                    operation.export.readable_names,
                 )?;
                 let error = ProviderError::Cause {
                     kind: "ExportPathCollisionError",
@@ -407,13 +409,17 @@ impl Batch<'_> {
                 )?;
                 continue;
             }
+            let export_options = operation.export;
             let export_result = match output_dirs.get(&g) {
                 Some(Ok(dir)) => (export::SessionExport {
                     provider: group.provider.as_ref(),
+                    provider_name: group.info.name,
+                    canonical_uri: &uri,
                     session,
                     uri: &uri,
                     data: prepared,
                     raw: &raw,
+                    options: export_options,
                 })
                 .write_to(dir, format, None),
                 Some(Err(message)) => Err(message.clone().into()),
@@ -425,10 +431,13 @@ impl Batch<'_> {
                     .join(group.info.name);
                     (export::SessionExport {
                         provider: group.provider.as_ref(),
+                        provider_name: group.info.name,
+                        canonical_uri: &uri,
                         session,
                         uri: &uri,
                         data: prepared,
                         raw: &raw,
+                        options: export_options,
                     })
                     .write(format, &base, None)
                 }
@@ -526,8 +535,13 @@ pub fn export(
         let raw = needs_raw.then(|| group.provider.raw_export(session));
         for (f, &format) in operation.formats.iter().enumerate() {
             let raw_ref = raw.as_ref().and_then(|r| r.as_ref().ok());
-            if let Ok(path) = export::target(&session.id, base, format, raw_ref)
-            {
+            if let Ok(path) = export::target(
+                session,
+                base,
+                format,
+                raw_ref,
+                operation.export.readable_names,
+            ) {
                 let file_name = path.file_name().unwrap();
                 let key = if let Some(name_str) = file_name.to_str()
                     && name_str.bytes().all(|b| {

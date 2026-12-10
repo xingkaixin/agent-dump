@@ -331,6 +331,8 @@ def test_mcp_partial_status_stays_readable_and_hard_errors_set_is_error(cli: Cli
         (["mcp", URI], "--mcp cannot be used with session URI."),
         (["mcp", "--days", "7"], "--mcp cannot be used with --days."),
         (["mcp", "--time-field", "created"], "--mcp cannot be used with --time-field."),
+        (["mcp", "--frontmatter"], "--mcp cannot be used with --frontmatter."),
+        (["mcp", "--readable-names"], "--mcp cannot be used with --readable-names."),
     ],
 )
 def test_mcp_rejects_incompatible_cli_flags(cli: CliFixture, args: list[str], expected_fragment: str) -> None:

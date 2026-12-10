@@ -32,6 +32,7 @@ pub struct UriOperation {
     pub read: Option<ReadOperation>,
     pub formats: Vec<OutputFormat>,
     pub output: Option<PathBuf>,
+    pub export: export::ExportOptions,
 }
 
 pub enum RunOutcome {
@@ -193,10 +194,13 @@ fn run_inner(
         format!("{}://{}", registration.info.scheme, session.id);
     let excerpt = export::Excerpt {
         uri: &canonical_uri,
+        provider: registration.info.name,
+        session: &session,
         locator,
         data: &data,
         range,
         incomplete,
+        options: operation.export,
     };
     let output =
         export::output_base(operation.output.as_deref(), &default_output)
@@ -445,8 +449,11 @@ fn export(
             Err(error) => write!(out, "{}", read_failed(error.as_ref()))?,
         }
     }
+    let canonical_uri = format!("{}://{}", info.scheme, session.id);
     let target = export::SessionExport {
         provider,
+        provider_name: info.name,
+        canonical_uri: &canonical_uri,
         session,
         uri,
         data: prepared
@@ -454,6 +461,7 @@ fn export(
             .and_then(|result| result.as_ref().ok())
             .map(std::convert::AsRef::as_ref),
         raw: &raw,
+        options: operation.export,
     };
     let output =
         export::output_base(operation.output.as_deref(), &default_output)

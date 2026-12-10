@@ -289,6 +289,40 @@ def test_global_help_is_preserved(cli: CliFixture) -> None:
     assert "Commands (equivalent to the listed options" in result.stdout
     assert "--verify-manifest" in result.stdout
     assert "--cursor" in result.stdout
+    assert "--frontmatter" in result.stdout
+    assert "--readable-names" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("subcommand", "has_export_flags"),
+    [
+        ("export", True),
+        ("browse", True),
+        ("list", False),
+        ("search", False),
+        ("head", False),
+        ("read", False),
+        ("read-prompt", False),
+        ("collect", False),
+        ("stats", False),
+        ("providers", False),
+        ("config", False),
+        ("reindex", False),
+        ("shortcut", False),
+        ("mcp", False),
+    ],
+)
+def test_export_friendly_help_presence_by_subcommand(
+    cli: CliFixture,
+    subcommand: str,
+    has_export_flags: bool,
+) -> None:
+    for lang, heading in (("en", "Options:"), ("zh", "选项:")):
+        res = cli.run(subcommand, "--help", "--lang", lang)
+        assert res.returncode == 0 and not res.stderr
+        flags = _option_flags(res.stdout, heading)
+        assert ("--frontmatter" in flags) is has_export_flags, (subcommand, lang, flags)
+        assert ("--readable-names" in flags) is has_export_flags, (subcommand, lang, flags)
 
 
 @pytest.mark.parametrize(
@@ -350,6 +384,132 @@ def test_global_help_is_preserved(cli: CliFixture) -> None:
             "zh",
             "stderr",
             "--read 不能与 --output 同时使用。",
+        ),
+        (
+            ["--frontmatter"],
+            "en",
+            "stderr",
+            "--frontmatter can only be used with session export, --interactive, or --browse mode.",
+        ),
+        (
+            ["--readable-names"],
+            "zh",
+            "stderr",
+            "--readable-names 仅支持会话导出、--interactive 或 --browse 模式。",
+        ),
+        (
+            ["--list", "--frontmatter"],
+            "en",
+            "stderr",
+            "--frontmatter cannot be used with --list; supported modes are session export, --interactive, and --browse.",
+        ),
+        (
+            ["--search", "auth", "--readable-names"],
+            "en",
+            "stderr",
+            "--readable-names cannot be used with --search; supported modes are session export, --interactive, and --browse.",
+        ),
+        (
+            ["--collect", "--frontmatter"],
+            "en",
+            "stderr",
+            "--frontmatter cannot be used with --collect; supported modes are session export, --interactive, and --browse.",
+        ),
+        (
+            [URI, "--head", "--frontmatter"],
+            "en",
+            "stderr",
+            "--frontmatter cannot be used with --head; supported modes are session export, --interactive, and --browse.",
+        ),
+        (
+            [URI, "--read", "--frontmatter"],
+            "en",
+            "stderr",
+            "--read cannot be used with --frontmatter.",
+        ),
+        (
+            [URI, "--read-prompt", "--readable-names"],
+            "en",
+            "stderr",
+            "--read-prompt cannot be used with --readable-names.",
+        ),
+        (
+            ["--providers", "--readable-names"],
+            "en",
+            "stderr",
+            "--readable-names cannot be used with --providers; supported modes are session export, --interactive, and --browse.",
+        ),
+        (
+            ["--stats", "--frontmatter"],
+            "en",
+            "stderr",
+            "--frontmatter cannot be used with --stats; supported modes are session export, --interactive, and --browse.",
+        ),
+        (
+            ["--reindex", "--readable-names"],
+            "en",
+            "stderr",
+            "--readable-names cannot be used with --reindex; supported modes are session export, --interactive, and --browse.",
+        ),
+        (
+            ["--config", "view", "--frontmatter"],
+            "en",
+            "stderr",
+            "--frontmatter cannot be used with --config; supported modes are session export, --interactive, and --browse.",
+        ),
+        (
+            [URI, "--message", "abc:1", "--json", "--frontmatter"],
+            "en",
+            "stderr",
+            "--message with --json cannot be used with --frontmatter.",
+        ),
+        (
+            [URI, "--message", "abc:1", "--json", "--readable-names"],
+            "en",
+            "stderr",
+            "--message with --json cannot be used with --readable-names.",
+        ),
+        (
+            ["--list", "--frontmatter", "--readable-names"],
+            "zh",
+            "stderr",
+            "--frontmatter, --readable-names 不能与 --list 同时使用；仅支持会话导出、--interactive 或 --browse 模式。",
+        ),
+        (
+            ["export", URI, "--format", "print", "--frontmatter", "--readable-names"],
+            "en",
+            "stderr",
+            "--frontmatter, --readable-names cannot be used with print-only output; specify a file export format (for example: --format markdown).",
+        ),
+        (
+            [URI, "--message", "abc:1", "--frontmatter"],
+            "en",
+            "stderr",
+            "--frontmatter cannot be used with print-only output; specify a file export format (for example: --format markdown).",
+        ),
+        (
+            [URI, "--message", "abc:1", "--format", "json", "--frontmatter"],
+            "en",
+            "stderr",
+            "--frontmatter requires markdown in --format (for example: --format markdown or --format json,markdown).",
+        ),
+        (
+            ["export", URI, "--frontmatter"],
+            "en",
+            "stderr",
+            "--frontmatter requires markdown in --format (for example: --format markdown or --format json,markdown).",
+        ),
+        (
+            ["export", URI, "--frontmatter"],
+            "zh",
+            "stderr",
+            "--frontmatter 需要 --format 包含 markdown（例如：--format markdown 或 --format json,markdown）。",
+        ),
+        (
+            ["browse", "--frontmatter"],
+            "en",
+            "stderr",
+            "--frontmatter requires markdown in --format (for example: --format markdown or --format json,markdown).",
         ),
     ],
 )
