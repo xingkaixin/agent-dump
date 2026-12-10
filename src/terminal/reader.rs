@@ -2381,15 +2381,17 @@ fn fit_model(model: &str, max: usize) -> String {
     if tail_len == 0 {
         return format!("…{}", take_suffix(&chars, keep));
     }
-    if max <= 3 {
-        return format!("…{}", take_prefix(suffix, keep));
-    }
     // Both family prefix and post-digit variant overflow: anchor on the
-    // version span and variant prefix so siblings stay distinct.
+    // version span and variant prefix so siblings stay distinct. When a
+    // trailing ellipsis would steal the first variant char (e.g. `2.5-f`),
+    // drop it in favor of keeping that char.
     let ver_width: usize = chars[first_digit..=last_digit]
         .iter()
         .map(|ch| ch.width().unwrap_or(0))
         .sum();
+    if max < ver_width + 4 {
+        return format!("…{}", take_prefix(suffix, keep));
+    }
     let inner = max - 2;
     let head_budget = inner.saturating_sub(ver_width + 2).min(2);
     let suffix_budget = inner.saturating_sub(head_budget);
@@ -3509,31 +3511,50 @@ mod tests {
         assert!(oc.contains("Open"), "{oc:?}");
         assert!(oc.contains("gpt-5.4"), "{oc:?}");
 
-        // 22-col narrow list (avail=18): same-version variants (`flash` vs `pro`)
-        // and same-variant versions (`2.5` vs `2.6`) both remain distinct.
-        let g25f = format_entry_meta(
-            &make("Gemini CLI", "gemini-2.5-flash", "payments-infrastructure"),
-            10,
-            18,
-        );
-        let g25p = format_entry_meta(
-            &make("Gemini CLI", "gemini-2.5-pro", "payments-infrastructure"),
-            10,
-            18,
-        );
-        let g26p = format_entry_meta(
-            &make("Gemini CLI", "gemini-2.6-pro", "payments-infrastructure"),
-            10,
-            18,
-        );
-        assert_ne!(g25f, g25p);
-        assert_ne!(g25p, g26p);
-        assert!(g25f.width() <= 18 && g25p.width() <= 18 && g26p.width() <= 18);
-        assert!(
-            g25f.contains("2.5-f") && g25p.contains("2.5-p"),
-            "{g25f:?} / {g25p:?}"
-        );
-        assert!(g26p.contains("2.6-p"), "{g26p:?}");
+        // 21-col and 22-col narrow lists (avail=17, 18): same-version variants
+        // (`flash` vs `pro`) and same-variant versions (`2.5` vs `2.6`) stay
+        // distinct.
+        for avail in [17, 18] {
+            let g25f = format_entry_meta(
+                &make(
+                    "Gemini CLI",
+                    "gemini-2.5-flash",
+                    "payments-infrastructure",
+                ),
+                10,
+                avail,
+            );
+            let g25p = format_entry_meta(
+                &make(
+                    "Gemini CLI",
+                    "gemini-2.5-pro",
+                    "payments-infrastructure",
+                ),
+                10,
+                avail,
+            );
+            let g26p = format_entry_meta(
+                &make(
+                    "Gemini CLI",
+                    "gemini-2.6-pro",
+                    "payments-infrastructure",
+                ),
+                10,
+                avail,
+            );
+            assert_ne!(g25f, g25p);
+            assert_ne!(g25p, g26p);
+            assert!(
+                g25f.width() <= avail
+                    && g25p.width() <= avail
+                    && g26p.width() <= avail
+            );
+            assert!(
+                g25f.contains("2.5-f") && g25p.contains("2.5-p"),
+                "avail={avail}: {g25f:?} / {g25p:?}"
+            );
+            assert!(g26p.contains("2.6-p"), "avail={avail}: {g26p:?}");
+        }
 
         // 140-col split list width (avail=46): both truncated long workspaces
         // and short workspaces that fit verbatim stay visible.
