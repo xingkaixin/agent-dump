@@ -1,7 +1,274 @@
 use crate::session::timestamp::Timestamp;
-use crate::session::{Message, Part, SessionData};
+use crate::session::{Message, Part, Session, SessionData, ToolPart};
 use serde_json::Value;
 use std::borrow::Cow;
+use std::collections::BTreeSet;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionFacets {
+    pub files: Vec<String>,
+    pub models: Vec<String>,
+    pub has_error: bool,
+    pub has_subagent: bool,
+}
+
+impl SessionFacets {
+    pub fn extract(session: &Session, data: &SessionData) -> Self {
+        let mut files = BTreeSet::new();
+        let mut models = BTreeSet::new();
+        let mut has_error = false;
+        let mut has_subagent =
+            session.subtargets.iter().any(|s| !s.trim().is_empty());
+
+        record_model(&session.model, &mut models);
+
+        for message in &data.messages {
+            if let Some(model) = &message.model {
+                collect_models_from_value(model, &mut models);
+            }
+            if !has_subagent
+                && message
+                    .subagent_id
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+            {
+                has_subagent = true;
+            }
+            for part in &message.parts {
+                if let Part::Tool(tool) = part {
+                    if !has_error && tool_has_error(tool) {
+                        has_error = true;
+                    }
+                    if !has_subagent
+                        && tool
+                            .subagent_id
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty())
+                    {
+                        has_subagent = true;
+                    }
+                    extract_tool_files(tool, &mut files);
+                }
+            }
+        }
+
+        Self {
+            files: files.into_iter().collect(),
+            models: models.into_iter().collect(),
+            has_error,
+            has_subagent,
+        }
+    }
+}
+
+fn record_model(raw: &str, out: &mut BTreeSet<String>) {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() {
+        out.insert(trimmed.to_lowercase());
+    }
+}
+
+fn collect_models_from_value(value: &Value, out: &mut BTreeSet<String>) {
+    match value {
+        Value::String(text) => record_model(text, out),
+        Value::Object(map) => {
+            let mut found = false;
+            for key in ["id", "modelID", "model_id", "name"] {
+                if let Some(Value::String(text)) = map.get(key) {
+                    record_model(text, out);
+                    found = true;
+                }
+            }
+            if !found {
+                for child in map.values() {
+                    if let Value::String(text) = child {
+                        record_model(text, out);
+                    }
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_models_from_value(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn value_is_error(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(flag) => *flag,
+        Value::Number(_) => true,
+        Value::String(text) => !text.trim().is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+    }
+}
+
+fn tool_has_error(tool: &ToolPart) -> bool {
+    if tool
+        .state
+        .get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|raw| {
+            let status = raw.trim();
+            status.eq_ignore_ascii_case("error")
+                || status.eq_ignore_ascii_case("failed")
+        })
+    {
+        return true;
+    }
+    if tool.state.get("is_error").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    tool.state.get("error").is_some_and(value_is_error)
+}
+
+fn normalized_key(key: &str) -> String {
+    key.trim()
+        .chars()
+        .filter(|c| *c != '_' && *c != '-')
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn is_path_key(key: &str) -> bool {
+    matches!(
+        normalized_key(key).as_str(),
+        "path"
+            | "paths"
+            | "file"
+            | "files"
+            | "filepath"
+            | "filepaths"
+            | "filename"
+            | "filenames"
+            | "targetfile"
+            | "targetpath"
+            | "sourcefile"
+            | "sourcepath"
+            | "oldpath"
+            | "newpath"
+            | "oldfile"
+            | "newfile"
+            | "relativepath"
+            | "absolutepath"
+            | "abspath"
+            | "notebookpath"
+            | "workdir"
+            | "workingdir"
+            | "workingdirectory"
+            | "cwd"
+            | "dir"
+            | "directory"
+    )
+}
+
+fn is_patch_key(key: &str) -> bool {
+    matches!(
+        normalized_key(key).as_str(),
+        "patch" | "raw" | "diff" | "patchtext" | "input"
+    )
+}
+
+fn record_path(raw: &str, out: &mut BTreeSet<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "/dev/null"
+        || trimmed.contains(['\n', '\r', '\0'])
+    {
+        return;
+    }
+    out.insert(trimmed.replace('\\', "/").to_lowercase());
+}
+
+fn extract_patch_paths(text: &str, out: &mut BTreeSet<String>) {
+    for line in text.lines() {
+        if let Some(rest) = line
+            .strip_prefix("*** Add File: ")
+            .or_else(|| line.strip_prefix("*** Update File: "))
+            .or_else(|| line.strip_prefix("*** Delete File: "))
+            .or_else(|| line.strip_prefix("*** Move to: "))
+        {
+            record_path(rest, out);
+        } else if let Some(rest) = line.strip_prefix("diff --git a/") {
+            if let Some((old, new)) = rest.split_once(" b/") {
+                record_path(old, out);
+                record_path(new, out);
+            }
+        } else if let Some(rest) = line
+            .strip_prefix("--- a/")
+            .or_else(|| line.strip_prefix("+++ b/"))
+        {
+            let path = rest.split('\t').next().unwrap_or(rest);
+            record_path(path, out);
+        }
+    }
+}
+
+fn extract_tool_files(tool: &ToolPart, out: &mut BTreeSet<String>) {
+    for key in ["arguments", "input"] {
+        let Some(value) = tool.state.get(key) else {
+            continue;
+        };
+        match value {
+            Value::String(text) => {
+                let trimmed = text.trim();
+                if (trimmed.starts_with('{') || trimmed.starts_with('['))
+                    && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+                {
+                    collect_paths_from_value(&parsed, false, 0, out);
+                }
+                extract_patch_paths(text, out);
+            }
+            _ => collect_paths_from_value(value, false, 0, out),
+        }
+    }
+    for key in ["patch", "raw"] {
+        if let Some(Value::String(text)) = tool.state.get(key) {
+            extract_patch_paths(text, out);
+        }
+    }
+}
+
+fn collect_paths_from_value(
+    value: &Value,
+    in_path_field: bool,
+    depth: usize,
+    out: &mut BTreeSet<String>,
+) {
+    if depth > 8 {
+        return;
+    }
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                if is_path_key(key) {
+                    collect_paths_from_value(child, true, depth + 1, out);
+                } else if is_patch_key(key) {
+                    if let Value::String(text) = child {
+                        extract_patch_paths(text, out);
+                    } else {
+                        collect_paths_from_value(child, false, depth + 1, out);
+                    }
+                } else if matches!(child, Value::Object(_) | Value::Array(_)) {
+                    collect_paths_from_value(child, false, depth + 1, out);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_paths_from_value(item, in_path_field, depth + 1, out);
+            }
+        }
+        Value::String(text) if in_path_field => {
+            record_path(text, out);
+        }
+        _ => {}
+    }
+}
 
 fn clean(value: &Value) -> String {
     if crate::compat::value::truthy(value) {
@@ -235,5 +502,108 @@ mod tests {
         assert_eq!(corpus.matches("shared-error-needle").count(), 1);
         assert!(corpus.contains("stdout-part"));
         assert!(corpus.contains("distinct-error-part"));
+    }
+
+    #[test]
+    fn session_facets_extracts_files_errors_subagents_and_models() {
+        let mut session = Session::new(
+            "s1".into(),
+            "demo".into(),
+            std::path::PathBuf::from("/tmp/s1.jsonl"),
+            Timestamp::UNIX_EPOCH,
+            Timestamp::UNIX_EPOCH,
+        );
+        session.model = "Claude-Sonnet-4".into();
+
+        let mut msg = Message::new("m1".into(), "assistant", 1, Vec::new());
+        msg.model = Some(json!("gpt-5-codex"));
+        msg.subagent_id = Some("child-1".into());
+        msg.parts = vec![
+            Part::tool(
+                "read",
+                "c1",
+                json!({
+                    "status": "completed",
+                    "input": {"file_path": "C:\\Repo\\src\\Main.rs"},
+                    "error": null
+                }),
+                1,
+            ),
+            Part::tool(
+                "patch",
+                "c2",
+                json!({
+                    "status": "error",
+                    "arguments": {
+                        "kind": "apply_patch",
+                        "raw": "*** Begin Patch\n*** Update File: src/lib.rs\n*** Move to: src/core.rs\n*** End Patch",
+                        "content": [
+                            {"type": "edit_file", "path": "src/core.rs", "old_path": "src/lib.rs"}
+                        ]
+                    },
+                    "error": "conflict"
+                }),
+                2,
+            ),
+            Part::tool(
+                "batch",
+                "c3",
+                json!({
+                    "status": "completed",
+                    "arguments": "{\"files\": [\"docs/a.md\", \"docs/b.md\"], \"workdir\": \"/repo/sub\"}"
+                }),
+                3,
+            ),
+        ];
+        let data = session.payload(vec![msg], crate::session::Stats::default());
+        let facets = SessionFacets::extract(&session, &data);
+
+        assert!(facets.has_error);
+        assert!(facets.has_subagent);
+        assert_eq!(
+            facets.models,
+            vec!["claude-sonnet-4".to_owned(), "gpt-5-codex".to_owned()]
+        );
+        assert_eq!(
+            facets.files,
+            vec![
+                "/repo/sub".to_owned(),
+                "c:/repo/src/main.rs".to_owned(),
+                "docs/a.md".to_owned(),
+                "docs/b.md".to_owned(),
+                "src/core.rs".to_owned(),
+                "src/lib.rs".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn session_facets_handles_clean_session_and_subtargets_only() {
+        let mut session = Session::new(
+            "s2".into(),
+            "clean".into(),
+            std::path::PathBuf::from("/tmp/s2.jsonl"),
+            Timestamp::UNIX_EPOCH,
+            Timestamp::UNIX_EPOCH,
+        );
+        session.subtargets = vec!["child-subtarget".into()];
+        let mut msg = Message::new("m1".into(), "assistant", 1, Vec::new());
+        msg.parts = vec![Part::tool(
+            "read",
+            "c1",
+            json!({
+                "status": "completed",
+                "input": {"path": "README.md", "content": "not a path"},
+                "error": ""
+            }),
+            1,
+        )];
+        let data = session.payload(vec![msg], crate::session::Stats::default());
+        let facets = SessionFacets::extract(&session, &data);
+
+        assert!(!facets.has_error);
+        assert!(facets.has_subagent);
+        assert!(facets.models.is_empty());
+        assert_eq!(facets.files, vec!["readme.md".to_owned()]);
     }
 }

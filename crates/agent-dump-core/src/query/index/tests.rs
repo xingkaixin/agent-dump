@@ -373,7 +373,7 @@ fn bm25_ranking_is_preserved_for_i_terms_and_mixed_queries() {
 }
 
 #[test]
-fn schema_v4_migrates_cleanly_to_v5_wal() {
+fn schema_v4_and_v5_migrate_cleanly_to_v6_wal() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("index.db");
     {
@@ -415,7 +415,7 @@ fn schema_v4_migrates_cleanly_to_v5_wal() {
         .connection
         .query_row("SELECT COUNT(*) FROM index_state", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     assert_eq!(mode.to_lowercase(), "wal");
     assert_eq!(count, 0);
 
@@ -425,6 +425,49 @@ fn schema_v4_migrates_cleanly_to_v5_wal() {
     assert_eq!(added, 1);
     assert!(failed.is_empty());
     assert_eq!(search(&index, "migration", "s").len(), 1);
+
+    // Simulate a v5 database missing session_facets and verify clean rebuild.
+    let v5_path = directory.path().join("v5.db");
+    {
+        let conn = Connection::open(&v5_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+            CREATE TABLE index_state (
+                fts_rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+                agent TEXT NOT NULL, session_id TEXT NOT NULL,
+                source_path TEXT NOT NULL, updated_signature TEXT NOT NULL,
+                content_hash BLOB NOT NULL, indexed_at REAL NOT NULL,
+                last_seen_at REAL NOT NULL, session_updated_at REAL NOT NULL,
+                session_created_at REAL NOT NULL,
+                UNIQUE (agent, session_id));
+            CREATE TABLE session_content (
+                fts_rowid INTEGER PRIMARY KEY,
+                title TEXT NOT NULL, content TEXT NOT NULL);
+            CREATE TABLE index_meta (
+                key TEXT PRIMARY KEY, value REAL NOT NULL);
+            CREATE VIRTUAL TABLE sessions_fts USING fts5(
+                agent_name UNINDEXED, session_id UNINDEXED, title, content,
+                content='', contentless_delete=1,
+                tokenize='unicode61 remove_diacritics 1');
+            CREATE VIRTUAL TABLE sessions_fts_trigram USING fts5(
+                agent_name UNINDEXED, session_id UNINDEXED, title, content,
+                content='', contentless_delete=1,
+                tokenize='trigram');
+            PRAGMA user_version = 5;",
+        )
+        .unwrap();
+    }
+    let upgraded = SearchIndex::at(&v5_path).unwrap();
+    let upgraded_version: i64 = upgraded
+        .connection
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(upgraded_version, 6);
+    let facet_count: i64 = upgraded
+        .connection
+        .query_row("SELECT COUNT(*) FROM session_facets", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(facet_count, 0);
 }
 
 #[test]
@@ -532,8 +575,13 @@ fn warm_open_update_and_search_take_no_write_lock_and_throttle_expiry() {
         .connection
         .query_row("SELECT COUNT(*) FROM session_content", [], |r| r.get(0))
         .unwrap();
+    let facets_remaining: i64 = cleaned
+        .connection
+        .query_row("SELECT COUNT(*) FROM session_facets", [], |r| r.get(0))
+        .unwrap();
     assert_eq!(remaining, 0);
     assert_eq!(content_remaining, 0);
+    assert_eq!(facets_remaining, 0);
 }
 
 #[test]
@@ -609,4 +657,152 @@ fn update_returns_error_without_hanging_when_write_lock_times_out() {
         index.update(info(), &reader, &sessions, false, &mut Vec::new());
     blocker.execute_batch("ROLLBACK;").unwrap();
     assert!(result.is_err());
+}
+
+struct DataReader<F>(F);
+impl<F: Fn(&Session) -> crate::Result<SessionData> + Send + Sync> Provider
+    for DataReader<F>
+{
+    fn discover(
+        &mut self,
+        _: Window,
+        _: &mut DiagnosticSink<'_>,
+    ) -> crate::Result<Discovery> {
+        unreachable!()
+    }
+    fn find(
+        &mut self,
+        _: &str,
+        _: &mut DiagnosticSink<'_>,
+    ) -> crate::Result<Lookup> {
+        unreachable!()
+    }
+    fn read(
+        &self,
+        session: &Session,
+        _: bool,
+        _: &mut DiagnosticSink<'_>,
+    ) -> crate::Result<SessionData> {
+        (self.0)(session)
+    }
+    fn source_root(&self) -> &Path {
+        Path::new(".")
+    }
+    fn select_source(&mut self) -> crate::Result<Option<&Path>> {
+        Ok(None)
+    }
+    fn search_roots(
+        &self,
+    ) -> crate::Result<crate::providers::contract::SearchRoots> {
+        Ok(Vec::new())
+    }
+}
+
+#[test]
+fn indexed_facet_filters_match_in_memory_facets_across_dimensions() {
+    use serde_json::json;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut index =
+        SearchIndex::at(&directory.path().join("index.db")).unwrap();
+
+    let mut s_err = session(directory.path(), "err_sub", 1);
+    s_err.model = "claude-sonnet-4".into();
+    let mut s_clean = session(directory.path(), "clean_gpt", 1);
+    s_clean.subtargets = vec!["child-target".into()];
+    let s_plain = session(directory.path(), "plain", 1);
+
+    let sessions = vec![s_err, s_clean, s_plain];
+    let build = |s: &Session| -> SessionData {
+        match s.id.as_str() {
+            "err_sub" => {
+                let mut m = Message::new(
+                    "m1".into(),
+                    "assistant",
+                    1,
+                    vec![
+                        Part::text("shared needle".into(), 1),
+                        Part::tool(
+                            "edit",
+                            "c1",
+                            json!({
+                                "status": "error",
+                                "input": {"file_path": "C:\\Repo\\src\\Auth.rs"},
+                                "error": "edit failed"
+                            }),
+                            1,
+                        ),
+                    ],
+                );
+                m.subagent_id = Some("sub-1".into());
+                s.payload(vec![m], Stats::default())
+            }
+            "clean_gpt" => {
+                let mut m = Message::new(
+                    "m1".into(),
+                    "assistant",
+                    1,
+                    vec![
+                        Part::text("shared needle".into(), 1),
+                        Part::tool(
+                            "read",
+                            "c1",
+                            json!({
+                                "status": "completed",
+                                "input": {"path": "docs/guide.md"}
+                            }),
+                            1,
+                        ),
+                    ],
+                );
+                m.model = Some(json!("gpt-5-codex"));
+                s.payload(vec![m], Stats::default())
+            }
+            "plain" => s.payload(
+                vec![Message::new(
+                    "m1".into(),
+                    "user",
+                    1,
+                    vec![Part::text("shared needle".into(), 1)],
+                )],
+                Stats::default(),
+            ),
+            _ => unreachable!(),
+        }
+    };
+    let reader = DataReader(move |s: &Session| Ok(build(s)));
+    update(&mut index, &reader, &sessions);
+
+    let scope = keys(&["err_sub", "clean_gpt", "plain"]);
+    for (raw, expected_ids) in [
+        ("file:src/auth.rs", &["err_sub"][..]),
+        ("file:'src\\AUTH.rs'", &["err_sub"][..]),
+        ("file:auth.rs,guide.md", &["err_sub", "clean_gpt"][..]),
+        ("has:error", &["err_sub"][..]),
+        ("has:subagent", &["err_sub", "clean_gpt"][..]),
+        ("has:error has:subagent", &["err_sub"][..]),
+        ("model:sonnet", &["err_sub"][..]),
+        ("model:gpt-5", &["clean_gpt"][..]),
+        ("model:sonnet,gpt-5", &["err_sub", "clean_gpt"][..]),
+        ("file:guide.md has:subagent model:codex", &["clean_gpt"][..]),
+        ("file:guide.md has:error", &[][..]),
+    ] {
+        let query = Query::parse(raw, false).unwrap();
+        let indexed_hits = index.filter_facets(&query, &scope).unwrap();
+        let expected: HashSet<(String, String)> = sessions
+            .iter()
+            .filter(|s| {
+                let data = build(s);
+                let facets = SessionFacets::extract(s, &data);
+                query.matches_facets(&facets)
+            })
+            .map(|s| ("codex".into(), s.id.clone()))
+            .collect();
+        assert_eq!(indexed_hits, expected, "mismatch for query: {raw}");
+        assert_eq!(
+            indexed_hits,
+            keys(expected_ids),
+            "unexpected hits for query: {raw}"
+        );
+    }
 }

@@ -1,6 +1,8 @@
 use crate::output::i18n::t;
 use crate::providers::contract::{Provider, ProviderInfo};
+use crate::query::Query;
 use crate::query::text::{Mode, TextQuery};
+use crate::query::transcript::SessionFacets;
 use crate::session::Session;
 use crate::session::cache::SessionSignal;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -33,6 +35,7 @@ struct PreparedText {
     cjk_content: Option<String>,
     trigram_title: Option<String>,
     trigram_content: Option<String>,
+    facets: SessionFacets,
 }
 
 enum SearchPlan {
@@ -59,7 +62,7 @@ fn now() -> f64 {
 // Derived text a batch holds until its write transaction commits. Past this,
 // saving commits is not worth keeping more large transcripts alive.
 const BATCH_BYTES: usize = 64 << 20;
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 const DAY_SECONDS: f64 = 86_400.0;
 const EXPIRY_SECONDS: f64 = 30.0 * DAY_SECONDS;
 
@@ -313,6 +316,19 @@ fn schema_valid(connection: &Connection) -> crate::Result<bool> {
     if !content_ok {
         return Ok(false);
     }
+    let facets = table_columns(connection, "session_facets")?;
+    let facets_ok = [
+        "fts_rowid",
+        "has_error",
+        "has_subagent",
+        "files_json",
+        "models_json",
+    ]
+    .iter()
+    .all(|name| facets.iter().any(|(n, _)| n == name));
+    if !facets_ok {
+        return Ok(false);
+    }
     let meta = table_columns(connection, "index_meta")?;
     let meta_ok = ["key", "value"]
         .iter()
@@ -361,6 +377,8 @@ fn run_expiry_cleanup(
 fn delete(connection: &Connection, rowid: i64) -> crate::Result<()> {
     connection
         .execute("DELETE FROM index_state WHERE fts_rowid = ?", [rowid])?;
+    connection
+        .execute("DELETE FROM session_facets WHERE fts_rowid = ?", [rowid])?;
     delete_text(connection, rowid)
 }
 
@@ -572,8 +590,8 @@ impl SearchIndex {
             transaction.execute_batch(
                 "DROP TABLE IF EXISTS sessions_fts; DROP TABLE IF EXISTS \
                  sessions_fts_trigram; DROP TABLE IF EXISTS session_content; \
-                 DROP TABLE IF EXISTS index_state; DROP TABLE IF EXISTS \
-                 index_meta;",
+                 DROP TABLE IF EXISTS session_facets; DROP TABLE IF EXISTS \
+                 index_state; DROP TABLE IF EXISTS index_meta;",
             )?;
             transaction.execute_batch(concat!(
                 "CREATE TABLE index_state (\n",
@@ -591,6 +609,12 @@ impl SearchIndex {
                 "CREATE TABLE session_content (\n",
                 "    fts_rowid INTEGER PRIMARY KEY,\n",
                 "    title TEXT NOT NULL, content TEXT NOT NULL);\n",
+                "CREATE TABLE session_facets (\n",
+                "    fts_rowid INTEGER PRIMARY KEY,\n",
+                "    has_error INTEGER NOT NULL,\n",
+                "    has_subagent INTEGER NOT NULL,\n",
+                "    files_json TEXT NOT NULL,\n",
+                "    models_json TEXT NOT NULL);\n",
                 "CREATE TABLE index_meta (\n",
                 "    key TEXT PRIMARY KEY, value REAL NOT NULL);\n",
                 "CREATE VIRTUAL TABLE sessions_fts USING fts5(\n",
@@ -605,7 +629,7 @@ impl SearchIndex {
                 "    tokenize='trigram');\n",
                 "INSERT INTO sessions_fts_trigram(sessions_fts_trigram, rank) \
                  VALUES('pgsz', 16384);\n",
-                "PRAGMA user_version = 5;",
+                "PRAGMA user_version = 6;",
             ))?;
         }
         let current = now();
@@ -855,6 +879,8 @@ impl SearchIndex {
                                 let trigram_title =
                                     fold_trigram(&session.title);
                                 let trigram_content = fold_trigram(&raw);
+                                let facets =
+                                    SessionFacets::extract(session, &data);
                                 PreparedText {
                                     raw,
                                     hash,
@@ -862,6 +888,7 @@ impl SearchIndex {
                                     cjk_content,
                                     trigram_title,
                                     trigram_content,
+                                    facets,
                                 }
                             });
                         if let Ok(ref prepared) = prepared {
@@ -915,6 +942,11 @@ impl SearchIndex {
             let mut insert_content = conn.prepare(
                 "INSERT INTO session_content (fts_rowid, title, \
                  content) VALUES (?, ?, ?)",
+            )?;
+            let mut upsert_facets = conn.prepare(
+                "INSERT OR REPLACE INTO session_facets (fts_rowid, \
+                 has_error, has_subagent, files_json, models_json) \
+                 VALUES (?, ?, ?, ?, ?)",
             )?;
             let mut insert_fts = conn.prepare(
                 "INSERT INTO sessions_fts (rowid, agent_name, \
@@ -1005,6 +1037,17 @@ impl SearchIndex {
                         ])?;
                         (tx_guard.conn.last_insert_rowid(), true)
                     };
+                    let files_json =
+                        serde_json::to_string(&prepared.facets.files)?;
+                    let models_json =
+                        serde_json::to_string(&prepared.facets.models)?;
+                    upsert_facets.execute(params![
+                        rowid,
+                        i64::from(prepared.facets.has_error),
+                        i64::from(prepared.facets.has_subagent),
+                        files_json,
+                        models_json
+                    ])?;
                     if changed {
                         insert_content.execute(params![
                             rowid,
@@ -1101,6 +1144,92 @@ impl SearchIndex {
             }
         }
         Ok(added.into_iter().zip(failed_by_group).collect())
+    }
+
+    pub fn filter_facets(
+        &self,
+        query: &Query,
+        keys: &HashSet<(String, String)>,
+    ) -> crate::Result<HashSet<(String, String)>> {
+        if keys.is_empty() {
+            return Ok(HashSet::new());
+        }
+        if !query.has_facets() {
+            return Ok(keys.clone());
+        }
+        let mut predicates = Vec::new();
+        if query.requires_error() {
+            predicates.push("f.has_error = 1");
+        }
+        if query.requires_subagent() {
+            predicates.push("f.has_subagent = 1");
+        }
+        let facet_clause = if predicates.is_empty() {
+            String::new()
+        } else {
+            format!(" AND {}", predicates.join(" AND "))
+        };
+        let row_matches = |row: &rusqlite::Row<'_>| -> crate::Result<bool> {
+            if let Some(needles) = &query.files {
+                let raw = row.get_ref(2)?.as_str()?;
+                let paths: Vec<String> = serde_json::from_str(raw)?;
+                if !crate::query::matches_any_substring(&paths, needles) {
+                    return Ok(false);
+                }
+            }
+            if let Some(needles) = &query.models {
+                let raw = row.get_ref(3)?.as_str()?;
+                let models: Vec<String> = serde_json::from_str(raw)?;
+                if !crate::query::matches_any_substring(&models, needles) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
+        let mut matched = HashSet::new();
+        if keys.len() > 64 {
+            let mut agents: Vec<&str> =
+                keys.iter().map(|(provider, _)| provider.as_str()).collect();
+            agents.sort_unstable();
+            agents.dedup();
+            let placeholders = vec!["?"; agents.len()].join(", ");
+            let sql = format!(
+                "SELECT s.agent, s.session_id, f.files_json, f.models_json \
+                 FROM index_state s JOIN session_facets f ON f.fts_rowid = \
+                 s.fts_rowid WHERE s.agent IN ({placeholders}){facet_clause}"
+            );
+            let mut statement = self.connection.prepare(&sql)?;
+            let mut rows =
+                statement.query(rusqlite::params_from_iter(agents))?;
+            while let Some(row) = rows.next()? {
+                let key = (row.get::<_, String>(0)?, row.get::<_, String>(1)?);
+                if keys.contains(&key) && row_matches(row)? {
+                    matched.insert(key);
+                }
+            }
+            return Ok(matched);
+        }
+        let keys_vec: Vec<_> = keys.iter().collect();
+        for batch in keys_vec.chunks(400) {
+            let filters =
+                vec!["(s.agent = ? AND s.session_id = ?)"; batch.len()]
+                    .join(" OR ");
+            let sql = format!(
+                "SELECT s.agent, s.session_id, f.files_json, f.models_json \
+                 FROM index_state s JOIN session_facets f ON f.fts_rowid = \
+                 s.fts_rowid WHERE ({filters}){facet_clause}"
+            );
+            let mut statement = self.connection.prepare(&sql)?;
+            let mut rows = statement.query(rusqlite::params_from_iter(
+                batch.iter().flat_map(|(provider, id)| [provider, id]),
+            ))?;
+            while let Some(row) = rows.next()? {
+                if row_matches(row)? {
+                    matched.insert((row.get(0)?, row.get(1)?));
+                }
+            }
+        }
+        Ok(matched)
     }
 
     pub fn search(
