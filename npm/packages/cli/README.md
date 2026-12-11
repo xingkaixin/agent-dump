@@ -60,10 +60,11 @@ to export the marked sessions. Without a terminal, numbered selection remains av
 ### Subcommands
 
 ```bash
-agent-dump list --days 7 --json
-agent-dump browse --search "database lock" --format json,markdown
-agent-dump export codex://SESSION_ID --format markdown
-agent-dump collect --emit-prompt
+agent-dump list --here --days 7 --json
+agent-dump browse --here --search "database lock" --format json,markdown
+agent-dump export codex://SESSION_ID --format markdown --frontmatter --readable-names --output ./sessions
+agent-dump collect --days 7 --emit-bundle --output ./bundle --save ./reports/weekly.md --json
+agent-dump mcp
 ```
 
 Subcommands are aliases for the existing option forms; both remain supported.
@@ -73,9 +74,9 @@ Run `agent-dump <subcommand> --help` for focused usage, options, and examples.
 
 ```bash
 agent-dump --list
-agent-dump --list --days 7
+agent-dump --list --here --days 7
 agent-dump --list --since 2026-03-01 --until 2026-03-07
-agent-dump --list --query error
+agent-dump --list --query "file:auth.rs has:error"
 ```
 
 ### URI direct dump
@@ -127,20 +128,24 @@ agent-dump --collect --days 7 --query "provider:codex path:. limit:20" --dry-run
 agent-dump --collect --since 2026-04-01 --until 2026-04-15
 agent-dump --collect --collect-mode insight
 agent-dump --collect --dry-run --save ./reports
+agent-dump --collect --emit-bundle --output ./bundle --save ./reports/weekly.md --json
 agent-dump --collect --emit-prompt --output ./prompt.txt --save ./reports/weekly.md
 agent-dump --collect --verify-manifest ./prompt.txt --json
 agent-dump --collect --save ./reports
 ```
 
-Collect execution, dry-run, and prompt handoff all support `--query` filters. Do not combine
-`--query` with an `agents://...` query URI. Reports and handoff metadata retain discovery and
-session read failures so incomplete input remains visible.
+Collect execution, dry-run, bundle export, and prompt handoff all support `--query` and `--here`
+filters. Do not combine `--query` with an `agents://...` query URI. Reports and handoff metadata
+retain discovery and session read failures so incomplete input remains visible.
 Daily reports split conversation text by its actual activity date, including sessions spanning
-multiple days. Prompt handoffs use the same date boundaries and text spans.
+multiple days. Input bundles and prompt handoffs use the same date boundaries and text spans.
 
-Use `--output` with `--emit-prompt` to save the complete handoff prompt directly to a file,
-avoiding truncated command output. Directory targets receive a dated prompt filename;
-`--save` still specifies the final report path. Query filters are preserved in task metadata.
+Use `--emit-bundle --output <DIR>` to generate a deterministic, pre-sliced Markdown input pack
+(`units/<YYYY-MM-DD>/...`, `INSTRUCTIONS.md`, and `manifest.json` with SHA-256 checksums and
+`<uri>#msg-<N>` locators) for an external Agent without API configuration. Use `--output` with
+`--emit-prompt` to save the complete handoff prompt directly to a file, avoiding truncated command
+output. Directory targets receive a dated prompt filename; `--save` still specifies the final
+report path. Query filters are preserved in task metadata.
 Verify the saved manifest before reading sessions: `--verify-manifest` checks its structure,
 counts, URIs, Unicode lengths, and read commands without loading config or Provider sources.
 It exits `0` for a valid manifest and `1` for an invalid one; `--json` returns a
@@ -230,9 +235,12 @@ navigate matching messages. Press `x` to preview a hit with nearby context, `+`/
 the context radius, and `e` to export that excerpt with source locators and revision checks.
 Outside excerpt preview, Space marks sessions and `e` exports all marked sessions, or the
 selected session if none are marked. Exports use `--format` and `--output`.
-Use `t` for tool details, `y` for URI clipboard requests, and `Y` to copy the focused message
-text or previewed excerpt (both require OSC 52). Press `r` to refresh the list in place, `p` to
-cycle the Provider filter, and `d` to cycle the lookback window (`7` → `30` → `90` → `365`).
+Use `Enter` to expand/collapse a focused compact tool block, `t` for the global tool toggle, `y`
+for URI clipboard requests, `Y` to copy the focused message text or previewed excerpt, and `C`
+(`Shift+C`) to copy a cited Markdown excerpt prefixed with `source: <uri>#msg-<start>-<end>`
+(clipboard shortcuts require OSC 52). Press `r` to refresh the list in place, `.` to toggle
+current-directory (`--here`) scope, `f` to toggle `has:error`, `p` to cycle the Provider filter,
+and `d` to cycle the lookback window (`7` → `30` → `90` → `365`).
 Tab switches panes on narrow terminals; q/Esc/Ctrl-C closes the reader. Source sessions remain
 read-only.
 
@@ -291,11 +299,12 @@ it does not create the report. See the full README for schemas, filters, and sou
 - **AI collect**: `--collect` summarizes sessions over a date range using your configured LLM, with `pm` and `insight` modes
 - **Relative collect windows**: Explicit `--days N` selects today minus N days through today; `--since/--until` takes precedence, while collect without either remains today-only
 - **Collect dry-run**: `--collect --dry-run` previews provider breakdown, session/chunk counts, concurrency, and save path
-- **External agent handoff**: `--collect --emit-prompt` outputs a self-contained prompt with safe read-only URI commands and candidate manifests for external agents without requiring local LLM configuration
+- **Local stdio MCP server**: `agent-dump mcp` exposes 5 tools (`list_sessions`, `search_sessions`, `head_session`, `read_session_page`, `get_message_context`) over JSON-RPC 2.0 while keeping Provider sources read-only
+- **External agent handoff**: `--collect --emit-bundle` writes deterministic pre-sliced daily input packs, and `--collect --emit-prompt` outputs self-contained handoff prompts without requiring local LLM configuration
 - **Full-text search**: `--search` requires every distinct whitespace-delimited term, allows terms to match across corpus fields, keeps CJK matches contiguous, and gives FTS5 and in-process fallbacks the same literal semantics
-- **Structured queries**: `--query` and `agents://` `q` values require every whitespace-separated literal term, like `--search`, and support `provider:`, `role:`, `path:`, and `limit:` filters (`role:` snippets come only from allowed messages)
+- **Structured queries**: `--query` and `agents://` `q` values require every whitespace-separated literal term, like `--search`, and support `--here`, `provider:`, `role:`, `path:`, `file:`, `model:`, `has:error`, `has:subagent`, and `limit:` filters (`role:` snippets come only from allowed messages)
 - **Scoped queries**: `agents://<path>?q=keyword&providers=codex,claude` for repo-scoped searches
-- **Multi-format export**: `--format json,markdown,raw,print` with `md` alias for markdown
+- **Multi-format export**: `--format json,markdown,raw,print` (`md` alias for markdown) with optional `--frontmatter` YAML metadata and `--readable-names` filenames
 - **Localized CLI**: `--lang en|zh` for user-facing messages and diagnostics
 - **Predictable exit codes**: `0` success (including legitimately empty results), `1` could not complete the request, `2` usage error
 - **Config-driven**: `~/.config/agent-dump/config.toml` for AI provider, shortcuts, and agent deny-lists

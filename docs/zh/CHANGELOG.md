@@ -2,6 +2,22 @@
 
 ## [未发布]
 
+## [1.2.14] - 2026-12-11
+
+### 新增功能
+
+- 新增内置本地 stdio MCP 服务器（`agent-dump mcp` / `--mcp`），不引入额外外部依赖，通过按行分隔的 JSON-RPC 2.0（支持 `2024-11-05` 与 `2025-06-18`）暴露 5 个工具（`list_sessions`、`search_sessions`、`head_session`、`read_session_page`、`get_message_context`），返回 schema v1 JSON 包装并保持 Provider 源数据只读 (#621)。
+- 在 `--query` 与 `agents://` 查询 URI 中新增结构化筛选维度（`file:`、`model:`、`has:error`、`has:subagent`），搜索索引 schema 升级至 v6（新增 `session_facets` 表并自动重建，保持进程内回退扫描行为一致），并在所有支持查询的子命令中新增 `--here`（`path:.`）快捷参数 (#622)。
+- 新增确定性 `collect --emit-bundle --output <DIR>` 输入包生成，按本地活动日期预切分可见 `user`/`assistant` 文本为 `units/<YYYY-MM-DD>/...`、`INSTRUCTIONS.md` 与 `manifest.json`（含 SHA-256 校验、`<uri>#msg-<N>` 定位符与覆盖缺口信息），并增加源目录保护、符号链接/`..` 拦截与 `0700`/`0600` 权限校验；同步升级 `skills/agent-dump/SKILL.md` 为任务导向配方 (#623)。
+- 升级 `browse` 终端阅读器：新增顶部交互式筛选栏（`.` 切换 `--here`、`f` 切换 `has:error`，配合 `p`/`d`/`s`）、单行紧凑工具调用摘要（`✓`/`✗`/`·`）与 `Enter` 单块展开/折叠、`C` 一键复制带 `source: <uri>#msg-<start>-<end>` 引用的 Markdown 片段（OSC 52）、窄屏自适应模型提示，以及更清晰的 User/Assistant 角色对比 (#624)。
+- 新增可选 Markdown 导出选项 `--frontmatter`（为完整会话与 `--message` 片段添加无损 YAML 转义的 frontmatter）和 `--readable-names`（生成确定性防冲突文件名 `<YYYY-MM-DD>-<slug>~<hash16>`），默认关闭并提供格式感知的冲突校验 (#625)。
+
+### 变更
+
+- 将 19 个 Provider 的路径发现与读取规则抽离至中英文 `docs/providers/README.md`，统一 `README.md` 与 `README_zh.md` 为子命令优先示例，并精简冗余 Agent 指令与废弃的站点更新标志字段 (#613, #625)。
+- 升级产品落地页与指南库：新版定位 Hero、面向开发者与 AI Agent 的双受众 Quick Start、交互式 Workbench 预览、AVIF/WebP 视觉资源、移动端适配及 SEO/转化优化，新增 Cursor、Gemini CLI、OpenCode 与 Cherry Studio 中英文导出指南及 Cursor、OpenCode 日文指南 (#605–#607, #611, #619, #620)。
+- 恢复 CI 的 Windows Cargo 缓存并接入 `mbx` 增量构建缓存；更新 Rust、Python（`ty` 1.0.0、`ruff`）、Web（`astro`、`tailwindcss`、`@playwright/test`、`sharp`）及 GitHub Actions 依赖 (#608–#610, #614–#618)。
+
 ## [1.2.13] - 2026-11-24
 
 ### 变更
@@ -1458,3 +1474,4 @@
 [1.2.11]: https://github.com/xingkaixin/agent-dump/releases/tag/v1.2.11
 [1.2.12]: https://github.com/xingkaixin/agent-dump/releases/tag/v1.2.12
 [1.2.13]: https://github.com/xingkaixin/agent-dump/releases/tag/v1.2.13
+[1.2.14]: https://github.com/xingkaixin/agent-dump/releases/tag/v1.2.14
