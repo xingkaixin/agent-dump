@@ -121,7 +121,7 @@ Supported npm native targets:
 curl -sSfL https://github.com/xingkaixin/agent-dump/releases/latest/download/install.sh | sh
 
 # Pin version or directory:
-curl -sSfL https://github.com/xingkaixin/agent-dump/releases/latest/download/install.sh | AGENT_DUMP_VERSION=1.2.13 AGENT_DUMP_INSTALL_DIR="$HOME/.local/bin" sh
+curl -sSfL https://github.com/xingkaixin/agent-dump/releases/latest/download/install.sh | AGENT_DUMP_VERSION=1.2.14 AGENT_DUMP_INSTALL_DIR="$HOME/.local/bin" sh
 ```
 
 **Homebrew** (macOS x64/arm64 and Linux x64):

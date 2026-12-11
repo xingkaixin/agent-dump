@@ -4,6 +4,22 @@
 
 ## [Unreleased]
 
+## [1.2.14] - 2026-12-11
+
+### Added
+
+- Add a built-in local stdio MCP server (`agent-dump mcp` / `--mcp`) with zero new external dependencies, exposing 5 tools (`list_sessions`, `search_sessions`, `head_session`, `read_session_page`, `get_message_context`) over line-delimited JSON-RPC 2.0 (`2024-11-05` and `2025-06-18`) returning schema v1 envelopes while keeping Provider sources read-only (#621).
+- Add structured query filters (`file:`, `model:`, `has:error`, `has:subagent`) in `--query` and `agents://` query URIs backed by SQLite search index schema v6 (`session_facets` table with automatic rebuild and in-process fallback parity), plus the `--here` shortcut (`path:.`) across query-capable commands (#622).
+- Add deterministic `collect --emit-bundle --output <DIR>` input packs that pre-slice visible `user`/`assistant` text by local activity date into `units/<YYYY-MM-DD>/...`, `INSTRUCTIONS.md`, and `manifest.json` with SHA-256 checksums, `<uri>#msg-<N>` locators, coverage gaps, and path/symlink/`0700`/`0600` safety guards; upgrade `skills/agent-dump/SKILL.md` with task-driven agent recipes (#623).
+- Upgrade the `browse` TUI reader with an interactive top Filter Strip (`.` for `--here`, `f` for `has:error`, alongside `p`/`d`/`s`), compact one-line tool summaries (`✓`/`✗`/`·`) with per-block `Enter` expand/collapse, one-key cited Markdown copy (`C` with `source: <uri>#msg-<start>-<end>` via OSC 52), width-adaptive model hints, and stronger User/Assistant role contrast (#624).
+- Add opt-in Markdown export flags `--frontmatter` (losslessly YAML-quoted frontmatter for sessions and `--message` excerpts) and `--readable-names` (deterministic collision-resistant `<YYYY-MM-DD>-<slug>~<hash16>` filenames), both off by default with format-aware conflict validation (#625).
+
+### Changed
+
+- Extract 19-provider discovery paths and reading rules into bilingual `docs/providers/README.md`, unify `README.md` and `README_zh.md` around subcommand-first examples, and prune redundant agent instructions and unused web update flags (#613, #625).
+- Upgrade the landing page and guide library with dual-audience Quick Start, interactive Workbench preview, AVIF/WebP hero/footer visuals, mobile web adaptation, and SEO/conversion improvements, adding EN/ZH export guides for Cursor, Gemini CLI, OpenCode, and Cherry Studio plus JA guides for Cursor and OpenCode (#605–#607, #611, #619, #620).
+- Restore Windows Cargo caching and add `mbx` incremental build caching in CI; update Rust, Python (`ty` 1.0.0, `ruff`), web (`astro`, `tailwindcss`, `@playwright/test`, `sharp`), and GitHub Actions dependencies (#608–#610, #614–#618).
+
 ## [1.2.13] - 2026-11-24
 
 ### Changed
@@ -1455,3 +1471,4 @@
 [1.2.11]: https://github.com/xingkaixin/agent-dump/releases/tag/v1.2.11
 [1.2.12]: https://github.com/xingkaixin/agent-dump/releases/tag/v1.2.12
 [1.2.13]: https://github.com/xingkaixin/agent-dump/releases/tag/v1.2.13
+[1.2.14]: https://github.com/xingkaixin/agent-dump/releases/tag/v1.2.14

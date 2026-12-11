@@ -197,6 +197,15 @@ export const ui: Record<Locale, UiStrings> = {
     viewFullChangelog: "View full changelog on GitHub",
     updates: [
       {
+        version: "v1.2.14",
+        date: "2026-12-11",
+        title: "Local MCP Server, Structured Filters, Input Bundles & Obsidian-Ready Exports",
+        description:
+          "Connect any MCP-compatible AI Agent directly to your local Codex, Claude Code, Cursor, and other coding history over read-only stdio with agent-dump mcp. Filter sessions by touched file, model, tool errors, or subagents using file:, model:, has:error, has:subagent, and --here. Prepare deterministic pre-sliced collect input packs with --emit-bundle, export Obsidian-friendly Markdown with --frontmatter and --readable-names, and scan faster in browse with a top Filter Strip, compact tool summaries, and one-key cited copy (C).",
+        command: "npx @agent-dump/cli@1.2.14 mcp",
+        tags: ["MCP Server", "Structured Filters", "Markdown Export"],
+      },
+      {
         version: "v1.2.13",
         date: "2026-11-24",
         title: "Faster CLI Across Every Workflow, Lighter Binary, Japanese Guides",
@@ -472,6 +481,15 @@ export const ui: Record<Locale, UiStrings> = {
     viewFullChangelog: "在 GitHub 查看完整更新日志",
     updates: [
       {
+        version: "v1.2.14",
+        date: "2026-12-11",
+        title: "内置本地 MCP 服务、结构化筛选、预切分输入包与 Obsidian 友好导出",
+        description:
+          "运行 agent-dump mcp 即可通过只读 stdio 将本地 Codex、Claude Code、Cursor 等编程会话接入任意 MCP 兼容 Agent。新增 file:、model:、has:error、has:subagent 结构化筛选与 --here 当前项目快捷过滤。用 collect --emit-bundle 生成确定性预切分输入包，用 --frontmatter 和 --readable-names 导出适配 Obsidian 的 Markdown；终端阅读器 browse 新增顶部筛选栏、单行工具摘要与 C 一键带引用复制。",
+        command: "npx @agent-dump/cli@1.2.14 mcp",
+        tags: ["MCP 服务", "结构化筛选", "Markdown 导出"],
+      },
+      {
         version: "v1.2.13",
         date: "2026-11-24",
         title: "全流程更快更省内存，原生二进制瘦身，新增日文指南",
@@ -746,6 +764,15 @@ export const ui: Record<Locale, UiStrings> = {
     updatesHeading: "最新情報",
     viewFullChangelog: "GitHubで完全な変更履歴を表示",
     updates: [
+      {
+        version: "v1.2.14",
+        date: "2026-12-11",
+        title: "ローカル MCP サーバー、構造化フィルター、入力バンドルと Obsidian 対応エクスポート",
+        description:
+          "agent-dump mcp により、Codex・Claude Code・Cursor などのローカル履歴をそのまま読み取り専用 stdio で MCP 対応 Agent に接続できます。file:・model:・has:error・has:subagent と --here でプロジェクトやエラー別に絞り込み、collect --emit-bundle で日付分割済みの入力パックを生成可能。--frontmatter と --readable-names で Obsidian 向けの Markdown を出力でき、browse リーダーにもフィルターバー、1 行ツール要約、出典付きコピー（C）を追加しました。",
+        command: "npx @agent-dump/cli@1.2.14 mcp",
+        tags: ["MCP サーバー", "構造化フィルター", "Markdown 出力"],
+      },
       {
         version: "v1.2.13",
         date: "2026-11-24",
