@@ -140,6 +140,7 @@ impl Provider for Grok {
         _diagnostics: &mut crate::providers::contract::DiagnosticSink<'_>,
     ) -> crate::Result<crate::providers::contract::Discovery> {
         file_sessions::discover(
+            "grok",
             self.files()?,
             window,
             true,

@@ -935,6 +935,7 @@ impl Provider for Codex {
     ) -> crate::Result<crate::providers::contract::Discovery> {
         self.titles = None;
         file_sessions::discover(
+            "codex",
             self.files()?,
             window,
             true,

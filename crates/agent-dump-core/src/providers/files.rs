@@ -241,6 +241,7 @@ fn probe(
 }
 
 pub fn discover<S: Send>(
+    provider: &'static str,
     files: SourceFiles,
     window: Window,
     prune_mtime: bool,
@@ -248,12 +249,31 @@ pub fn discover<S: Send>(
     parse: impl FnMut(&Path, S, Option<Timestamp>) -> crate::Result<Option<Session>>,
 ) -> crate::Result<Discovery> {
     let cache = (!files.paths.is_empty())
-        .then(DiscoveryCache::open)
+        .then(|| DiscoveryCache::open_for_paths(&files.paths))
         .flatten();
-    discover_with_cache(files, window, prune_mtime, cache, scan, parse)
+    discover_with_cache(
+        provider,
+        files,
+        window,
+        prune_mtime,
+        cache,
+        scan,
+        parse,
+    )
+}
+
+pub fn discover_uncached<S: Send>(
+    files: SourceFiles,
+    window: Window,
+    prune_mtime: bool,
+    scan: impl Fn(&Path) -> crate::Result<S> + Sync,
+    parse: impl FnMut(&Path, S, Option<Timestamp>) -> crate::Result<Option<Session>>,
+) -> crate::Result<Discovery> {
+    discover_with_cache("", files, window, prune_mtime, None, scan, parse)
 }
 
 pub fn discover_with_cache<S: Send>(
+    provider: &'static str,
     files: SourceFiles,
     window: Window,
     prune_mtime: bool,
@@ -278,7 +298,7 @@ pub fn discover_with_cache<S: Send>(
     }
 
     if let Some(cache) = cache.as_mut() {
-        let mut fingerprinter = Fingerprinter::prepare(&paths);
+        let mut fingerprinter = Fingerprinter::prepare(provider, &paths);
         let mut hits: Vec<Option<Session>> = vec![None; paths.len()];
         let mut misses: Vec<(usize, Option<CacheCandidate>)> = Vec::new();
         let read_ok = cache
@@ -287,7 +307,7 @@ pub fn discover_with_cache<S: Send>(
                     Probe::Pruned => {}
                     Probe::Candidate(cand) => {
                         if let Some(session) =
-                            reader.get(&cand.key, &cand.fingerprint)
+                            reader.get(provider, &cand.key, &cand.fingerprint)
                         {
                             if cutoff.is_none_or(|cutoff| {
                                 session.created_at >= cutoff
@@ -392,7 +412,7 @@ pub fn discover_with_cache<S: Send>(
                     },
                 )?;
                 if !pending_writes.is_empty() {
-                    cache.put_batch(&pending_writes);
+                    cache.put_batch(provider, &pending_writes);
                 }
             }
             discovery.sessions = hits.into_iter().flatten().collect();

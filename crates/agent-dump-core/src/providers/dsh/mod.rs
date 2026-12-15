@@ -175,7 +175,7 @@ impl Provider for Dsh {
         let files = self.files()?;
         let sessions = self.roots.base.clone().unwrap_or_default();
         let mut seen = HashSet::new();
-        file_sessions::discover(
+        file_sessions::discover_uncached(
             files,
             window,
             true,

@@ -795,6 +795,7 @@ impl Provider for AntigravityCli {
                 let context = StoreContext::load(&store, &files.paths)?;
                 // Native step times can be newer than a WAL database's file time.
                 file_sessions::discover(
+                    "antigravity-cli",
                     files,
                     window,
                     false,

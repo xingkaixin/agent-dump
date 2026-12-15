@@ -129,6 +129,7 @@ impl Provider for GeminiCli {
     ) -> crate::Result<Discovery> {
         let (base, files) = self.files()?;
         file_sessions::discover(
+            "gemini-cli",
             files,
             window,
             true,

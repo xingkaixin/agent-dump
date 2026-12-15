@@ -237,6 +237,7 @@ impl Provider for Droid {
     ) -> crate::Result<crate::providers::contract::Discovery> {
         self.models = None;
         file_sessions::discover(
+            "droid",
             self.files()?,
             window,
             true,
