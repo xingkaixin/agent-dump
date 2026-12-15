@@ -117,12 +117,20 @@ fn inside_selected_sources(
         }
     }
     for registration in crate::providers::registry::all() {
-        if let Ok(provider) = (registration.open)()
-            && let Ok(search_roots) = provider.search_roots()
-        {
-            for (_, root) in search_roots {
-                if root.exists() {
-                    roots.insert(root);
+        if let Ok(mut provider) = (registration.open)() {
+            if let Ok(search_roots) = provider.search_roots() {
+                for (_, root) in search_roots {
+                    if root.exists() {
+                        roots.insert(root);
+                    }
+                }
+            }
+            if let Ok(protected) = provider.protected_roots() {
+                for root in protected {
+                    let archive = root.join("archived_sessions");
+                    if archive.exists() {
+                        roots.insert(archive);
+                    }
                 }
             }
         }
@@ -1207,22 +1215,37 @@ mod tests {
         std::fs::write(&web_uri_db, "db").unwrap();
         std::fs::write(&solo_db, "db").unwrap();
 
+        let ws1 = url::Url::from_file_path(dir.path().join("ws1"))
+            .unwrap()
+            .to_string();
+        let ws2 = url::Url::from_file_path(dir.path().join("ws2"))
+            .unwrap()
+            .to_string();
+        let child_uris = serde_json::to_string(&[&ws1, &ws2]).unwrap();
+        let solo_uris = serde_json::to_string(&[&ws1]).unwrap();
         let summaries = ag_root.join("conversation_summaries.db");
         let conn = Connection::open(&summaries).unwrap();
         conn.execute_batch(
-            r#"CREATE TABLE conversation_summaries (
+            "CREATE TABLE conversation_summaries (
                 conversation_id TEXT PRIMARY KEY,
                 title TEXT,
                 workspace_uris TEXT,
                 last_modified_time TEXT,
                 parent_conversation_id TEXT
-            );
-            INSERT INTO conversation_summaries VALUES
-                ('child', 'Child', '["file:///ws1","file:///ws2"]', NULL, 'parent'),
-                ('web_uri', 'Web', '["https://example.com/ws"]', NULL, 'parent'),
-                ('solo', 'Solo', '["file:///ws1"]', NULL, 'parent');"#,
+            );",
         )
         .unwrap();
+        for (id, title, uris) in [
+            ("child", "Child", child_uris.as_str()),
+            ("web_uri", "Web", r#"["https://example.com/ws"]"#),
+            ("solo", "Solo", solo_uris.as_str()),
+        ] {
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, NULL, 'parent')",
+                params![id, title, uris],
+            )
+            .unwrap();
+        }
         drop(conn);
 
         let child_scans = AtomicUsize::new(0);
@@ -1306,17 +1329,21 @@ mod tests {
         std::fs::write(&session_file, "{}\n").unwrap();
 
         #[cfg(unix)]
-        let linked_file = {
+        let (linked_file, inside) = {
             let link_root = dir.path().join("codex-home");
             std::fs::create_dir_all(&link_root).unwrap();
             let linked_archive = link_root.join("archived_sessions");
             std::os::unix::fs::symlink(&real_archive, &linked_archive).unwrap();
-            linked_archive.join("2026/01/15/rollout-2026-01-15-abc.jsonl")
+            (
+                linked_archive.join("2026/01/15/rollout-2026-01-15-abc.jsonl"),
+                real_archive.join("agent-dump-test-never-create/cache.db"),
+            )
         };
         #[cfg(not(unix))]
-        let linked_file = session_file;
-
-        let inside = real_archive.join("agent-dump-test-never-create/cache.db");
+        let (linked_file, inside) = (
+            session_file,
+            nested.join("agent-dump-test-never-create/cache.db"),
+        );
         assert!(
             DiscoveryCache::open_checked_for_paths(&inside, &[linked_file])
                 .is_none()
