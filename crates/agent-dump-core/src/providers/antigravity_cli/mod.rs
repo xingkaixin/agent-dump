@@ -12,7 +12,7 @@ use crate::providers::sqlite::connection::{
     change_sources, connect, has_column, has_table,
 };
 use crate::session::timestamp::Timestamp;
-use crate::session::{Part, Session, SessionData, Stats};
+use crate::session::{Session, SessionData, Stats};
 use proto::Message as _;
 use rusqlite::Connection;
 use serde_json::Value;
@@ -440,6 +440,27 @@ fn read_summaries(
     Ok(summaries)
 }
 
+fn latest_cheap_time(
+    path: &Path,
+    summary: Option<&Summary>,
+) -> crate::Result<Timestamp> {
+    let mut latest = Timestamp::try_from(path.metadata()?.modified()?)?;
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    if let Ok(meta) = Path::new(&wal).metadata()
+        && let Ok(modified) = meta.modified()
+        && let Ok(wal_time) = Timestamp::try_from(modified)
+    {
+        latest = latest.max(wal_time);
+    }
+    if let Some(ms) = summary.and_then(|summary| summary.time)
+        && let Ok(summary_time) = timestamp(ms)
+    {
+        latest = latest.max(summary_time);
+    }
+    Ok(latest)
+}
+
 fn timestamp(milliseconds: i64) -> crate::Result<Timestamp> {
     Timestamp::from_microsecond(
         milliseconds
@@ -613,7 +634,7 @@ fn session(path: &Path, ctx: &StoreContext) -> crate::Result<Option<Session>> {
     } else {
         &[]
     };
-    let Some(transcript) = load(&connection, &id, fallback, match_candidates)?
+    let Some(meta) = transcript::scan(&connection, fallback, match_candidates)?
     else {
         return Ok(None);
     };
@@ -626,7 +647,7 @@ fn session(path: &Path, ctx: &StoreContext) -> crate::Result<Option<Session>> {
             &id,
             parent,
             &candidates,
-            &transcript.hits,
+            &meta.hits,
             ctx,
             &mut visited,
         )?;
@@ -640,32 +661,22 @@ fn session(path: &Path, ctx: &StoreContext) -> crate::Result<Option<Session>> {
         .filter(|summary| !summary.parent.is_empty() && summary.parent != id)
         .map(|summary| summary.agent_name.as_str())
         .filter(|name| !name.is_empty());
-    let prompt = transcript
-        .messages
-        .iter()
-        .find(|message| message.role == "user")
-        .and_then(|message| message.parts.first())
-        .and_then(Part::content);
     let title = [
-        transcript.title.as_deref(),
+        meta.title.as_deref(),
         summary.and_then(|summary| summary.title.as_deref()),
         agent_name,
-        prompt,
+        meta.prompt.as_deref(),
     ]
     .into_iter()
     .flatten()
     .find_map(crate::providers::kimi::title)
     .unwrap_or_else(|| "Untitled Session".into());
-    let times = transcript
-        .messages
-        .iter()
-        .map(|message| message.time_created);
-    let created = timestamp(times.clone().fold(fallback, i64::min))?;
-    let updated = timestamp(times.fold(fallback, i64::max))?;
+    let created = timestamp(meta.min_time)?;
+    let updated = timestamp(meta.max_time)?;
     Ok(Some(Session {
         directory,
-        model: transcript.model.unwrap_or_default(),
-        message_count: Some(transcript.messages.len()),
+        model: meta.model.unwrap_or_default(),
+        message_count: Some(meta.message_count),
         source_metadata: serde_json::json!({ "fallback_time": fallback }),
         ..Session::new(id, title, path.to_owned(), created, updated)
     }))
@@ -787,19 +798,32 @@ impl Provider for AntigravityCli {
             failures,
             ..Discovery::default()
         };
+        let since = window.days().map(Timestamp::days_ago).transpose()?;
         for store in stores {
             let result = (|| {
                 let files = file_sessions::files(&store, None, |path, _| {
                     path.extension().is_some_and(|extension| extension == "db")
                 })?;
                 let context = StoreContext::load(&store, &files.paths)?;
-                // Native step times can be newer than a WAL database's file time.
+                // Account for both WAL writes and summary timestamps when pruning.
                 file_sessions::discover(
                     "antigravity-cli",
                     files,
                     window,
                     false,
-                    |path| session(path, &context),
+                    |path| {
+                        if let Some(since) = since {
+                            let id = stem(path);
+                            if latest_cheap_time(
+                                path,
+                                context.summaries.get(&id),
+                            )? < since
+                            {
+                                return Ok(None);
+                            }
+                        }
+                        session(path, &context)
+                    },
                     |_, session, _| Ok(session),
                 )
             })();
