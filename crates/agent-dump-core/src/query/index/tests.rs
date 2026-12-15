@@ -186,9 +186,10 @@ fn every_cased_unicode_char_folds_equivalently_to_regex_in_trigram() {
     connection
         .execute_batch(
             "CREATE VIRTUAL TABLE t USING fts5(body, content='', \
-             tokenize='trigram');",
+             contentless_delete=1, detail=column, tokenize='ascii');",
         )
         .unwrap();
+    let mut scratch = TrigramScratch::default();
     let mut samples = Vec::new();
     let mut rowid = 1_i64;
     let mut insert = connection
@@ -218,10 +219,8 @@ fn every_cased_unicode_char_folds_equivalently_to_regex_in_trigram() {
         if query.find(&[&doc]).is_none() {
             continue;
         }
-        let folded_doc = fold_trigram(&doc);
-        insert
-            .execute(params![rowid, folded_doc.as_deref().unwrap_or(&doc)])
-            .unwrap();
+        let encoded = scratch.encode(&doc);
+        insert.execute(params![rowid, encoded]).unwrap();
         samples.push((rowid, c, other));
         rowid += 1;
     }
@@ -230,8 +229,9 @@ fn every_cased_unicode_char_folds_equivalently_to_regex_in_trigram() {
         .unwrap();
     for (id, c, other) in samples {
         let needle = format!("{other}{other}{other}");
-        let folded = fold_trigram(&needle);
-        let expr = fts_phrase(folded.as_deref().unwrap_or(&needle));
+        let mut tokens = Vec::new();
+        push_trigram_query_tokens(&needle, &mut tokens);
+        let expr = tokens.join(" ");
         let matched: Option<i64> = lookup
             .query_row(params![expr, id], |r| r.get(0))
             .optional()
@@ -373,7 +373,7 @@ fn bm25_ranking_is_preserved_for_i_terms_and_mixed_queries() {
 }
 
 #[test]
-fn schema_v4_and_v5_migrate_cleanly_to_v6_wal() {
+fn schema_v4_v5_and_v6_migrate_cleanly_to_v7_wal() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("index.db");
     {
@@ -415,7 +415,7 @@ fn schema_v4_and_v5_migrate_cleanly_to_v6_wal() {
         .connection
         .query_row("SELECT COUNT(*) FROM index_state", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
     assert_eq!(mode.to_lowercase(), "wal");
     assert_eq!(count, 0);
 
@@ -457,17 +457,129 @@ fn schema_v4_and_v5_migrate_cleanly_to_v6_wal() {
         )
         .unwrap();
     }
-    let upgraded = SearchIndex::at(&v5_path).unwrap();
-    let upgraded_version: i64 = upgraded
+    let upgraded_v5 = SearchIndex::at(&v5_path).unwrap();
+    let upgraded_v5_version: i64 = upgraded_v5
         .connection
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(upgraded_version, 6);
-    let facet_count: i64 = upgraded
+    assert_eq!(upgraded_v5_version, 7);
+    let facet_count: i64 = upgraded_v5
         .connection
         .query_row("SELECT COUNT(*) FROM session_facets", [], |r| r.get(0))
         .unwrap();
     assert_eq!(facet_count, 0);
+
+    // Simulate a v6 database without content_bytes and old FTS tokenizers.
+    let v6_path = directory.path().join("v6.db");
+    {
+        let conn = Connection::open(&v6_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+            CREATE TABLE index_state (
+                fts_rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+                agent TEXT NOT NULL, session_id TEXT NOT NULL,
+                source_path TEXT NOT NULL, updated_signature TEXT NOT NULL,
+                content_hash BLOB NOT NULL, indexed_at REAL NOT NULL,
+                last_seen_at REAL NOT NULL, session_updated_at REAL NOT NULL,
+                session_created_at REAL NOT NULL,
+                UNIQUE (agent, session_id));
+            CREATE TABLE session_content (
+                fts_rowid INTEGER PRIMARY KEY,
+                title TEXT NOT NULL, content TEXT NOT NULL);
+            CREATE TABLE session_facets (
+                fts_rowid INTEGER PRIMARY KEY,
+                has_error INTEGER NOT NULL, has_subagent INTEGER NOT NULL,
+                files_json TEXT NOT NULL, models_json TEXT NOT NULL);
+            CREATE TABLE index_meta (
+                key TEXT PRIMARY KEY, value REAL NOT NULL);
+            CREATE VIRTUAL TABLE sessions_fts USING fts5(
+                agent_name UNINDEXED, session_id UNINDEXED, title, content,
+                content='', contentless_delete=1,
+                tokenize='unicode61 remove_diacritics 1');
+            CREATE VIRTUAL TABLE sessions_fts_trigram USING fts5(
+                agent_name UNINDEXED, session_id UNINDEXED, title, content,
+                content='', contentless_delete=1,
+                tokenize='trigram');
+            INSERT INTO index_state VALUES
+                (1, 'codex', 'legacy6', '/tmp/a', 'sig', X'00', 1.0, 1.0, 1.0, 1.0);
+            PRAGMA user_version = 6;",
+        )
+        .unwrap();
+    }
+    let mut upgraded_v6 = SearchIndex::at(&v6_path).unwrap();
+    let upgraded_v6_version: i64 = upgraded_v6
+        .connection
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    let v6_remaining: i64 = upgraded_v6
+        .connection
+        .query_row("SELECT COUNT(*) FROM index_state", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(upgraded_v6_version, 7);
+    assert_eq!(v6_remaining, 0);
+    assert!(schema_valid(&upgraded_v6.connection).unwrap());
+    let (added_v6, failed_v6) = update(
+        &mut upgraded_v6,
+        &reader,
+        &[session(directory.path(), "s", 1)],
+    );
+    assert_eq!(added_v6, 1);
+    assert!(failed_v6.is_empty());
+    assert_eq!(search(&upgraded_v6, "migration", "s").len(), 1);
+}
+
+#[test]
+fn large_and_small_dedup_encoders_produce_identical_token_sets() {
+    let mut trigram = TrigramScratch::default();
+    let mut cjk = CjkScratch::default();
+
+    assert!(cjk.encode("pure ascii text 12345").is_empty());
+    assert!(
+        cjk.encode(&"pure ascii text 12345 ".repeat(1000))
+            .is_empty()
+    );
+
+    let unit = "Alpha İstanbul 迁移指南 修复BUG a/b:c \"quoted\" \t\n";
+    let large = unit.repeat(600);
+    assert!(large.len() >= LARGE_TEXT_THRESHOLD);
+
+    let small_tri: HashSet<String> = trigram
+        .encode_small(&large)
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    let large_tri: HashSet<String> = trigram
+        .encode_large(&large)
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(small_tri, large_tri);
+
+    // Ensure scratch bitset is cleanly cleared between calls.
+    let second_large = "unique_marker_xyz ".repeat(1100);
+    let second_tri: HashSet<String> = trigram
+        .encode(&second_large)
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    let second_expected: HashSet<String> = trigram
+        .encode_small(&second_large)
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(second_tri, second_expected);
+
+    let small_cjk: HashSet<String> = cjk
+        .encode_small(&large)
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    let large_cjk: HashSet<String> = cjk
+        .encode_large(&large)
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(small_cjk, large_cjk);
 }
 
 #[test]
