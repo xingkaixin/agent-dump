@@ -54,8 +54,10 @@ pub fn open(path: &Path) -> crate::Result<Box<dyn Read>> {
     if !compressed(path) {
         return Ok(Box::new(file));
     }
-    let decoder = ruzstd::decoding::StreamingDecoder::new(file)
-        .map_err(|error| format!("{}: {error}", path.display()))?;
+    let decoder = ruzstd::decoding::StreamingDecoder::new(
+        BufReader::with_capacity(64 * 1024, file),
+    )
+    .map_err(|error| format!("{}: {error}", path.display()))?;
     Ok(Box::new(decoder))
 }
 
@@ -67,12 +69,27 @@ pub fn scan(
     if !compressed(path) {
         return jsonl::scan(path, diagnostics, append);
     }
+    scan_lines(path, diagnostics, |line, diagnostics| {
+        if let Some(value) = object(line) {
+            append(value, diagnostics)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    })
+}
+
+/// Scans non-blank lines with skipped-record diagnostics. Returning Ok(false)
+/// records a terminated line as skipped.
+pub fn scan_lines(
+    path: &Path,
+    diagnostics: &mut DiagnosticSink<'_>,
+    mut visit: impl FnMut(&[u8], &mut DiagnosticSink<'_>) -> crate::Result<bool>,
+) -> crate::Result<()> {
     let mut skipped = Vec::new();
     let mut count = 0;
     lines(path, |number, line, terminated| {
-        if let Some(value) = object(line) {
-            append(value, diagnostics)?;
-        } else if terminated {
+        if !visit(line, diagnostics)? && terminated {
             count += 1;
             if skipped.len() < 5 {
                 skipped.push(number);

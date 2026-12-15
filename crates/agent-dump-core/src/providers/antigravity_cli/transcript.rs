@@ -427,6 +427,235 @@ pub fn read(
     Ok(transcript)
 }
 
+#[derive(Default)]
+pub struct Metadata {
+    pub message_count: usize,
+    pub title: Option<String>,
+    pub prompt: Option<String>,
+    pub model: Option<String>,
+    pub min_time: i64,
+    pub max_time: i64,
+    pub hits: WorkspaceHits,
+}
+
+struct PendingUsage {
+    time: Option<i64>,
+    model: Option<String>,
+}
+
+fn collect_pending_usage(
+    metadata: &mut proto::Metadata,
+    created: Option<i64>,
+    models: &HashMap<u64, String>,
+    seen: &mut HashSet<String>,
+    pending: &mut Vec<PendingUsage>,
+) {
+    let step_model = metadata.model.take().and_then(|model| {
+        model
+            .api_name
+            .filter(|name| !name.is_empty())
+            .or_else(|| model.name.filter(|name| !name.is_empty()))
+    });
+    for (usage, fallback_model) in metadata
+        .usage
+        .take()
+        .into_iter()
+        .map(|usage| (usage, step_model.clone()))
+        .chain(
+            std::mem::take(&mut metadata.retries)
+                .into_iter()
+                .filter_map(|retry| retry.usage)
+                .map(|usage| (usage, None)),
+        )
+    {
+        if Tokens::new(&usage).is_none() {
+            continue;
+        }
+        let ids = [
+            ("response", usage.response_id),
+            ("provider", usage.provider_message_id),
+            ("message", usage.message_id),
+        ]
+        .into_iter()
+        .filter_map(|(kind, id)| {
+            Some(format!("{kind}:{}", id.filter(|id| !id.is_empty())?))
+        });
+        if !ids.fold(true, |fresh, id| seen.insert(id) && fresh) {
+            continue;
+        }
+        pending.push(PendingUsage {
+            time: created,
+            model: match usage.model_id {
+                Some(id) => models.get(&id).cloned(),
+                None => fallback_model,
+            },
+        });
+    }
+}
+
+fn drain_pending_model(
+    pending: &mut Vec<PendingUsage>,
+    model: &mut Option<String>,
+) -> bool {
+    let had_usage = !pending.is_empty();
+    for usage in pending.drain(..) {
+        if let Some(m) = usage.model {
+            *model = Some(m);
+        }
+    }
+    had_usage
+}
+
+impl Metadata {
+    fn record_message(&mut self, time: i64) {
+        self.message_count += 1;
+        self.min_time = self.min_time.min(time);
+        self.max_time = self.max_time.max(time);
+    }
+}
+
+/// Lightweight discovery scan: skips building `Message` / `Part` values,
+/// decoding tool outputs, and running text cleaning on tool payloads.
+pub fn scan(
+    connection: &Connection,
+    fallback: i64,
+    candidates: &[String],
+) -> crate::Result<Option<Metadata>> {
+    let models = models(connection)?;
+    let sql = if has_column(connection, "steps", "error_details")? {
+        "SELECT idx, step_type, status, step_payload, error_details \
+         FROM steps ORDER BY idx"
+    } else {
+        "SELECT idx, step_type, status, step_payload, NULL \
+         FROM steps ORDER BY idx"
+    };
+    let mut statement = connection
+        .prepare(sql)
+        .map_err(|error| unsupported(&error))?;
+    let mut rows = statement.query([])?;
+    let mut meta = Metadata {
+        min_time: fallback,
+        max_time: fallback,
+        hits: WorkspaceHits::new(candidates.len()),
+        ..Metadata::default()
+    };
+    let mut has_raw_messages = false;
+    let mut unsupported = 0usize;
+    let mut seen = HashSet::new();
+    let mut pending = Vec::new();
+    while let Some(row) = rows.next()? {
+        let index: i64 = row.get(0)?;
+        let kind: i64 = row.get(1)?;
+        let _status: i64 = row.get(2)?;
+        let Some(payload) = row.get::<_, Option<Vec<u8>>>(3)? else {
+            unsupported += 1;
+            continue;
+        };
+        let step = proto::Step::decode(&payload).map_err(|error| {
+            format!("invalid Antigravity CLI step {index}: {error}")
+        })?;
+        if let Some(data) = row.get::<_, Option<Vec<u8>>>(4)? {
+            proto::ErrorDetails::decode(&data).map_err(|error| {
+                format!(
+                    "invalid Antigravity CLI error at step {index}: {error}"
+                )
+            })?;
+        }
+        let mut metadata = step.metadata.unwrap_or_default();
+        let created = native_time(metadata.created.take());
+        let time = created.unwrap_or(fallback);
+        collect_pending_usage(
+            &mut metadata,
+            created,
+            &models,
+            &mut seen,
+            &mut pending,
+        );
+        match kind {
+            23 => {
+                if let Some(title) = step
+                    .title
+                    .and_then(|title| title.text)
+                    .filter(|title| !title.is_empty())
+                {
+                    meta.title = Some(title);
+                }
+                continue;
+            }
+            14 => {
+                if let Some(user) = step.user {
+                    if !candidates.is_empty() {
+                        super::record_user_context(
+                            &user,
+                            candidates,
+                            &mut meta.hits.direct,
+                        );
+                    }
+                    if let Some(text) = user_prompt_text(user) {
+                        has_raw_messages = true;
+                        let cleaned = crate::providers::text::clean(&text);
+                        if !cleaned.is_empty() {
+                            meta.record_message(time);
+                            if meta.prompt.is_none() {
+                                meta.prompt = Some(cleaned);
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+            15 => {
+                if let Some(text) = step
+                    .assistant
+                    .and_then(|text| text.text)
+                    .filter(|text| !text.is_empty())
+                {
+                    has_raw_messages = true;
+                    let had_usage =
+                        drain_pending_model(&mut pending, &mut meta.model);
+                    if had_usage
+                        || !crate::providers::text::clean(&text).is_empty()
+                    {
+                        meta.record_message(time);
+                    }
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        if let Some(call) = metadata.call
+            && call
+                .name
+                .filter(|name| !name.is_empty())
+                .or(call.secondary_name)
+                .is_some()
+        {
+            has_raw_messages = true;
+            if !candidates.is_empty()
+                && let Some(raw_input) = call.input
+            {
+                let input = serde_json::from_str(&raw_input)
+                    .unwrap_or(Value::String(raw_input));
+                super::record_tool_input(&input, candidates, &mut meta.hits);
+            }
+            drain_pending_model(&mut pending, &mut meta.model);
+            meta.record_message(time);
+        } else {
+            unsupported += 1;
+        }
+    }
+    if let Some(first) = pending.first() {
+        has_raw_messages = true;
+        let time = first.time.unwrap_or(fallback);
+        drain_pending_model(&mut pending, &mut meta.model);
+        meta.record_message(time);
+    }
+    if !has_raw_messages && unsupported == 0 {
+        return Ok(None);
+    }
+    Ok(Some(meta))
+}
+
 pub fn workspace_hits(
     connection: &Connection,
     candidates: &[String],

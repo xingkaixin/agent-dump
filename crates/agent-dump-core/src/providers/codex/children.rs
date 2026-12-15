@@ -57,7 +57,7 @@ const fn is_lower_hex(b: u8) -> bool {
     matches!(b, b'0'..=b'9' | b'a'..=b'f')
 }
 
-fn scan_uuids(text: &str, ids: &mut HashSet<String>) {
+pub(super) fn scan_uuids(text: &str, ids: &mut HashSet<String>) {
     let bytes = text.as_bytes();
     let len = bytes.len();
     if len < 36 {

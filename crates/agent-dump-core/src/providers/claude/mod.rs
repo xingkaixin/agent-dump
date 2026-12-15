@@ -12,53 +12,248 @@ use crate::providers::title::{basename, normalize_title};
 use crate::session::timestamp::Timestamp;
 use crate::session::{Session, SessionData, parse_timestamp};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
-/// The record fields discovery reads. Content keeps only text items, so tool
-/// inputs and results are skipped without being materialized.
-#[derive(Default, serde::Deserialize)]
-#[serde(default)]
-struct Line {
-    #[serde(rename = "type")]
-    kind: Value,
-    #[serde(rename = "isMeta")]
-    is_meta: Value,
-    timestamp: Value,
-    cwd: Value,
-    version: Value,
-    #[serde(rename = "customTitle")]
-    custom_title: Value,
-    #[serde(rename = "aiTitle")]
-    ai_title: Value,
-    message: LineMessage,
-}
-
-#[derive(Default, serde::Deserialize)]
-#[serde(default)]
-struct LineMessage {
-    role: Value,
-    model: Value,
-    content: Content,
-}
-
-#[derive(serde::Deserialize)]
-struct Item {
-    text: Option<Value>,
-}
-
-/// Text of a string content, or of the content items carrying `text`.
+/// The record fields discovery reads, borrowing strings directly from the line
+/// buffer and skipping unknown or unneeded fields without building a `Value`
+/// DOM.
 #[derive(Default)]
-struct Content(Option<String>);
+struct FastLine<'a> {
+    kind: Option<Cow<'a, str>>,
+    is_meta: bool,
+    timestamp: Option<Cow<'a, str>>,
+    cwd: Option<Cow<'a, str>>,
+    version: Option<Value>,
+    custom_title: Option<Cow<'a, str>>,
+    ai_title: Option<Cow<'a, str>>,
+    message: FastMessage<'a>,
+}
 
-impl<'de> serde::Deserialize<'de> for Content {
+#[derive(Default)]
+struct FastMessage<'a> {
+    role: Option<Cow<'a, str>>,
+    model: Option<Cow<'a, str>>,
+    content: Option<Cow<'a, str>>,
+}
+
+struct KeySeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for KeySeed {
+    type Value = Cow<'de, str>;
+
     fn deserialize<D: serde::Deserializer<'de>>(
+        self,
         deserializer: D,
-    ) -> Result<Self, D::Error> {
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = Content;
+    ) -> Result<Self::Value, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Cow<'de, str>;
+
+            fn expecting(
+                &self,
+                formatter: &mut std::fmt::Formatter<'_>,
+            ) -> std::fmt::Result {
+                formatter.write_str("a string key")
+            }
+
+            fn visit_borrowed_str<E>(
+                self,
+                v: &'de str,
+            ) -> Result<Self::Value, E> {
+                Ok(Cow::Borrowed(v))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(Cow::Owned(v.to_owned()))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(Cow::Owned(v))
+            }
+        }
+        deserializer.deserialize_str(V)
+    }
+}
+
+macro_rules! ignore_other {
+    ($default:expr $(, $skip:ident)*) => {
+        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+            Ok($default)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+            Ok($default)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+            Ok($default)
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok($default)
+        }
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok($default)
+        }
+        $(ignore_other!(@extra $skip, $default);)*
+    };
+    (@extra bool, $default:expr) => {
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+            Ok($default)
+        }
+    };
+    (@extra str, $default:expr) => {
+        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+            Ok($default)
+        }
+    };
+    (@extra seq, $default:expr) => {
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok($default)
+        }
+    };
+    (@extra map, $default:expr) => {
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok($default)
+        }
+    };
+}
+
+struct OptStrSeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for OptStrSeed {
+    type Value = Option<Cow<'de, str>>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Option<Cow<'de, str>>;
+
+            fn expecting(
+                &self,
+                formatter: &mut std::fmt::Formatter<'_>,
+            ) -> std::fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+
+            fn visit_borrowed_str<E>(
+                self,
+                v: &'de str,
+            ) -> Result<Self::Value, E> {
+                Ok(Some(Cow::Borrowed(v)))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(Some(Cow::Owned(v.to_owned())))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(Some(Cow::Owned(v)))
+            }
+
+            ignore_other!(None, bool, seq, map);
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct BoolTrueSeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for BoolTrueSeed {
+    type Value = bool;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = bool;
+
+            fn expecting(
+                &self,
+                formatter: &mut std::fmt::Formatter<'_>,
+            ) -> std::fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<bool, E> {
+                Ok(v)
+            }
+
+            ignore_other!(false, str, seq, map);
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct ContentItemSeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for ContentItemSeed {
+    type Value = Option<Cow<'de, str>>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Option<Cow<'de, str>>;
+
+            fn expecting(
+                &self,
+                formatter: &mut std::fmt::Formatter<'_>,
+            ) -> std::fmt::Result {
+                formatter.write_str("a content item")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut text = None;
+                while let Some(key) = map.next_key_seed(KeySeed)? {
+                    if key.as_ref() == "text" {
+                        text = map.next_value_seed(OptStrSeed)?;
+                    } else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(text)
+            }
+
+            ignore_other!(None, bool, str, seq);
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct ContentSeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for ContentSeed {
+    type Value = Option<Cow<'de, str>>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Option<Cow<'de, str>>;
 
             fn expecting(
                 &self,
@@ -67,28 +262,112 @@ impl<'de> serde::Deserialize<'de> for Content {
                 formatter.write_str("a string or content items")
             }
 
-            fn visit_unit<E>(self) -> Result<Content, E> {
-                Ok(Content(None))
+            fn visit_borrowed_str<E>(
+                self,
+                v: &'de str,
+            ) -> Result<Self::Value, E> {
+                Ok(Some(Cow::Borrowed(v)))
             }
 
-            fn visit_str<E>(self, value: &str) -> Result<Content, E> {
-                Ok(Content(Some(value.to_owned())))
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(Some(Cow::Owned(v.to_owned())))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(Some(Cow::Owned(v)))
             }
 
             fn visit_seq<A: serde::de::SeqAccess<'de>>(
                 self,
                 mut items: A,
-            ) -> Result<Content, A::Error> {
-                let mut texts = Vec::new();
-                while let Some(item) = items.next_element::<Item>()? {
-                    if let Some(Value::String(text)) = item.text {
-                        texts.push(text);
+            ) -> Result<Self::Value, A::Error> {
+                let mut first: Option<Cow<'de, str>> = None;
+                let mut joined: Option<String> = None;
+                while let Some(item) =
+                    items.next_element_seed(ContentItemSeed)?
+                {
+                    let Some(text) = item else {
+                        continue;
+                    };
+                    if let Some(buf) = &mut joined {
+                        buf.push(' ');
+                        buf.push_str(&text);
+                    } else if let Some(prev) = first.take() {
+                        let mut buf =
+                            String::with_capacity(prev.len() + 1 + text.len());
+                        buf.push_str(&prev);
+                        buf.push(' ');
+                        buf.push_str(&text);
+                        joined = Some(buf);
+                    } else {
+                        first = Some(text);
                     }
                 }
-                Ok(Content(Some(texts.join(" "))))
+                Ok(joined.map(Cow::Owned).or(first))
             }
+
+            ignore_other!(None, bool, map);
         }
-        deserializer.deserialize_any(Visitor)
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct FastMessageSeed {
+    need_model: bool,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for FastMessageSeed {
+    type Value = FastMessage<'de>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        struct V {
+            need_model: bool,
+        }
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = FastMessage<'de>;
+
+            fn expecting(
+                &self,
+                formatter: &mut std::fmt::Formatter<'_>,
+            ) -> std::fmt::Result {
+                formatter.write_str("a message object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = FastMessage::default();
+                while let Some(key) = map.next_key_seed(KeySeed)? {
+                    match key.as_ref() {
+                        "role" => out.role = map.next_value_seed(OptStrSeed)?,
+                        "model" if self.need_model => {
+                            out.model = map.next_value_seed(OptStrSeed)?;
+                        }
+                        "content"
+                            if out
+                                .role
+                                .as_deref()
+                                .is_none_or(|role| role == "user") =>
+                        {
+                            out.content = map.next_value_seed(ContentSeed)?;
+                        }
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+
+            ignore_other!(FastMessage::default(), bool, str, seq);
+        }
+        deserializer.deserialize_any(V {
+            need_model: self.need_model,
+        })
     }
 }
 
@@ -170,56 +449,157 @@ fn children(path: &Path) -> HashMap<String, String> {
         .collect()
 }
 
-fn line(bytes: &[u8]) -> Option<Line> {
-    if let Ok(line) = serde_json::from_slice(bytes) {
-        return Some(line);
+fn is_internal_kind(kind: &str) -> bool {
+    const TARGETS: &[&[u8]] = &[
+        b"progress",
+        b"file history snapshot",
+        b"queue operation",
+        b"last prompt",
+    ];
+    let bytes = kind.trim().as_bytes();
+    TARGETS.iter().any(|target| {
+        bytes.len() == target.len()
+            && bytes.iter().zip(target.iter()).all(|(&a, &b)| {
+                let a = if matches!(a, b'_' | b'-') {
+                    b' '
+                } else {
+                    a.to_ascii_lowercase()
+                };
+                a == b
+            })
+    })
+}
+
+fn internal(line: &FastLine<'_>) -> bool {
+    line.is_meta || line.kind.as_deref().is_some_and(is_internal_kind)
+}
+
+fn parse_fast_line(
+    bytes: &[u8],
+    need_cwd: bool,
+    need_version: bool,
+    need_model: bool,
+) -> Option<FastLine<'_>> {
+    struct V {
+        need_cwd: bool,
+        need_version: bool,
+        need_model: bool,
+    }
+    impl<'de> serde::de::Visitor<'de> for V {
+        type Value = FastLine<'de>;
+
+        fn expecting(
+            &self,
+            formatter: &mut std::fmt::Formatter<'_>,
+        ) -> std::fmt::Result {
+            formatter.write_str("a JSON object")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut out = FastLine::default();
+            while let Some(key) = map.next_key_seed(KeySeed)? {
+                match key.as_ref() {
+                    "type" => out.kind = map.next_value_seed(OptStrSeed)?,
+                    "isMeta" => {
+                        out.is_meta = map.next_value_seed(BoolTrueSeed)?;
+                    }
+                    "timestamp" => {
+                        out.timestamp = map.next_value_seed(OptStrSeed)?;
+                    }
+                    "cwd" if self.need_cwd => {
+                        out.cwd = map.next_value_seed(OptStrSeed)?;
+                    }
+                    "version" if self.need_version => {
+                        let mut value: Value = map.next_value()?;
+                        crate::compat::json::normalize(&mut value);
+                        out.version = (!value.is_null()).then_some(value);
+                    }
+                    "customTitle" => {
+                        out.custom_title = map.next_value_seed(OptStrSeed)?;
+                    }
+                    "aiTitle" => {
+                        out.ai_title = map.next_value_seed(OptStrSeed)?;
+                    }
+                    "message" if !internal(&out) => {
+                        out.message = map.next_value_seed(FastMessageSeed {
+                            need_model: self.need_model,
+                        })?;
+                    }
+                    _ => {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+            }
+            Ok(out)
+        }
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let text = text.trim_start_matches([' ', '\t', '\n', '\r']);
+    if !text.starts_with('{') {
+        return None;
+    }
+    let mut de = serde_json::Deserializer::from_str(text);
+    let record = serde::Deserializer::deserialize_map(
+        &mut de,
+        V {
+            need_cwd,
+            need_version,
+            need_model,
+        },
+    )
+    .ok()?;
+    de.end().ok()?;
+    Some(record)
+}
+
+fn line(
+    bytes: &[u8],
+    need_cwd: bool,
+    need_version: bool,
+    need_model: bool,
+) -> Option<FastLine<'_>> {
+    if let Some(record) =
+        parse_fast_line(bytes, need_cwd, need_version, need_model)
+    {
+        return Some(record);
     }
     let record = crate::compat::json::from_slice(bytes)
         .ok()
         .filter(Value::is_object)?;
-    let field = |key: &str| record.get(key).cloned().unwrap_or_default();
+    let opt_str = |value: &Value| value.as_str().map(|s| Cow::Owned(s.into()));
     let message = &record["message"];
     let content = match &message["content"] {
-        Value::String(value) => Some(value.clone()),
-        Value::Array(items) => Some(
+        Value::String(value) => Some(Cow::Owned(value.clone())),
+        Value::Array(items) => Some(Cow::Owned(
             items
                 .iter()
                 .filter_map(|item| item.get("text"))
                 .map(text)
                 .collect::<Vec<_>>()
                 .join(" "),
-        ),
+        )),
         _ => None,
     };
-    Some(Line {
-        kind: field("type"),
-        is_meta: field("isMeta"),
-        timestamp: field("timestamp"),
-        cwd: field("cwd"),
-        version: field("version"),
-        custom_title: field("customTitle"),
-        ai_title: field("aiTitle"),
-        message: LineMessage {
-            role: message["role"].clone(),
-            model: message["model"].clone(),
-            content: Content(content),
+    Some(FastLine {
+        kind: opt_str(&record["type"]),
+        is_meta: record["isMeta"] == true,
+        timestamp: opt_str(&record["timestamp"]),
+        cwd: opt_str(&record["cwd"]),
+        version: record
+            .get("version")
+            .filter(|value| !value.is_null())
+            .cloned(),
+        custom_title: opt_str(&record["customTitle"]),
+        ai_title: opt_str(&record["aiTitle"]),
+        message: FastMessage {
+            role: opt_str(&message["role"]),
+            model: opt_str(&message["model"]),
+            content,
         },
     })
-}
-
-fn internal(line: &Line) -> bool {
-    line.is_meta == true
-        || matches!(
-            text(&line.kind)
-                .trim()
-                .to_lowercase()
-                .replace(['_', '-'], " ")
-                .as_str(),
-            "progress"
-                | "file history snapshot"
-                | "queue operation"
-                | "last prompt"
-        )
 }
 
 pub(super) fn title_line(value: &str) -> Option<String> {
@@ -399,8 +779,10 @@ impl Claude {
     }
 
     fn scan(path: &Path) -> crate::Result<Option<Scan>> {
-        let mut reader =
-            std::io::BufReader::new(crate::storage::source_io::open(path)?);
+        let mut reader = std::io::BufReader::with_capacity(
+            64 * 1024,
+            crate::storage::source_io::open(path)?,
+        );
         let mut line = Vec::new();
         let mut scan = Scan {
             child: child(path),
@@ -420,29 +802,38 @@ impl Claude {
                 continue;
             }
             index += 1;
-            let Some(record) = self::line(&line) else {
+            let Some(record) = self::line(
+                &line,
+                scan.cwd.is_none(),
+                scan.version.is_none(),
+                scan.model.is_empty(),
+            ) else {
                 if index == 1 {
                     return Ok(None);
                 }
                 continue;
             };
-            let timestamp = parse_timestamp(text(&record.timestamp));
+            let timestamp =
+                parse_timestamp(record.timestamp.as_deref().unwrap_or(""));
             if scan.created.is_none() {
                 scan.created = timestamp;
             }
             if internal(&record) {
                 continue;
             }
-            match text(&record.kind) {
+            match record.kind.as_deref().unwrap_or("") {
                 "custom-title" => {
-                    if let Some(value) = title_line(text(&record.custom_title))
+                    if let Some(value) =
+                        title_line(record.custom_title.as_deref().unwrap_or(""))
                     {
                         scan.custom_title = Some(value);
                     }
                     continue;
                 }
                 "ai-title" => {
-                    if let Some(value) = title_line(text(&record.ai_title)) {
+                    if let Some(value) =
+                        title_line(record.ai_title.as_deref().unwrap_or(""))
+                    {
                         scan.ai_title = Some(value);
                     }
                     continue;
@@ -453,20 +844,23 @@ impl Claude {
             if scan.cwd.is_none() {
                 scan.cwd = record
                     .cwd
-                    .as_str()
+                    .as_deref()
                     .filter(|cwd| !cwd.is_empty())
                     .map(str::to_owned);
             }
-            if scan.version.is_none() && !record.version.is_null() {
-                scan.version = Some(record.version);
+            if scan.version.is_none()
+                && let Some(version) = record.version
+            {
+                scan.version = Some(version);
             }
             let message = record.message;
             if scan.model.is_empty() {
-                scan.model = text(&message.model).trim().into();
+                scan.model =
+                    message.model.as_deref().unwrap_or("").trim().into();
             }
-            let role = text(&message.role);
+            let role = message.role.as_deref().unwrap_or("");
             let prompt = (role == "user")
-                .then(|| message.content.0.as_deref().and_then(title_line))
+                .then(|| message.content.as_deref().and_then(title_line))
                 .flatten();
             if !role.trim().is_empty() && (role != "user" || prompt.is_some()) {
                 scan.visible += 1;

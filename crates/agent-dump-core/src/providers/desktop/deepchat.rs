@@ -1,7 +1,9 @@
 use crate::compat::value::{integer, parse_json, string, text};
 use crate::providers::desktop::{Kind, has_tables, timestamp};
 use crate::providers::error::ProviderError;
-use crate::providers::sqlite::connection::{has_table, rows};
+use crate::providers::sqlite::connection::{
+    each_row, has_column, has_table, rows,
+};
 use crate::session::timestamp::Timestamp;
 use crate::session::{
     ImagePart, Message, Part, PlanPart, Session, SessionData, Stats, TextPart,
@@ -35,43 +37,74 @@ pub fn sessions(
         )
         .into());
     }
-    let mut activity = vec![
-        "SELECT MAX(m.updated_at) AS time FROM deepchat_messages m WHERE \
-        m.session_id = s.id",
-    ];
-    if has_table(connection, "deepchat_assistant_blocks")? {
-        activity.push(
-            "SELECT MAX(b.updated_at) FROM deepchat_assistant_blocks b JOIN \
-            deepchat_messages m ON m.id = b.message_id WHERE m.session_id = \
-            s.id",
+    let has_blocks = has_table(connection, "deepchat_assistant_blocks")?;
+    let has_usage = has_table(connection, "deepchat_usage_stats")?;
+    let parents = load_parents(connection)?;
+
+    let mut ctes = Vec::new();
+    let (msg_filter, blk_filter, use_filter) = if id.is_some() {
+        (
+            " WHERE session_id = ?1",
+            " WHERE m.session_id = ?1",
+            " WHERE session_id = ?1",
+        )
+    } else if cutoff.is_some() {
+        ctes.push(
+            "target AS (SELECT id FROM new_sessions WHERE is_draft = 0 AND \
+            created_at >= ?2)"
+                .to_owned(),
         );
+        (
+            " WHERE session_id IN (SELECT id FROM target)",
+            " WHERE m.session_id IN (SELECT id FROM target)",
+            " WHERE session_id IN (SELECT id FROM target)",
+        )
+    } else {
+        ("", "", "")
+    };
+    ctes.push(format!(
+        "msg_agg AS (SELECT session_id, COUNT(*) AS message_count, \
+        MAX(updated_at) AS msg_time FROM deepchat_messages{msg_filter} \
+        GROUP BY session_id)"
+    ));
+    let mut joins = String::from("JOIN msg_agg m ON m.session_id = s.id");
+    let mut activity_parts = vec!["SELECT m.msg_time AS t"];
+    if has_blocks {
+        ctes.push(format!(
+            "blk_agg AS (SELECT m.session_id, MAX(b.updated_at) AS blk_time \
+            FROM deepchat_assistant_blocks b JOIN deepchat_messages m ON m.id \
+            = b.message_id{blk_filter} GROUP BY m.session_id)"
+        ));
+        joins.push_str(" LEFT JOIN blk_agg b ON b.session_id = s.id");
+        activity_parts.push("SELECT b.blk_time");
     }
-    if has_table(connection, "deepchat_usage_stats")? {
-        activity.push(
-            "SELECT MAX(u.created_at) FROM deepchat_usage_stats u WHERE \
-            u.session_id = s.id",
-        );
+    if has_usage {
+        ctes.push(format!(
+            "use_agg AS (SELECT session_id, MAX(created_at) AS use_time FROM \
+            deepchat_usage_stats{use_filter} GROUP BY session_id)"
+        ));
+        joins.push_str(" LEFT JOIN use_agg u ON u.session_id = s.id");
+        activity_parts.push("SELECT u.use_time");
     }
-    let parents: HashMap<String, String> = rows(
-        connection,
-        "SELECT * FROM new_sessions WHERE is_draft = 0",
-        &[],
-    )?
-    .iter()
-    .map(|row| (string(&row["id"]), string(&row["parent_session_id"])))
-    .collect();
+    let activity = if activity_parts.len() == 1 {
+        "m.msg_time".to_owned()
+    } else {
+        format!(
+            "(SELECT MAX(t) FROM ({}))",
+            activity_parts.join(" UNION ALL ")
+        )
+    };
     rows(
         connection,
         &format!(
-            "SELECT s.*, d.model_id, d.provider_id, (SELECT COUNT(*) FROM \
-            deepchat_messages m WHERE m.session_id = s.id) AS message_count, \
-            (SELECT MAX(time) FROM ({})) AS activity FROM new_sessions s \
-            LEFT JOIN deepchat_sessions d ON d.id = s.id WHERE s.is_draft = \
-            0 AND (? IS NULL OR s.id = ?) AND (? IS NULL OR s.created_at >= \
-            ?) ORDER BY s.created_at DESC, s.id",
-            activity.join(" UNION ALL ")
+            "WITH {} SELECT s.*, d.model_id, d.provider_id, m.message_count, \
+            {activity} AS activity FROM new_sessions s LEFT JOIN \
+            deepchat_sessions d ON d.id = s.id {joins} WHERE s.is_draft = 0 \
+            AND (?1 IS NULL OR s.id = ?1) AND (?2 IS NULL OR s.created_at >= \
+            ?2) ORDER BY s.created_at DESC, s.id",
+            ctes.join(", ")
         ),
-        &[&id, &id, &cutoff, &cutoff],
+        &[&id, &cutoff],
     )?
     .into_iter()
     .filter(|row| {
@@ -99,6 +132,30 @@ pub fn sessions(
         Ok(session)
     })
     .collect()
+}
+
+fn load_parents(
+    connection: &Connection,
+) -> crate::Result<HashMap<String, String>> {
+    let mut parents = HashMap::new();
+    if !has_column(connection, "new_sessions", "parent_session_id")? {
+        return Ok(parents);
+    }
+    each_row(
+        connection,
+        "SELECT id, parent_session_id FROM new_sessions WHERE is_draft = 0",
+        &[],
+        |row| {
+            if !row["parent_session_id"].is_null() {
+                parents.insert(
+                    string(&row["id"]),
+                    string(&row["parent_session_id"]),
+                );
+            }
+            Ok(())
+        },
+    )?;
+    Ok(parents)
 }
 
 fn rooted(parents: &HashMap<String, String>, id: &str) -> bool {
