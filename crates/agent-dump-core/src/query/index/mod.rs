@@ -31,11 +31,21 @@ struct IndexedRow {
 struct PreparedText {
     raw: String,
     hash: [u8; 32],
-    cjk_title: Option<String>,
-    cjk_content: Option<String>,
-    trigram_title: Option<String>,
-    trigram_content: Option<String>,
+    content_bytes: i64,
+    cjk_title: String,
+    cjk_content: String,
+    trigram_title: String,
+    trigram_content: String,
     facets: SessionFacets,
+}
+
+struct CandidateRow {
+    provider: String,
+    id: String,
+    rowid: i64,
+    content_bytes: i64,
+    updated_at: f64,
+    created_at: f64,
 }
 
 enum SearchPlan {
@@ -62,9 +72,15 @@ fn now() -> f64 {
 // Derived text a batch holds until its write transaction commits. Past this,
 // saving commits is not worth keeping more large transcripts alive.
 const BATCH_BYTES: usize = 64 << 20;
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 const DAY_SECONDS: f64 = 86_400.0;
 const EXPIRY_SECONDS: f64 = 30.0 * DAY_SECONDS;
+const BASE36: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+const ASCII_TRIGRAM_SPACE: u64 = 1 << 21;
+const ASCII_TRIGRAM_WORDS: usize = (1 << 21) / 64;
+const LARGE_TEXT_THRESHOLD: usize = 16 * 1024;
+const CJK_BASE: u32 = 0x4E00;
+const CJK_BIGRAM_TAG: u32 = 1 << 30;
 
 const fn cjk(c: char) -> bool {
     matches!(c, '\u{4e00}'..='\u{9fff}')
@@ -91,51 +107,14 @@ fn first_cjk_byte(text: &str) -> Option<usize> {
     None
 }
 
-fn separate_cjk(text: &str) -> Option<String> {
-    let first = first_cjk_byte(text)?;
-    let mut output =
-        String::with_capacity(text.len() + (text.len() - first) / 3);
-    output.push_str(&text[..first]);
-    let bytes = text.as_bytes();
-    let mut prev_cjk = false;
-    let mut prev_ws = text[..first]
-        .chars()
-        .next_back()
-        .is_none_or(crate::query::text::whitespace);
-    let mut i = first;
-    while i < bytes.len() {
-        if bytes[i] < 0x80 {
-            let run_start = i;
-            if prev_cjk && !crate::query::text::whitespace(bytes[i] as char) {
-                output.push(' ');
-            }
-            while i < bytes.len() && bytes[i] < 0x80 {
-                i += 1;
-            }
-            output.push_str(&text[run_start..i]);
-            prev_cjk = false;
-            prev_ws = crate::query::text::whitespace(bytes[i - 1] as char);
-            continue;
-        }
-        let c = text[i..].chars().next().unwrap();
-        let cur_cjk = cjk(c);
-        let cur_ws = !cur_cjk && crate::query::text::whitespace(c);
-        if (prev_cjk && !cur_ws) || (cur_cjk && !prev_ws) {
-            output.push(' ');
-        }
-        output.push(c);
-        prev_cjk = cur_cjk;
-        prev_ws = cur_ws;
-        i += c.len_utf8();
-    }
-    Some(output)
-}
-
-// Collapses every Unicode simple-case-folding class (plus [iIİı]) that
-// bundled SQLite's trigram tokenizer folds apart, leaving ASCII untouched so
-// SQLite handles ASCII case folding without allocating on ASCII-only text.
+// Collapses every Unicode simple-case-folding class (plus [iIİı]) and ASCII
+// case so Rust-side trigram tokens match TextQuery regexes identically.
+#[inline]
 fn fold_trigram_char(c: char) -> char {
-    if c.is_ascii() || cjk(c) {
+    if c.is_ascii() {
+        return c.to_ascii_lowercase();
+    }
+    if cjk(c) {
         return c;
     }
     match c {
@@ -166,39 +145,311 @@ fn fold_trigram_char(c: char) -> char {
         _ => {
             let mut lower = c.to_lowercase();
             match (lower.next(), lower.next()) {
-                (Some(folded), None) => folded,
+                (Some(folded), None) => folded.to_ascii_lowercase(),
                 _ => c,
             }
         }
     }
 }
 
-fn fold_trigram(text: &str) -> Option<String> {
-    if text.is_ascii() {
-        return None;
+#[inline]
+const fn pack_trigram(c0: u32, c1: u32, c2: u32) -> u64 {
+    if (c0 | c1 | c2) < 128 {
+        ((c0 as u64) << 14) | ((c1 as u64) << 7) | (c2 as u64)
+    } else {
+        ASCII_TRIGRAM_SPACE
+            + (((c0 as u64) << 42) | ((c1 as u64) << 21) | (c2 as u64))
     }
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    let mut first = None;
-    while i < bytes.len() {
-        if bytes[i] < 0x80 {
-            i += 1;
-            continue;
-        }
-        let c = text[i..].chars().next()?;
-        if fold_trigram_char(c) != c {
-            first = Some(i);
+}
+
+#[inline]
+fn push_base36_u32(out: &mut String, mut value: u32) {
+    let mut buf = [0u8; 7];
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = BASE36[(value % 36) as usize];
+        value /= 36;
+        if value == 0 {
             break;
         }
-        i += c.len_utf8();
     }
-    let first = first?;
-    let mut output = String::with_capacity(text.len());
-    output.push_str(&text[..first]);
-    for c in text[first..].chars() {
-        output.push(fold_trigram_char(c));
+    for &b in &buf[pos..] {
+        out.push(b as char);
     }
-    Some(output)
+}
+
+#[inline]
+fn push_base36_u64(out: &mut String, mut value: u64) {
+    if let Ok(small) = u32::try_from(value) {
+        push_base36_u32(out, small);
+        return;
+    }
+    let mut buf = [0u8; 13];
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        let digit = usize::try_from(value % 36).unwrap_or(0);
+        buf[pos] = BASE36[digit];
+        value /= 36;
+        if value == 0 {
+            break;
+        }
+    }
+    for &b in &buf[pos..] {
+        out.push(b as char);
+    }
+}
+
+#[inline]
+fn next_folded_char(text: &str, index: &mut usize) -> Option<u32> {
+    let bytes = text.as_bytes();
+    if *index >= bytes.len() {
+        return None;
+    }
+    let b = bytes[*index];
+    if b < 0x80 {
+        *index += 1;
+        Some(u32::from(b.to_ascii_lowercase()))
+    } else {
+        let ch = text[*index..].chars().next()?;
+        *index += ch.len_utf8();
+        Some(u32::from(fold_trigram_char(ch)))
+    }
+}
+
+#[inline]
+fn for_each_folded_trigram(text: &str, mut visit: impl FnMut(u32, u32, u32)) {
+    let mut i = 0;
+    let Some(mut c0) = next_folded_char(text, &mut i) else {
+        return;
+    };
+    let Some(mut c1) = next_folded_char(text, &mut i) else {
+        return;
+    };
+    let bytes = text.as_bytes();
+    while i < bytes.len() {
+        let b = bytes[i];
+        let c2 = if b < 0x80 {
+            i += 1;
+            u32::from(b.to_ascii_lowercase())
+        } else {
+            let ch = text[i..].chars().next().unwrap();
+            i += ch.len_utf8();
+            u32::from(fold_trigram_char(ch))
+        };
+        visit(c0, c1, c2);
+        c0 = c1;
+        c1 = c2;
+    }
+}
+
+#[derive(Default)]
+struct TrigramScratch {
+    ascii_bits: Vec<u64>,
+    dirty_words: Vec<u16>,
+    non_ascii: HashSet<u64>,
+    small_buf: Vec<u64>,
+}
+
+impl TrigramScratch {
+    fn encode(&mut self, text: &str) -> String {
+        if text.len() < 3 {
+            return String::new();
+        }
+        if text.len() < LARGE_TEXT_THRESHOLD {
+            self.encode_small(text)
+        } else {
+            self.encode_large(text)
+        }
+    }
+
+    fn encode_small(&mut self, text: &str) -> String {
+        self.small_buf.clear();
+        for_each_folded_trigram(text, |c0, c1, c2| {
+            self.small_buf.push(pack_trigram(c0, c1, c2));
+        });
+        if self.small_buf.is_empty() {
+            return String::new();
+        }
+        self.small_buf.sort_unstable();
+        self.small_buf.dedup();
+        let mut out = String::with_capacity(self.small_buf.len() * 6);
+        for &packed in &self.small_buf {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            push_base36_u64(&mut out, packed);
+        }
+        out
+    }
+
+    fn encode_large(&mut self, text: &str) -> String {
+        if self.ascii_bits.is_empty() {
+            self.ascii_bits.resize(ASCII_TRIGRAM_WORDS, 0);
+        }
+        let ascii_bits = &mut self.ascii_bits[..ASCII_TRIGRAM_WORDS];
+        let dirty_words = &mut self.dirty_words;
+        let non_ascii = &mut self.non_ascii;
+        let mut unique_ascii = 0usize;
+        for_each_folded_trigram(text, |c0, c1, c2| {
+            if (c0 | c1 | c2) < 128 {
+                let idx = ((c0 << 14) | (c1 << 7) | c2) as usize;
+                let word = idx >> 6;
+                let bit = 1u64 << (idx & 63);
+                let slot = &mut ascii_bits[word];
+                let prev = *slot;
+                if prev & bit == 0 {
+                    if prev == 0 {
+                        dirty_words.push(u16::try_from(word).unwrap());
+                    }
+                    *slot = prev | bit;
+                    unique_ascii += 1;
+                }
+            } else {
+                non_ascii.insert(pack_trigram(c0, c1, c2));
+            }
+        });
+        if unique_ascii == 0 && non_ascii.is_empty() {
+            return String::new();
+        }
+        let mut out =
+            String::with_capacity(unique_ascii * 6 + non_ascii.len() * 12);
+        for &w in dirty_words.iter() {
+            let mut bits = ascii_bits[usize::from(w)];
+            ascii_bits[usize::from(w)] = 0;
+            let base = u32::from(w) << 6;
+            while bits != 0 {
+                let tz = bits.trailing_zeros();
+                bits &= bits - 1;
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                push_base36_u32(&mut out, base | tz);
+            }
+        }
+        dirty_words.clear();
+        if !non_ascii.is_empty() {
+            for packed in non_ascii.drain() {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                push_base36_u64(&mut out, packed);
+            }
+            if non_ascii.capacity() > 4096 {
+                non_ascii.shrink_to(1024);
+            }
+        }
+        out
+    }
+}
+
+#[inline]
+const fn pack_cjk_unigram(c: char) -> u32 {
+    (c as u32) - CJK_BASE
+}
+
+#[inline]
+const fn pack_cjk_bigram(c0: char, c1: char) -> u32 {
+    CJK_BIGRAM_TAG | (((c0 as u32) - CJK_BASE) << 15) | ((c1 as u32) - CJK_BASE)
+}
+
+#[inline]
+fn push_cjk_token(out: &mut String, packed: u32) {
+    if packed & CJK_BIGRAM_TAG != 0 {
+        out.push('b');
+        push_base36_u32(out, packed & !CJK_BIGRAM_TAG);
+    } else {
+        out.push('u');
+        push_base36_u32(out, packed);
+    }
+}
+
+#[inline]
+fn for_each_cjk_token(text: &str, mut visit: impl FnMut(u32)) {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut prev_cjk: Option<char> = None;
+    while i < bytes.len() {
+        if bytes[i] < 0x80 {
+            prev_cjk = None;
+            i += 1;
+            while i < bytes.len() && bytes[i] < 0x80 {
+                i += 1;
+            }
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+        if cjk(ch) {
+            visit(pack_cjk_unigram(ch));
+            if let Some(prev) = prev_cjk {
+                visit(pack_cjk_bigram(prev, ch));
+            }
+            prev_cjk = Some(ch);
+        } else {
+            prev_cjk = None;
+        }
+    }
+}
+
+#[derive(Default)]
+struct CjkScratch {
+    small_buf: Vec<u32>,
+    large_set: HashSet<u32>,
+}
+
+impl CjkScratch {
+    fn encode(&mut self, text: &str) -> String {
+        let Some(first) = first_cjk_byte(text) else {
+            return String::new();
+        };
+        let tail = &text[first..];
+        if tail.len() < LARGE_TEXT_THRESHOLD {
+            self.encode_small(tail)
+        } else {
+            self.encode_large(tail)
+        }
+    }
+
+    fn encode_small(&mut self, tail: &str) -> String {
+        self.small_buf.clear();
+        for_each_cjk_token(tail, |packed| self.small_buf.push(packed));
+        if self.small_buf.is_empty() {
+            return String::new();
+        }
+        self.small_buf.sort_unstable();
+        self.small_buf.dedup();
+        let mut out = String::with_capacity(self.small_buf.len() * 7);
+        for &packed in &self.small_buf {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            push_cjk_token(&mut out, packed);
+        }
+        out
+    }
+
+    fn encode_large(&mut self, tail: &str) -> String {
+        self.large_set.clear();
+        for_each_cjk_token(tail, |packed| {
+            self.large_set.insert(packed);
+        });
+        if self.large_set.is_empty() {
+            return String::new();
+        }
+        let mut out = String::with_capacity(self.large_set.len() * 7);
+        for packed in self.large_set.drain() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            push_cjk_token(&mut out, packed);
+        }
+        if self.large_set.capacity() > 4096 {
+            self.large_set.shrink_to(1024);
+        }
+        out
+    }
 }
 
 fn content_hash(title: &str, content: &str) -> [u8; 32] {
@@ -209,13 +460,37 @@ fn content_hash(title: &str, content: &str) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-fn fts_phrase(text: &str) -> String {
-    format!("\"{}\"", text.replace('"', "\"\""))
+fn push_unique(terms: &mut Vec<String>, token: String) {
+    if !terms.contains(&token) {
+        terms.push(token);
+    }
 }
 
-fn push_unique(terms: &mut Vec<String>, phrase: String) {
-    if !terms.contains(&phrase) {
-        terms.push(phrase);
+fn push_trigram_query_tokens(literal: &str, terms: &mut Vec<String>) {
+    for_each_folded_trigram(literal, |c0, c1, c2| {
+        let mut token = String::with_capacity(12);
+        push_base36_u64(&mut token, pack_trigram(c0, c1, c2));
+        push_unique(terms, token);
+    });
+}
+
+fn push_cjk_query_tokens(run: &str, terms: &mut Vec<String>) {
+    let mut chars = run.chars();
+    let Some(first) = chars.next() else {
+        return;
+    };
+    let Some(second) = chars.next() else {
+        let mut token = String::with_capacity(5);
+        push_cjk_token(&mut token, pack_cjk_unigram(first));
+        push_unique(terms, token);
+        return;
+    };
+    let mut prev = first;
+    for cur in std::iter::once(second).chain(chars) {
+        let mut token = String::with_capacity(8);
+        push_cjk_token(&mut token, pack_cjk_bigram(prev, cur));
+        push_unique(terms, token);
+        prev = cur;
     }
 }
 
@@ -248,24 +523,12 @@ fn search_plan(query: &TextQuery) -> SearchPlan {
             continue;
         }
         if literal.chars().all(cjk) {
-            let separated = separate_cjk(literal);
-            push_unique(
-                &mut cjk_terms,
-                fts_phrase(separated.as_deref().unwrap_or(literal)),
-            );
+            push_cjk_query_tokens(literal, &mut cjk_terms);
         } else if literal.chars().count() >= 3 {
-            let folded = fold_trigram(literal);
-            push_unique(
-                &mut trigram_terms,
-                fts_phrase(folded.as_deref().unwrap_or(literal)),
-            );
+            push_trigram_query_tokens(literal, &mut trigram_terms);
         } else {
             for run in cjk_runs(literal) {
-                let separated = separate_cjk(run);
-                push_unique(
-                    &mut cjk_terms,
-                    fts_phrase(separated.as_deref().unwrap_or(run)),
-                );
+                push_cjk_query_tokens(run, &mut cjk_terms);
             }
         }
     }
@@ -278,6 +541,27 @@ fn search_plan(query: &TextQuery) -> SearchPlan {
             trigram: trigram_terms.join(" "),
         },
     }
+}
+
+// SQLite FTS5 bm25() returns 0.0 when content='' is combined with
+// detail=column, so compute a scope-invariant BM25-style score from global
+// document counts, title hits, and content byte length.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "Document counts and byte lengths only scale ranking scores"
+)]
+fn candidate_score(
+    total_docs: usize,
+    matched_docs: usize,
+    content_bytes: i64,
+    title_matches: bool,
+) -> f64 {
+    let n = total_docs.max(matched_docs) as f64;
+    let df = matched_docs as f64;
+    let idf = ((n - df + 0.5) / (df + 0.5)).ln_1p();
+    let tf_weight = if title_matches { 2.0 } else { 1.0 };
+    let bytes = content_bytes.max(0) as f64;
+    -(idf * tf_weight / 0.1f64.mul_add(bytes.ln_1p(), 1.0))
 }
 
 fn table_columns(
@@ -295,6 +579,7 @@ fn schema_valid(connection: &Connection) -> crate::Result<bool> {
     let state_ok = [
         "updated_signature",
         "content_hash",
+        "content_bytes",
         "last_seen_at",
         "session_updated_at",
     ]
@@ -599,7 +884,9 @@ impl SearchIndex {
                 "    agent TEXT NOT NULL, session_id TEXT NOT NULL,\n",
                 "    source_path TEXT NOT NULL, updated_signature TEXT NOT \
                  NULL,\n",
-                "    content_hash BLOB NOT NULL, indexed_at REAL NOT NULL,\n",
+                "    content_hash BLOB NOT NULL, content_bytes INTEGER NOT \
+                 NULL,\n",
+                "    indexed_at REAL NOT NULL,\n",
                 "    last_seen_at REAL NOT NULL, session_updated_at REAL NOT \
                  NULL,\n",
                 "    session_created_at REAL NOT NULL,\n",
@@ -620,16 +907,18 @@ impl SearchIndex {
                 "CREATE VIRTUAL TABLE sessions_fts USING fts5(\n",
                 "    agent_name UNINDEXED, session_id UNINDEXED, title, \
                  content,\n",
-                "    content='', contentless_delete=1,\n",
-                "    tokenize='unicode61 remove_diacritics 1');\n",
+                "    content='', contentless_delete=1, detail=column,\n",
+                "    tokenize='ascii');\n",
                 "CREATE VIRTUAL TABLE sessions_fts_trigram USING fts5(\n",
                 "    agent_name UNINDEXED, session_id UNINDEXED, title, \
                  content,\n",
-                "    content='', contentless_delete=1,\n",
-                "    tokenize='trigram');\n",
+                "    content='', contentless_delete=1, detail=column,\n",
+                "    tokenize='ascii');\n",
+                "INSERT INTO sessions_fts(sessions_fts, rank) \
+                 VALUES('pgsz', 16384);\n",
                 "INSERT INTO sessions_fts_trigram(sessions_fts_trigram, rank) \
                  VALUES('pgsz', 16384);\n",
-                "PRAGMA user_version = 6;",
+                "PRAGMA user_version = 7;",
             ))?;
         }
         let current = now();
@@ -851,6 +1140,8 @@ impl SearchIndex {
                 let dispatch = &dispatch;
                 let estimated_bytes = &estimated_bytes;
                 scope.spawn(move || {
+                    let mut trigram_scratch = TrigramScratch::default();
+                    let mut cjk_scratch = CjkScratch::default();
                     loop {
                         let pos = next
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -874,11 +1165,20 @@ impl SearchIndex {
                                 let raw =
                                     crate::query::transcript::searchable(&data);
                                 let hash = content_hash(&session.title, &raw);
-                                let cjk_title = separate_cjk(&session.title);
-                                let cjk_content = separate_cjk(&raw);
+                                let content_bytes = i64::try_from(
+                                    session
+                                        .title
+                                        .len()
+                                        .saturating_add(raw.len()),
+                                )
+                                .unwrap_or(i64::MAX);
+                                let cjk_title =
+                                    cjk_scratch.encode(&session.title);
+                                let cjk_content = cjk_scratch.encode(&raw);
                                 let trigram_title =
-                                    fold_trigram(&session.title);
-                                let trigram_content = fold_trigram(&raw);
+                                    trigram_scratch.encode(&session.title);
+                                let trigram_content =
+                                    trigram_scratch.encode(&raw);
                                 let facets = SessionFacets::extract(
                                     groups[g].info.name,
                                     session,
@@ -887,6 +1187,7 @@ impl SearchIndex {
                                 PreparedText {
                                     raw,
                                     hash,
+                                    content_bytes,
                                     cjk_title,
                                     cjk_content,
                                     trigram_title,
@@ -896,14 +1197,10 @@ impl SearchIndex {
                             });
                         if let Ok(ref prepared) = prepared {
                             let actual = prepared.raw.len()
-                                + prepared
-                                    .cjk_content
-                                    .as_ref()
-                                    .map_or(0, String::len)
-                                + prepared
-                                    .trigram_content
-                                    .as_ref()
-                                    .map_or(0, String::len);
+                                + prepared.cjk_title.len()
+                                + prepared.cjk_content.len()
+                                + prepared.trigram_title.len()
+                                + prepared.trigram_content.len();
                             permit.grow_to(actual);
                         }
                         let reserved = permit.disarm();
@@ -931,16 +1228,17 @@ impl SearchIndex {
             )?;
             let mut update_state = conn.prepare(
                 "UPDATE index_state SET source_path = ?, \
-                 updated_signature = ?, content_hash = ?, indexed_at \
-                 = ?, last_seen_at = MAX(last_seen_at, ?), \
+                 updated_signature = ?, content_hash = ?, content_bytes = ?, \
+                 indexed_at = ?, last_seen_at = MAX(last_seen_at, ?), \
                  session_updated_at = ?, session_created_at = ? WHERE \
                  fts_rowid = ?",
             )?;
             let mut insert_state = conn.prepare(
                 "INSERT INTO index_state (agent, session_id, \
                  source_path, updated_signature, content_hash, \
-                 indexed_at, last_seen_at, session_updated_at, \
-                 session_created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 content_bytes, indexed_at, last_seen_at, \
+                 session_updated_at, session_created_at) VALUES (?, ?, ?, ?, \
+                 ?, ?, ?, ?, ?, ?)",
             )?;
             let mut insert_content = conn.prepare(
                 "INSERT INTO session_content (fts_rowid, title, \
@@ -1000,11 +1298,10 @@ impl SearchIndex {
                         return Ok(());
                     };
                     let doc_bytes = prepared.raw.len()
-                        + prepared.cjk_content.as_ref().map_or(0, String::len)
-                        + prepared
-                            .trigram_content
-                            .as_ref()
-                            .map_or(0, String::len);
+                        + prepared.cjk_title.len()
+                        + prepared.cjk_content.len()
+                        + prepared.trigram_title.len()
+                        + prepared.trigram_content.len();
                     let (rowid, changed) = if let Some(row) = latest {
                         let unchanged = row.content_hash.as_slice()
                             == prepared.hash.as_slice();
@@ -1017,6 +1314,7 @@ impl SearchIndex {
                             ),
                             signature,
                             prepared.hash.as_slice(),
+                            prepared.content_bytes,
                             observed,
                             observed,
                             session.updated_at.as_microsecond() as f64 / 1e6,
@@ -1033,6 +1331,7 @@ impl SearchIndex {
                             ),
                             signature,
                             prepared.hash.as_slice(),
+                            prepared.content_bytes,
                             observed,
                             observed,
                             session.updated_at.as_microsecond() as f64 / 1e6,
@@ -1061,27 +1360,15 @@ impl SearchIndex {
                             rowid,
                             info.name,
                             session.id,
-                            prepared
-                                .cjk_title
-                                .as_deref()
-                                .unwrap_or(&session.title),
-                            prepared
-                                .cjk_content
-                                .as_deref()
-                                .unwrap_or(&prepared.raw)
+                            prepared.cjk_title,
+                            prepared.cjk_content
                         ])?;
                         insert_trigram.execute(params![
                             rowid,
                             info.name,
                             session.id,
-                            prepared
-                                .trigram_title
-                                .as_deref()
-                                .unwrap_or(&session.title),
-                            prepared
-                                .trigram_content
-                                .as_deref()
-                                .unwrap_or(&prepared.raw)
+                            prepared.trigram_title,
+                            prepared.trigram_content
                         ])?;
                     }
                     added[g] += 1;
@@ -1240,7 +1527,7 @@ impl SearchIndex {
             return Ok(Vec::new());
         }
         let snapshot = self.connection.unchecked_transaction()?;
-        let candidates = match search_plan(query) {
+        let (candidates, matched_docs) = match search_plan(query) {
             SearchPlan::Fallback => return self.literal_search(query, keys),
             SearchPlan::Cjk(expression) => {
                 self.single_fts_candidates("sessions_fts", &expression, keys)?
@@ -1254,13 +1541,25 @@ impl SearchIndex {
                 self.mixed_fts_candidates(&cjk, &trigram, keys)?
             }
         };
+        if candidates.is_empty() {
+            snapshot.commit()?;
+            return Ok(Vec::new());
+        }
+        let total_docs = usize::try_from(
+            snapshot
+                .query_row("SELECT COUNT(*) FROM index_state", [], |r| {
+                    r.get::<_, i64>(0)
+                })?
+                .max(0),
+        )
+        .unwrap_or(usize::MAX);
         let mut text = snapshot.prepare(
             "SELECT title, content FROM session_content WHERE fts_rowid = ?",
         )?;
-        let mut results = Vec::new();
-        for (provider, id, rowid, score) in candidates {
+        let mut scored = Vec::with_capacity(candidates.len());
+        for candidate in candidates {
             let Some((title, content)) = text
-                .query_row([rowid], |r| {
+                .query_row([candidate.rowid], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
                 })
                 .optional()?
@@ -1270,16 +1569,34 @@ impl SearchIndex {
             let Some(evidence) = query.find(&[&title, &content]) else {
                 continue;
             };
-            results.push(SearchResult {
-                provider,
-                id,
-                snippet: evidence.snippet,
-                rank: -score,
-            });
+            let score = candidate_score(
+                total_docs,
+                matched_docs,
+                candidate.content_bytes,
+                evidence.title_matches,
+            );
+            scored.push((
+                score,
+                candidate.updated_at,
+                candidate.created_at,
+                SearchResult {
+                    provider: candidate.provider,
+                    id: candidate.id,
+                    snippet: evidence.snippet,
+                    rank: -score,
+                },
+            ));
         }
         drop(text);
         snapshot.commit()?;
-        Ok(results)
+        scored.sort_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| b.1.total_cmp(&a.1))
+                .then_with(|| b.2.total_cmp(&a.2))
+                .then_with(|| a.3.provider.cmp(&b.3.provider))
+                .then_with(|| a.3.id.cmp(&b.3.id))
+        });
+        Ok(scored.into_iter().map(|(_, _, _, result)| result).collect())
     }
 
     fn single_fts_candidates(
@@ -1287,24 +1604,32 @@ impl SearchIndex {
         table: &str,
         expression: &str,
         keys: &HashSet<(String, String)>,
-    ) -> crate::Result<Vec<(String, String, i64, f64)>> {
+    ) -> crate::Result<(Vec<CandidateRow>, usize)> {
         let sql = format!(
-            "SELECT s.agent, s.session_id, f.rowid, bm25({table}) FROM {table} \
-             f JOIN index_state s ON s.fts_rowid = f.rowid WHERE {table} MATCH \
-             ? ORDER BY bm25({table}), s.session_updated_at DESC, \
-             s.session_created_at DESC, s.agent, s.session_id"
+            "SELECT s.agent, s.session_id, f.rowid, s.content_bytes, \
+             s.session_updated_at, s.session_created_at \
+             FROM {table} f JOIN index_state s ON s.fts_rowid = f.rowid \
+             WHERE {table} MATCH ?"
         );
         let mut ranked = self.connection.prepare(&sql)?;
         let mut rows = ranked.query([expression])?;
         let mut out = Vec::new();
+        let mut matched_docs = 0usize;
         while let Some(r) = rows.next()? {
-            let provider: String = r.get(0)?;
-            let id: String = r.get(1)?;
-            if keys.contains(&(provider.clone(), id.clone())) {
-                out.push((provider, id, r.get(2)?, r.get(3)?));
+            matched_docs += 1;
+            let key = (r.get::<_, String>(0)?, r.get::<_, String>(1)?);
+            if keys.contains(&key) {
+                out.push(CandidateRow {
+                    provider: key.0,
+                    id: key.1,
+                    rowid: r.get(2)?,
+                    content_bytes: r.get(3)?,
+                    updated_at: r.get(4)?,
+                    created_at: r.get(5)?,
+                });
             }
         }
-        Ok(out)
+        Ok((out, matched_docs))
     }
 
     fn mixed_fts_candidates(
@@ -1312,30 +1637,36 @@ impl SearchIndex {
         cjk_expression: &str,
         trigram_expression: &str,
         keys: &HashSet<(String, String)>,
-    ) -> crate::Result<Vec<(String, String, i64, f64)>> {
+    ) -> crate::Result<(Vec<CandidateRow>, usize)> {
         let sql = "WITH cjk AS MATERIALIZED ( \
-             SELECT rowid, bm25(sessions_fts) AS score FROM sessions_fts \
-             WHERE sessions_fts MATCH ?1), \
+             SELECT rowid FROM sessions_fts WHERE sessions_fts MATCH ?1), \
              tri AS MATERIALIZED ( \
-             SELECT rowid, bm25(sessions_fts_trigram) AS score FROM \
-             sessions_fts_trigram WHERE sessions_fts_trigram MATCH ?2) \
-             SELECT s.agent, s.session_id, s.fts_rowid, cjk.score + tri.score \
-             AS score FROM cjk JOIN tri ON tri.rowid = cjk.rowid JOIN \
-             index_state s ON s.fts_rowid = cjk.rowid \
-             ORDER BY score, s.session_updated_at DESC, s.session_created_at \
-             DESC, s.agent, s.session_id";
+             SELECT rowid FROM sessions_fts_trigram \
+             WHERE sessions_fts_trigram MATCH ?2) \
+             SELECT s.agent, s.session_id, s.fts_rowid, s.content_bytes, \
+             s.session_updated_at, s.session_created_at \
+             FROM cjk JOIN tri ON tri.rowid = cjk.rowid JOIN \
+             index_state s ON s.fts_rowid = cjk.rowid";
         let mut ranked = self.connection.prepare(sql)?;
         let mut rows =
             ranked.query(params![cjk_expression, trigram_expression])?;
         let mut out = Vec::new();
+        let mut matched_docs = 0usize;
         while let Some(r) = rows.next()? {
-            let provider: String = r.get(0)?;
-            let id: String = r.get(1)?;
-            if keys.contains(&(provider.clone(), id.clone())) {
-                out.push((provider, id, r.get(2)?, r.get(3)?));
+            matched_docs += 1;
+            let key = (r.get::<_, String>(0)?, r.get::<_, String>(1)?);
+            if keys.contains(&key) {
+                out.push(CandidateRow {
+                    provider: key.0,
+                    id: key.1,
+                    rowid: r.get(2)?,
+                    content_bytes: r.get(3)?,
+                    updated_at: r.get(4)?,
+                    created_at: r.get(5)?,
+                });
             }
         }
-        Ok(out)
+        Ok((out, matched_docs))
     }
 
     fn literal_search(
