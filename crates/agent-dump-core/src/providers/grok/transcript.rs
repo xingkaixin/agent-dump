@@ -14,6 +14,8 @@ const SAFE: i64 = 9_007_199_254_740_991;
 pub struct Transcript {
     pub messages: Vec<Message>,
     pub stats: Stats,
+    pub prompt: Option<String>,
+    pub model: Option<String>,
 }
 
 struct Event<'a> {
@@ -373,6 +375,7 @@ fn tool(update: &Value, call: String, time: i64) -> Part {
 #[derive(Default)]
 struct Builder {
     messages: Vec<Message>,
+    prompt: Option<String>,
     model: Option<String>,
     mode: Option<String>,
     active: Option<usize>,
@@ -512,6 +515,11 @@ impl Builder {
         let Some(part) = part(&update["content"], event.time) else {
             return;
         };
+        if self.prompt.is_none()
+            && let Part::Text(part) = &part
+        {
+            self.prompt = title(&part.text);
+        }
         let prompt = prompt_index(&update["_meta"]["promptIndex"]);
         let index = self
             .active("user")
@@ -675,6 +683,39 @@ fn is_visible(value: &str) -> bool {
     } else {
         !value.trim().is_empty()
     }
+}
+
+/// Returns `true` if `value` contains a `<` that could form or split one of
+/// `providers::text::clean`'s stripped tags across adjacent streamed chunks.
+fn has_clean_tag_risk(value: &str) -> bool {
+    const TAGS: &[&[u8]] = &[
+        b"command-message",
+        b"command-name",
+        b"local-command-caveat",
+        b"local-command-stdout",
+        b"system-reminder",
+        b"command-args",
+    ];
+    let bytes = value.as_bytes();
+    for (idx, &byte) in bytes.iter().enumerate() {
+        if byte != b'<' {
+            continue;
+        }
+        let mut rest = &bytes[idx + 1..];
+        if rest.first() == Some(&b'/') {
+            rest = &rest[1..];
+        }
+        if rest.is_empty() {
+            return true;
+        }
+        for &tag in TAGS {
+            let prefix_len = rest.len().min(tag.len());
+            if rest[..prefix_len].eq_ignore_ascii_case(&tag[..prefix_len]) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 struct KeySeed;
@@ -1525,7 +1566,7 @@ fn push_scan_event(
     need_prompt: bool,
     prompt_at: &mut Option<usize>,
     events: &mut Vec<ScanEvent>,
-) {
+) -> bool {
     if record.xai {
         let model = match kind {
             "model_changed" => trimmed_nonempty(update.model_id.as_deref()),
@@ -1537,7 +1578,7 @@ fn push_scan_event(
         if let Some(model) = model {
             events.push(ScanEvent::Model(model));
         }
-        return;
+        return true;
     }
     match kind {
         "user_message_chunk" if !update.meta.host_turn => {
@@ -1552,6 +1593,9 @@ fn push_scan_event(
                 });
             } else {
                 let body = update.content.block_text();
+                if has_clean_tag_risk(body) {
+                    return false;
+                }
                 if is_visible(body) {
                     let prompt_text = if need_prompt && prompt_at.is_none() {
                         let found = title(body);
@@ -1570,7 +1614,11 @@ fn push_scan_event(
             }
         }
         "agent_message_chunk" | "agent_thought_chunk" => {
-            if is_visible(update.content.block_text()) {
+            let body = update.content.block_text();
+            if has_clean_tag_risk(body) {
+                return false;
+            }
+            if is_visible(body) {
                 events.push(ScanEvent::Assistant {
                     prompt_id: trimmed_nonempty(record.prompt_id.as_deref()),
                 });
@@ -1592,6 +1640,7 @@ fn push_scan_event(
         }
         _ => {}
     }
+    true
 }
 
 fn replay_scan_events(
@@ -1654,12 +1703,14 @@ fn replay_scan_events(
 }
 
 /// Lightweight discovery scan for `updates.jsonl`: streams lines without
-/// retaining `Value` DOMs or building tool/message payloads.
+/// retaining `Value` DOMs or building tool/message payloads. Returns `Ok(None)`
+/// when a streamed chunk could form a stripped tag across chunks, signaling
+/// the caller to fall back to `read`.
 pub fn scan(
     path: &Path,
     model: Option<String>,
     need_prompt: bool,
-) -> crate::Result<Metadata> {
+) -> crate::Result<Option<Metadata>> {
     use std::io::BufRead;
 
     let mut reader = std::io::BufReader::with_capacity(
@@ -1740,17 +1791,19 @@ pub fn scan(
             in_run = false;
             current = None;
         }
-        push_scan_event(
+        if !push_scan_event(
             &record,
             update,
             kind,
             need_prompt,
             &mut prompt_at,
             &mut events,
-        );
+        ) {
+            return Ok(None);
+        }
     }
 
-    Ok(replay_scan_events(events, model))
+    Ok(Some(replay_scan_events(events, model)))
 }
 
 pub fn read(
@@ -1792,5 +1845,7 @@ pub fn read(
     Ok(Transcript {
         stats: stats(&records, fallback, &messages),
         messages,
+        prompt: builder.prompt,
+        model: builder.model,
     })
 }

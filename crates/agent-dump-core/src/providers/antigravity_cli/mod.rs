@@ -440,27 +440,6 @@ fn read_summaries(
     Ok(summaries)
 }
 
-fn latest_cheap_time(
-    path: &Path,
-    summary: Option<&Summary>,
-) -> crate::Result<Timestamp> {
-    let mut latest = Timestamp::try_from(path.metadata()?.modified()?)?;
-    let mut wal = path.as_os_str().to_owned();
-    wal.push("-wal");
-    if let Ok(meta) = Path::new(&wal).metadata()
-        && let Ok(modified) = meta.modified()
-        && let Ok(wal_time) = Timestamp::try_from(modified)
-    {
-        latest = latest.max(wal_time);
-    }
-    if let Some(ms) = summary.and_then(|summary| summary.time)
-        && let Ok(summary_time) = timestamp(ms)
-    {
-        latest = latest.max(summary_time);
-    }
-    Ok(latest)
-}
-
 fn timestamp(milliseconds: i64) -> crate::Result<Timestamp> {
     Timestamp::from_microsecond(
         milliseconds
@@ -798,32 +777,19 @@ impl Provider for AntigravityCli {
             failures,
             ..Discovery::default()
         };
-        let since = window.days().map(Timestamp::days_ago).transpose()?;
         for store in stores {
             let result = (|| {
                 let files = file_sessions::files(&store, None, |path, _| {
                     path.extension().is_some_and(|extension| extension == "db")
                 })?;
                 let context = StoreContext::load(&store, &files.paths)?;
-                // Account for both WAL writes and summary timestamps when pruning.
+                // Native step times can be newer than a WAL database's file time.
                 file_sessions::discover(
                     "antigravity-cli",
                     files,
                     window,
                     false,
-                    |path| {
-                        if let Some(since) = since {
-                            let id = stem(path);
-                            if latest_cheap_time(
-                                path,
-                                context.summaries.get(&id),
-                            )? < since
-                            {
-                                return Ok(None);
-                            }
-                        }
-                        session(path, &context)
-                    },
+                    |path| session(path, &context),
                     |_, session, _| Ok(session),
                 )
             })();

@@ -1,7 +1,9 @@
 use crate::compat::value::{integer, parse_json, string, text};
 use crate::providers::desktop::{Kind, has_tables, timestamp};
 use crate::providers::error::ProviderError;
-use crate::providers::sqlite::connection::{has_column, has_table, rows};
+use crate::providers::sqlite::connection::{
+    each_row, has_column, has_table, rows,
+};
 use crate::session::timestamp::Timestamp;
 use crate::session::{
     ImagePart, Message, Part, PlanPart, Session, SessionData, Stats, TextPart,
@@ -132,22 +134,6 @@ pub fn sessions(
     .collect()
 }
 
-fn cell_string(value: rusqlite::types::ValueRef<'_>) -> crate::Result<String> {
-    Ok(match value {
-        rusqlite::types::ValueRef::Text(bytes) => {
-            std::str::from_utf8(bytes)?.to_owned()
-        }
-        rusqlite::types::ValueRef::Integer(n) => n.to_string(),
-        rusqlite::types::ValueRef::Real(n) => {
-            string(&crate::compat::json::float(n).into())
-        }
-        rusqlite::types::ValueRef::Blob(bytes) => {
-            string(&bytes.iter().copied().map(Value::from).collect())
-        }
-        rusqlite::types::ValueRef::Null => "None".into(),
-    })
-}
-
 fn load_parents(
     connection: &Connection,
 ) -> crate::Result<HashMap<String, String>> {
@@ -155,19 +141,20 @@ fn load_parents(
     if !has_column(connection, "new_sessions", "parent_session_id")? {
         return Ok(parents);
     }
-    let mut statement = connection.prepare(
+    each_row(
+        connection,
         "SELECT id, parent_session_id FROM new_sessions WHERE is_draft = 0",
+        &[],
+        |row| {
+            if !row["parent_session_id"].is_null() {
+                parents.insert(
+                    string(&row["id"]),
+                    string(&row["parent_session_id"]),
+                );
+            }
+            Ok(())
+        },
     )?;
-    let mut rows = statement.query([])?;
-    while let Some(row) = rows.next()? {
-        let parent = row.get_ref(1)?;
-        if matches!(parent, rusqlite::types::ValueRef::Null) {
-            continue;
-        }
-        let id = cell_string(row.get_ref(0)?)?;
-        let parent = cell_string(parent)?;
-        parents.insert(id, parent);
-    }
     Ok(parents)
 }
 

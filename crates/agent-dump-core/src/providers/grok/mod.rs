@@ -84,11 +84,26 @@ impl Grok {
         let summary_title = string(&summary["generated_title"])
             .or_else(|| string(&summary["session_summary"]))
             .and_then(|text| title(&text));
-        let meta = transcript::scan(
+        let meta = if let Some(meta) = transcript::scan(
             &updates,
             initial.clone(),
             summary_title.is_none(),
-        )?;
+        )? {
+            meta
+        } else {
+            let transcript = transcript::read(
+                &updates,
+                &id,
+                created_at.as_millisecond(),
+                initial.clone(),
+                &mut |_| Ok(()),
+            )?;
+            transcript::Metadata {
+                message_count: transcript.messages.len(),
+                prompt: transcript.prompt,
+                model: transcript.model,
+            }
+        };
         if meta.message_count == 0 {
             return Ok(None);
         }

@@ -523,10 +523,10 @@ pub fn scan(
 ) -> crate::Result<Option<Metadata>> {
     let models = models(connection)?;
     let sql = if has_column(connection, "steps", "error_details")? {
-        "SELECT idx, step_type, step_payload, error_details \
+        "SELECT idx, step_type, status, step_payload, error_details \
          FROM steps ORDER BY idx"
     } else {
-        "SELECT idx, step_type, step_payload, NULL \
+        "SELECT idx, step_type, status, step_payload, NULL \
          FROM steps ORDER BY idx"
     };
     let mut statement = connection
@@ -546,14 +546,15 @@ pub fn scan(
     while let Some(row) = rows.next()? {
         let index: i64 = row.get(0)?;
         let kind: i64 = row.get(1)?;
-        let Some(payload) = row.get::<_, Option<Vec<u8>>>(2)? else {
+        let _status: i64 = row.get(2)?;
+        let Some(payload) = row.get::<_, Option<Vec<u8>>>(3)? else {
             unsupported += 1;
             continue;
         };
         let step = proto::Step::decode(&payload).map_err(|error| {
             format!("invalid Antigravity CLI step {index}: {error}")
         })?;
-        if let Some(data) = row.get::<_, Option<Vec<u8>>>(3)? {
+        if let Some(data) = row.get::<_, Option<Vec<u8>>>(4)? {
             proto::ErrorDetails::decode(&data).map_err(|error| {
                 format!(
                     "invalid Antigravity CLI error at step {index}: {error}"

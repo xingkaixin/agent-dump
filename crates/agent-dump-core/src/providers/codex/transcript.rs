@@ -540,47 +540,7 @@ struct SkippedRefs {
     max_timestamp: Option<(i64, String)>,
 }
 
-const fn is_lower_hex(b: u8) -> bool {
-    matches!(b, b'0'..=b'9' | b'a'..=b'f')
-}
-
-fn scan_uuids(text: &str, ids: &mut HashSet<String>) {
-    let bytes = text.as_bytes();
-    let len = bytes.len();
-    if len < 36 {
-        return;
-    }
-    let mut pos = 8;
-    let limit = len - 27;
-    while pos < limit {
-        let Some(offset) = bytes[pos..limit].iter().position(|&b| b == b'-')
-        else {
-            break;
-        };
-        let dash = pos + offset;
-        if bytes[dash + 5] == b'-'
-            && bytes[dash + 10] == b'-'
-            && bytes[dash + 15] == b'-'
-        {
-            let start = dash - 8;
-            let end = start + 36;
-            if bytes[start..dash].iter().all(|&b| is_lower_hex(b))
-                && bytes[dash + 1..dash + 5].iter().all(|&b| is_lower_hex(b))
-                && bytes[dash + 6..dash + 10].iter().all(|&b| is_lower_hex(b))
-                && bytes[dash + 11..dash + 15].iter().all(|&b| is_lower_hex(b))
-                && bytes[dash + 16..end].iter().all(|&b| is_lower_hex(b))
-            {
-                let candidate = &text[start..end];
-                if !ids.contains(candidate) {
-                    ids.insert(candidate.to_owned());
-                }
-                pos = end + 8;
-                continue;
-            }
-        }
-        pos = dash + 1;
-    }
-}
+const MAX_SKIP_DEPTH: u8 = 128;
 
 struct KeySeed;
 
@@ -621,65 +581,113 @@ impl<'de> serde::de::DeserializeSeed<'de> for KeySeed {
     }
 }
 
-macro_rules! ignore_scalars {
-    ($default:expr $(, $skip:ident)*) => {
-        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-            Ok($default)
-        }
-        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-            Ok($default)
-        }
-        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-            Ok($default)
-        }
-        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-            Ok($default)
-        }
-        fn visit_unit<E>(self) -> Result<Self::Value, E> {
-            Ok($default)
-        }
-        fn visit_none<E>(self) -> Result<Self::Value, E> {
-            Ok($default)
-        }
-        fn visit_seq<A: serde::de::SeqAccess<'de>>(
-            self,
-            mut seq: A,
-        ) -> Result<Self::Value, A::Error> {
-            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-            Ok($default)
-        }
-        $(ignore_scalars!(@extra $skip, $default);)*
-    };
-    (@extra str, $default:expr) => {
-        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
-            Ok($default)
-        }
-    };
-    (@extra map, $default:expr) => {
-        fn visit_map<A: serde::de::MapAccess<'de>>(
-            self,
-            mut map: A,
-        ) -> Result<Self::Value, A::Error> {
-            while map
-                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
-                .is_some()
-            {}
-            Ok($default)
-        }
-    };
+/// Validates nesting depth and scans only decoded JSON string values for UUID
+/// references (matching `children::References::mentions`), without allocating
+/// a `serde_json::Value` DOM.
+struct CheckedValueSeed<'a> {
+    depth: u8,
+    uuids: &'a mut HashSet<String>,
 }
 
-struct OptStrSeed;
+impl<'de> serde::de::DeserializeSeed<'de> for CheckedValueSeed<'_> {
+    type Value = ();
 
-impl<'de> serde::de::DeserializeSeed<'de> for OptStrSeed {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<(), D::Error> {
+        struct V<'a> {
+            depth: u8,
+            uuids: &'a mut HashSet<String>,
+        }
+        impl<'de> serde::de::Visitor<'de> for V<'_> {
+            type Value = ();
+
+            fn expecting(
+                &self,
+                formatter: &mut std::fmt::Formatter<'_>,
+            ) -> std::fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+                Ok(())
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+                Ok(())
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+                Ok(())
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+                Ok(())
+            }
+            fn visit_unit<E>(self) -> Result<(), E> {
+                Ok(())
+            }
+            fn visit_none<E>(self) -> Result<(), E> {
+                Ok(())
+            }
+            fn visit_str<E>(self, v: &str) -> Result<(), E> {
+                children::scan_uuids(v, self.uuids);
+                Ok(())
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<(), A::Error> {
+                let Some(next_depth) = self.depth.checked_sub(1) else {
+                    return Err(serde::de::Error::custom("recursion limit"));
+                };
+                while seq
+                    .next_element_seed(CheckedValueSeed {
+                        depth: next_depth,
+                        uuids: self.uuids,
+                    })?
+                    .is_some()
+                {}
+                Ok(())
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<(), A::Error> {
+                let Some(next_depth) = self.depth.checked_sub(1) else {
+                    return Err(serde::de::Error::custom("recursion limit"));
+                };
+                while map.next_key_seed(KeySeed)?.is_some() {
+                    map.next_value_seed(CheckedValueSeed {
+                        depth: next_depth,
+                        uuids: self.uuids,
+                    })?;
+                }
+                Ok(())
+            }
+        }
+        deserializer.deserialize_any(V {
+            depth: self.depth,
+            uuids: self.uuids,
+        })
+    }
+}
+
+struct OptStrSeed<'a> {
+    depth: u8,
+    uuids: &'a mut HashSet<String>,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for OptStrSeed<'_> {
     type Value = Option<Cow<'de, str>>;
 
     fn deserialize<D: serde::Deserializer<'de>>(
         self,
         deserializer: D,
     ) -> Result<Self::Value, D::Error> {
-        struct V;
-        impl<'de> serde::de::Visitor<'de> for V {
+        struct V<'a> {
+            depth: u8,
+            uuids: &'a mut HashSet<String>,
+        }
+        impl<'de> serde::de::Visitor<'de> for V<'_> {
             type Value = Option<Cow<'de, str>>;
 
             fn expecting(
@@ -693,20 +701,74 @@ impl<'de> serde::de::DeserializeSeed<'de> for OptStrSeed {
                 self,
                 v: &'de str,
             ) -> Result<Self::Value, E> {
+                children::scan_uuids(v, self.uuids);
                 Ok(Some(Cow::Borrowed(v)))
             }
 
             fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                children::scan_uuids(v, self.uuids);
                 Ok(Some(Cow::Owned(v.to_owned())))
             }
 
             fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                children::scan_uuids(&v, self.uuids);
                 Ok(Some(Cow::Owned(v)))
             }
 
-            ignore_scalars!(None, map);
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let Some(next_depth) = self.depth.checked_sub(1) else {
+                    return Err(serde::de::Error::custom("recursion limit"));
+                };
+                while seq
+                    .next_element_seed(CheckedValueSeed {
+                        depth: next_depth,
+                        uuids: self.uuids,
+                    })?
+                    .is_some()
+                {}
+                Ok(None)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let Some(next_depth) = self.depth.checked_sub(1) else {
+                    return Err(serde::de::Error::custom("recursion limit"));
+                };
+                while map.next_key_seed(KeySeed)?.is_some() {
+                    map.next_value_seed(CheckedValueSeed {
+                        depth: next_depth,
+                        uuids: self.uuids,
+                    })?;
+                }
+                Ok(None)
+            }
         }
-        deserializer.deserialize_any(V)
+        deserializer.deserialize_any(V {
+            depth: self.depth,
+            uuids: self.uuids,
+        })
     }
 }
 
@@ -716,21 +778,25 @@ struct PayloadPrecheck<'de> {
     timestamp: Option<Cow<'de, str>>,
 }
 
-struct PayloadPrecheckSeed {
+struct PayloadPrecheckSeed<'a> {
     abort_on_token_count: bool,
+    depth: u8,
+    uuids: &'a mut HashSet<String>,
 }
 
-impl<'de> serde::de::DeserializeSeed<'de> for PayloadPrecheckSeed {
+impl<'de> serde::de::DeserializeSeed<'de> for PayloadPrecheckSeed<'_> {
     type Value = PayloadPrecheck<'de>;
 
     fn deserialize<D: serde::Deserializer<'de>>(
         self,
         deserializer: D,
     ) -> Result<Self::Value, D::Error> {
-        struct V {
+        struct V<'a> {
             abort_on_token_count: bool,
+            depth: u8,
+            uuids: &'a mut HashSet<String>,
         }
-        impl<'de> serde::de::Visitor<'de> for V {
+        impl<'de> serde::de::Visitor<'de> for V<'_> {
             type Value = PayloadPrecheck<'de>;
 
             fn expecting(
@@ -744,6 +810,9 @@ impl<'de> serde::de::DeserializeSeed<'de> for PayloadPrecheckSeed {
                 self,
                 mut map: A,
             ) -> Result<Self::Value, A::Error> {
+                let Some(next_depth) = self.depth.checked_sub(1) else {
+                    return Err(serde::de::Error::custom("recursion limit"));
+                };
                 let mut seen_type = false;
                 let mut out = PayloadPrecheck::default();
                 while let Some(key) = map.next_key_seed(KeySeed)? {
@@ -756,7 +825,10 @@ impl<'de> serde::de::DeserializeSeed<'de> for PayloadPrecheckSeed {
                             }
                             seen_type = true;
                             if let Some(kind) =
-                                map.next_value_seed(OptStrSeed)?
+                                map.next_value_seed(OptStrSeed {
+                                    depth: next_depth,
+                                    uuids: self.uuids,
+                                })?
                                 && kind.as_ref() == "token_count"
                             {
                                 if self.abort_on_token_count {
@@ -768,34 +840,83 @@ impl<'de> serde::de::DeserializeSeed<'de> for PayloadPrecheckSeed {
                             }
                         }
                         "timestamp" => {
-                            out.timestamp = map.next_value_seed(OptStrSeed)?;
+                            out.timestamp =
+                                map.next_value_seed(OptStrSeed {
+                                    depth: next_depth,
+                                    uuids: self.uuids,
+                                })?;
                         }
                         _ => {
-                            map.next_value::<serde::de::IgnoredAny>()?;
+                            map.next_value_seed(CheckedValueSeed {
+                                depth: next_depth,
+                                uuids: self.uuids,
+                            })?;
                         }
                     }
                 }
                 Ok(out)
             }
 
-            ignore_scalars!(PayloadPrecheck::default(), str);
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(PayloadPrecheck::default())
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(PayloadPrecheck::default())
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(PayloadPrecheck::default())
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(PayloadPrecheck::default())
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(PayloadPrecheck::default())
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(PayloadPrecheck::default())
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                children::scan_uuids(v, self.uuids);
+                Ok(PayloadPrecheck::default())
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let Some(next_depth) = self.depth.checked_sub(1) else {
+                    return Err(serde::de::Error::custom("recursion limit"));
+                };
+                while seq
+                    .next_element_seed(CheckedValueSeed {
+                        depth: next_depth,
+                        uuids: self.uuids,
+                    })?
+                    .is_some()
+                {}
+                Ok(PayloadPrecheck::default())
+            }
         }
         deserializer.deserialize_any(V {
             abort_on_token_count: self.abort_on_token_count,
+            depth: self.depth,
+            uuids: self.uuids,
         })
     }
 }
 
 /// Validates a line as a standard JSON object without building a `Value` DOM.
 /// Returns `true` only when `Decoder::record` is guaranteed to ignore it,
-/// recording any referenced UUIDs and latest timestamp for `children::References`.
+/// recording any referenced UUIDs (from string values only) and latest
+/// timestamp for `children::References`.
 fn skip_ignored_record(line: &[u8], refs: &mut SkippedRefs) -> bool {
-    struct Top;
+    struct Top<'a> {
+        uuids: &'a mut HashSet<String>,
+    }
     struct ResultObj<'de> {
         top_ts: Option<Cow<'de, str>>,
         payload_ts: Option<Cow<'de, str>>,
     }
-    impl<'de> serde::de::Visitor<'de> for Top {
+    impl<'de> serde::de::Visitor<'de> for Top<'_> {
         type Value = ResultObj<'de>;
 
         fn expecting(
@@ -809,6 +930,7 @@ fn skip_ignored_record(line: &[u8], refs: &mut SkippedRefs) -> bool {
             self,
             mut map: A,
         ) -> Result<Self::Value, A::Error> {
+            let next_depth = MAX_SKIP_DEPTH - 1;
             let mut seen_type = false;
             let mut seen_payload = false;
             let mut is_event_msg = false;
@@ -822,7 +944,10 @@ fn skip_ignored_record(line: &[u8], refs: &mut SkippedRefs) -> bool {
                             return Err(serde::de::Error::custom("duplicate"));
                         }
                         seen_type = true;
-                        if let Some(kind) = map.next_value_seed(OptStrSeed)? {
+                        if let Some(kind) = map.next_value_seed(OptStrSeed {
+                            depth: next_depth,
+                            uuids: self.uuids,
+                        })? {
                             match kind.as_ref() {
                                 "session_meta" | "turn_context"
                                 | "token_usage_record" | "compacted"
@@ -844,7 +969,10 @@ fn skip_ignored_record(line: &[u8], refs: &mut SkippedRefs) -> bool {
                         }
                     }
                     "timestamp" => {
-                        top_ts = map.next_value_seed(OptStrSeed)?;
+                        top_ts = map.next_value_seed(OptStrSeed {
+                            depth: next_depth,
+                            uuids: self.uuids,
+                        })?;
                     }
                     "payload" => {
                         if seen_payload {
@@ -854,12 +982,17 @@ fn skip_ignored_record(line: &[u8], refs: &mut SkippedRefs) -> bool {
                         let payload =
                             map.next_value_seed(PayloadPrecheckSeed {
                                 abort_on_token_count: is_event_msg,
+                                depth: next_depth,
+                                uuids: self.uuids,
                             })?;
                         payload_token_count = payload.is_token_count;
                         payload_ts = payload.timestamp;
                     }
                     _ => {
-                        map.next_value::<serde::de::IgnoredAny>()?;
+                        map.next_value_seed(CheckedValueSeed {
+                            depth: next_depth,
+                            uuids: self.uuids,
+                        })?;
                     }
                 }
             }
@@ -880,23 +1013,28 @@ fn skip_ignored_record(line: &[u8], refs: &mut SkippedRefs) -> bool {
     if !trimmed.starts_with(b"{") {
         return false;
     }
-    // Parse incrementally from bytes so consumed records (e.g. large
-    // response_item lines) abort on "type" without scanning the full slice.
+    // Fall back to rollout::object when \u escapes are present so lone
+    // UTF-16 surrogates and Unicode-escaped UUIDs follow the exact DOM path.
+    if trimmed.windows(2).any(|pair| pair == b"\\u") {
+        return false;
+    }
+    let mut local_uuids = HashSet::new();
     let mut deserializer = serde_json::Deserializer::from_slice(trimmed);
-    let Ok(result) =
-        serde::Deserializer::deserialize_map(&mut deserializer, Top)
-    else {
+    let Ok(result) = serde::Deserializer::deserialize_map(
+        &mut deserializer,
+        Top {
+            uuids: &mut local_uuids,
+        },
+    ) else {
         return false;
     };
     if deserializer.end().is_err() {
         return false;
     }
-    // IgnoredAny skips string bytes without checking UTF-8; verify UTF-8 on
-    // skipped lines to match compat::json::from_slice diagnostics.
-    let Ok(text) = std::str::from_utf8(trimmed) else {
+    if std::str::from_utf8(trimmed).is_err() {
         return false;
-    };
-    scan_uuids(text, &mut refs.uuids);
+    }
+    refs.uuids.extend(local_uuids);
     let ts = [result.top_ts, result.payload_ts]
         .into_iter()
         .flatten()
