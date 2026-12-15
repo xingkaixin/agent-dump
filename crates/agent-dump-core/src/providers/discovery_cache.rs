@@ -242,9 +242,8 @@ impl DiscoveryCache {
 
     fn open_connection(path: &Path) -> rusqlite::Result<Self> {
         if let Some(parent) = path.parent() {
-            if std::fs::create_dir_all(parent).is_err() {
-                return Err(rusqlite::Error::InvalidPath(parent.to_owned()));
-            }
+            std::fs::create_dir_all(parent)
+                .map_err(|_| rusqlite::Error::InvalidPath(parent.to_owned()))?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
