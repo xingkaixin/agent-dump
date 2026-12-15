@@ -14,8 +14,6 @@ const SAFE: i64 = 9_007_199_254_740_991;
 pub struct Transcript {
     pub messages: Vec<Message>,
     pub stats: Stats,
-    pub prompt: Option<String>,
-    pub model: Option<String>,
 }
 
 struct Event<'a> {
@@ -375,7 +373,6 @@ fn tool(update: &Value, call: String, time: i64) -> Part {
 #[derive(Default)]
 struct Builder {
     messages: Vec<Message>,
-    prompt: Option<String>,
     model: Option<String>,
     mode: Option<String>,
     active: Option<usize>,
@@ -515,11 +512,6 @@ impl Builder {
         let Some(part) = part(&update["content"], event.time) else {
             return;
         };
-        if self.prompt.is_none()
-            && let Part::Text(part) = &part
-        {
-            self.prompt = title(&part.text);
-        }
         let prompt = prompt_index(&update["_meta"]["promptIndex"]);
         let index = self
             .active("user")
@@ -671,6 +663,1096 @@ fn stats(records: &[Value], fallback: i64, messages: &[Message]) -> Stats {
     stats
 }
 
+pub struct Metadata {
+    pub message_count: usize,
+    pub prompt: Option<String>,
+    pub model: Option<String>,
+}
+
+fn is_visible(value: &str) -> bool {
+    if value.contains('<') {
+        !crate::providers::text::clean(value).is_empty()
+    } else {
+        !value.trim().is_empty()
+    }
+}
+
+struct KeySeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for KeySeed {
+    type Value = std::borrow::Cow<'de, str>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = std::borrow::Cow<'de, str>;
+
+            fn expecting(
+                &self,
+                formatter: &mut std::fmt::Formatter<'_>,
+            ) -> std::fmt::Result {
+                formatter.write_str("a string key")
+            }
+
+            fn visit_borrowed_str<E>(
+                self,
+                v: &'de str,
+            ) -> Result<Self::Value, E> {
+                Ok(std::borrow::Cow::Borrowed(v))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(std::borrow::Cow::Owned(v.to_owned()))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(std::borrow::Cow::Owned(v))
+            }
+        }
+        deserializer.deserialize_str(V)
+    }
+}
+
+macro_rules! ignore_other {
+    ($default:expr $(, $skip:ident)*) => {
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+            Ok($default)
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok($default)
+        }
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok($default)
+        }
+        $(ignore_other!(@extra $skip, $default);)*
+    };
+    (@extra int, $default:expr) => {
+        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+            Ok($default)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+            Ok($default)
+        }
+    };
+    (@extra bool, $default:expr) => {
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+            Ok($default)
+        }
+    };
+    (@extra str, $default:expr) => {
+        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+            Ok($default)
+        }
+    };
+    (@extra seq, $default:expr) => {
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok($default)
+        }
+    };
+    (@extra map, $default:expr) => {
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok($default)
+        }
+    };
+}
+
+struct OptStrSeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for OptStrSeed {
+    type Value = Option<std::borrow::Cow<'de, str>>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Option<std::borrow::Cow<'de, str>>;
+
+            fn expecting(
+                &self,
+                formatter: &mut std::fmt::Formatter<'_>,
+            ) -> std::fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+
+            fn visit_borrowed_str<E>(
+                self,
+                v: &'de str,
+            ) -> Result<Self::Value, E> {
+                Ok(Some(std::borrow::Cow::Borrowed(v)))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(Some(std::borrow::Cow::Owned(v.to_owned())))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(Some(std::borrow::Cow::Owned(v)))
+            }
+
+            ignore_other!(None, int, bool, seq, map);
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct NonEmptyStrBoolSeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for NonEmptyStrBoolSeed {
+    type Value = bool;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = bool;
+
+            fn expecting(
+                &self,
+                formatter: &mut std::fmt::Formatter<'_>,
+            ) -> std::fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<bool, E> {
+                Ok(!v.is_empty())
+            }
+
+            ignore_other!(false, int, bool, seq, map);
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct BoolTrueSeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for BoolTrueSeed {
+    type Value = bool;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = bool;
+
+            fn expecting(
+                &self,
+                formatter: &mut std::fmt::Formatter<'_>,
+            ) -> std::fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<bool, E> {
+                Ok(v)
+            }
+
+            ignore_other!(false, int, str, seq, map);
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct OptI64Seed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for OptI64Seed {
+    type Value = Option<i64>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Option<i64>;
+
+            fn expecting(
+                &self,
+                formatter: &mut std::fmt::Formatter<'_>,
+            ) -> std::fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(Some(v))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(i64::try_from(v).ok())
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut parsed = None;
+                let mut entries = 0usize;
+                while let Some(key) = map.next_key_seed(KeySeed)? {
+                    entries += 1;
+                    if entries == 1
+                        && key.as_ref() == "$serde_json::private::Number"
+                    {
+                        if let Some(raw) = map.next_value_seed(OptStrSeed)? {
+                            parsed = raw.parse::<i64>().ok();
+                        }
+                    } else {
+                        parsed = None;
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(parsed)
+            }
+
+            ignore_other!(None, bool, str, seq);
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct OptU64Seed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for OptU64Seed {
+    type Value = Option<u64>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Option<u64>;
+
+            fn expecting(
+                &self,
+                formatter: &mut std::fmt::Formatter<'_>,
+            ) -> std::fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(Some(v))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(u64::try_from(v).ok())
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut parsed = None;
+                let mut entries = 0usize;
+                while let Some(key) = map.next_key_seed(KeySeed)? {
+                    entries += 1;
+                    if entries == 1
+                        && key.as_ref() == "$serde_json::private::Number"
+                    {
+                        if let Some(raw) = map.next_value_seed(OptStrSeed)? {
+                            parsed = raw.parse::<u64>().ok();
+                        }
+                    } else {
+                        parsed = None;
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(parsed)
+            }
+
+            ignore_other!(None, bool, str, seq);
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Default)]
+struct ScanContent<'a> {
+    kind: Option<std::borrow::Cow<'a, str>>,
+    text: Option<std::borrow::Cow<'a, str>>,
+    resource_text: Option<std::borrow::Cow<'a, str>>,
+    has_url: bool,
+    has_mime: bool,
+    has_data: bool,
+}
+
+impl ScanContent<'_> {
+    fn block_text(&self) -> &str {
+        if self.kind.as_deref() == Some("text") {
+            self.text.as_deref().unwrap_or("")
+        } else {
+            self.resource_text.as_deref().unwrap_or("")
+        }
+    }
+
+    fn is_image(&self) -> bool {
+        self.kind.as_deref() == Some("image")
+            && ((self.has_data && self.has_mime) || self.has_url)
+    }
+}
+
+struct FieldStrSeed(&'static str);
+
+impl<'de> serde::de::DeserializeSeed<'de> for FieldStrSeed {
+    type Value = Option<std::borrow::Cow<'de, str>>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        struct V(&'static str);
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Option<std::borrow::Cow<'de, str>>;
+
+            fn expecting(
+                &self,
+                formatter: &mut std::fmt::Formatter<'_>,
+            ) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut value = None;
+                while let Some(key) = map.next_key_seed(KeySeed)? {
+                    if key.as_ref() == self.0 {
+                        value = map.next_value_seed(OptStrSeed)?;
+                    } else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(value)
+            }
+
+            ignore_other!(None, int, bool, str, seq);
+        }
+        deserializer.deserialize_any(V(self.0))
+    }
+}
+
+struct ScanContentSeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for ScanContentSeed {
+    type Value = ScanContent<'de>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = ScanContent<'de>;
+
+            fn expecting(
+                &self,
+                formatter: &mut std::fmt::Formatter<'_>,
+            ) -> std::fmt::Result {
+                formatter.write_str("a content object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = ScanContent::default();
+                while let Some(key) = map.next_key_seed(KeySeed)? {
+                    match key.as_ref() {
+                        "type" => out.kind = map.next_value_seed(OptStrSeed)?,
+                        "text" => out.text = map.next_value_seed(OptStrSeed)?,
+                        "resource" => {
+                            out.resource_text =
+                                map.next_value_seed(FieldStrSeed("text"))?;
+                        }
+                        "uri" | "url" => {
+                            out.has_url |=
+                                map.next_value_seed(NonEmptyStrBoolSeed)?;
+                        }
+                        "mimeType" | "mime_type" => {
+                            out.has_mime |=
+                                map.next_value_seed(NonEmptyStrBoolSeed)?;
+                        }
+                        "data" => {
+                            out.has_data =
+                                map.next_value_seed(NonEmptyStrBoolSeed)?;
+                        }
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+
+            ignore_other!(ScanContent::default(), int, bool, str, seq);
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct PlanEntriesSeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for PlanEntriesSeed {
+    type Value = bool;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = bool;
+
+            fn expecting(
+                &self,
+                formatter: &mut std::fmt::Formatter<'_>,
+            ) -> std::fmt::Result {
+                formatter.write_str("plan entries")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<bool, A::Error> {
+                let mut any = false;
+                while let Some(content) =
+                    seq.next_element_seed(FieldStrSeed("content"))?
+                {
+                    any |= content.is_some_and(|s| is_visible(&s));
+                }
+                Ok(any)
+            }
+
+            ignore_other!(false, int, bool, str, map);
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Default)]
+struct ScanUpdateMeta {
+    host_turn: bool,
+    prompt_index: Option<i64>,
+}
+
+struct ScanUpdateMetaSeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for ScanUpdateMetaSeed {
+    type Value = ScanUpdateMeta;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = ScanUpdateMeta;
+
+            fn expecting(
+                &self,
+                formatter: &mut std::fmt::Formatter<'_>,
+            ) -> std::fmt::Result {
+                formatter.write_str("update metadata")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = ScanUpdateMeta::default();
+                while let Some(key) = map.next_key_seed(KeySeed)? {
+                    match key.as_ref() {
+                        "hostTurn" => {
+                            out.host_turn =
+                                map.next_value_seed(BoolTrueSeed)?;
+                        }
+                        "promptIndex" => {
+                            out.prompt_index =
+                                map.next_value_seed(OptI64Seed)?;
+                        }
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+
+            ignore_other!(ScanUpdateMeta::default(), int, bool, str, seq);
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Default)]
+struct ScanUpdate<'a> {
+    kind: Option<std::borrow::Cow<'a, str>>,
+    target_prompt_index: Option<u64>,
+    model_id: Option<std::borrow::Cow<'a, str>>,
+    new_model_id: Option<std::borrow::Cow<'a, str>>,
+    tool_call_id: Option<std::borrow::Cow<'a, str>>,
+    meta: ScanUpdateMeta,
+    content: ScanContent<'a>,
+    has_plan_entries: bool,
+}
+
+struct ScanUpdateSeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for ScanUpdateSeed {
+    type Value = Option<ScanUpdate<'de>>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Option<ScanUpdate<'de>>;
+
+            fn expecting(
+                &self,
+                formatter: &mut std::fmt::Formatter<'_>,
+            ) -> std::fmt::Result {
+                formatter.write_str("an update object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = ScanUpdate::default();
+                let mut is_number = false;
+                let mut entries = 0usize;
+                while let Some(key) = map.next_key_seed(KeySeed)? {
+                    entries += 1;
+                    if entries == 1
+                        && key.as_ref() == "$serde_json::private::Number"
+                    {
+                        is_number = true;
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                        continue;
+                    }
+                    is_number = false;
+                    match key.as_ref() {
+                        "sessionUpdate" => {
+                            out.kind = map.next_value_seed(OptStrSeed)?;
+                        }
+                        "target_prompt_index" => {
+                            out.target_prompt_index =
+                                map.next_value_seed(OptU64Seed)?;
+                        }
+                        "model_id" => {
+                            out.model_id = map.next_value_seed(OptStrSeed)?;
+                        }
+                        "new_model_id" => {
+                            out.new_model_id =
+                                map.next_value_seed(OptStrSeed)?;
+                        }
+                        "toolCallId" => {
+                            out.tool_call_id =
+                                map.next_value_seed(OptStrSeed)?;
+                        }
+                        "_meta" => {
+                            out.meta =
+                                map.next_value_seed(ScanUpdateMetaSeed)?;
+                        }
+                        "content"
+                            if out.kind.as_deref().is_none_or(|k| {
+                                matches!(
+                                    k,
+                                    "user_message_chunk"
+                                        | "agent_message_chunk"
+                                        | "agent_thought_chunk"
+                                )
+                            }) =>
+                        {
+                            out.content =
+                                map.next_value_seed(ScanContentSeed)?;
+                        }
+                        "entries"
+                            if out
+                                .kind
+                                .as_deref()
+                                .is_none_or(|k| k == "plan") =>
+                        {
+                            out.has_plan_entries =
+                                map.next_value_seed(PlanEntriesSeed)?;
+                        }
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok((!is_number).then_some(out))
+            }
+
+            ignore_other!(None, int, bool, str, seq);
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Default)]
+struct ScanParams<'a> {
+    prompt_id: Option<std::borrow::Cow<'a, str>>,
+    update: Option<ScanUpdate<'a>>,
+}
+
+struct ScanParamsSeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for ScanParamsSeed {
+    type Value = Option<ScanParams<'de>>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Option<ScanParams<'de>>;
+
+            fn expecting(
+                &self,
+                formatter: &mut std::fmt::Formatter<'_>,
+            ) -> std::fmt::Result {
+                formatter.write_str("a params object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = ScanParams::default();
+                let mut is_number = false;
+                let mut entries = 0usize;
+                while let Some(key) = map.next_key_seed(KeySeed)? {
+                    entries += 1;
+                    if entries == 1
+                        && key.as_ref() == "$serde_json::private::Number"
+                    {
+                        is_number = true;
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                        continue;
+                    }
+                    is_number = false;
+                    match key.as_ref() {
+                        "_meta" => {
+                            out.prompt_id =
+                                map.next_value_seed(FieldStrSeed("promptId"))?;
+                        }
+                        "update" => {
+                            out.update = map.next_value_seed(ScanUpdateSeed)?;
+                        }
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok((!is_number).then_some(out))
+            }
+
+            ignore_other!(None, int, bool, str, seq);
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct ScanRecord<'a> {
+    xai: bool,
+    prompt_id: Option<std::borrow::Cow<'a, str>>,
+    update: Option<ScanUpdate<'a>>,
+}
+
+fn parse_scan_record(bytes: &[u8]) -> Option<ScanRecord<'_>> {
+    struct V;
+    impl<'de> serde::de::Visitor<'de> for V {
+        type Value = ScanRecord<'de>;
+
+        fn expecting(
+            &self,
+            formatter: &mut std::fmt::Formatter<'_>,
+        ) -> std::fmt::Result {
+            formatter.write_str("a JSON object")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut xai = false;
+            let mut params: Option<ScanParams<'de>> = None;
+            let mut top_prompt_id = None;
+            let mut top_update = None;
+            while let Some(key) = map.next_key_seed(KeySeed)? {
+                match key.as_ref() {
+                    "method" => {
+                        xai = map
+                            .next_value_seed(OptStrSeed)?
+                            .is_some_and(|m| m.as_ref() == XAI);
+                    }
+                    "params" => {
+                        params = map.next_value_seed(ScanParamsSeed)?;
+                    }
+                    "_meta" => {
+                        top_prompt_id =
+                            map.next_value_seed(FieldStrSeed("promptId"))?;
+                    }
+                    "update" => {
+                        top_update = map.next_value_seed(ScanUpdateSeed)?;
+                    }
+                    _ => {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+            }
+            let (prompt_id, update) = match params {
+                Some(params) => (params.prompt_id, params.update),
+                None => (top_prompt_id, top_update),
+            };
+            Ok(ScanRecord {
+                xai,
+                prompt_id,
+                update,
+            })
+        }
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let text = text.trim_start_matches([' ', '\t', '\n', '\r']);
+    if !text.starts_with('{') {
+        return None;
+    }
+    let mut de = serde_json::Deserializer::from_str(text);
+    let record = serde::Deserializer::deserialize_map(&mut de, V).ok()?;
+    de.end().ok()?;
+    Some(record)
+}
+
+fn scan_record_from_value(record: &Value) -> ScanRecord<'static> {
+    let params = record
+        .get("params")
+        .filter(|params| params.is_object())
+        .unwrap_or(record);
+    let opt =
+        |v: &Value| v.as_str().map(|s| std::borrow::Cow::Owned(s.to_owned()));
+    let update = params.get("update").filter(|u| u.is_object()).map(|u| {
+        let content = &u["content"];
+        let scan_content = if content.is_object() {
+            ScanContent {
+                kind: opt(&content["type"]),
+                text: opt(&content["text"]),
+                resource_text: opt(&content["resource"]["text"]),
+                has_url: content["uri"].as_str().is_some_and(|s| !s.is_empty())
+                    || content["url"].as_str().is_some_and(|s| !s.is_empty()),
+                has_mime: content["mimeType"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+                    || content["mime_type"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty()),
+                has_data: content["data"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty()),
+            }
+        } else {
+            ScanContent::default()
+        };
+        let has_plan_entries = u["entries"].as_array().is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|entry| is_visible(text(&entry["content"])))
+        });
+        ScanUpdate {
+            kind: opt(&u["sessionUpdate"]),
+            target_prompt_index: u["target_prompt_index"].as_u64(),
+            model_id: opt(&u["model_id"]),
+            new_model_id: opt(&u["new_model_id"]),
+            tool_call_id: opt(&u["toolCallId"]),
+            meta: ScanUpdateMeta {
+                host_turn: u["_meta"]["hostTurn"] == true,
+                prompt_index: u["_meta"]["promptIndex"].as_i64(),
+            },
+            content: scan_content,
+            has_plan_entries,
+        }
+    });
+    ScanRecord {
+        xai: record["method"] == XAI,
+        prompt_id: opt(&params["_meta"]["promptId"]),
+        update,
+    }
+}
+
+fn trimmed_nonempty(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+enum ScanEvent {
+    Model(String),
+    User {
+        prompt_index: Option<i64>,
+        prompt_text: Option<String>,
+    },
+    Assistant {
+        prompt_id: Option<String>,
+    },
+}
+
+fn push_scan_event(
+    record: &ScanRecord<'_>,
+    update: &ScanUpdate<'_>,
+    kind: &str,
+    need_prompt: bool,
+    prompt_at: &mut Option<usize>,
+    events: &mut Vec<ScanEvent>,
+) {
+    if record.xai {
+        let model = match kind {
+            "model_changed" => trimmed_nonempty(update.model_id.as_deref()),
+            "model_auto_switched" => {
+                trimmed_nonempty(update.new_model_id.as_deref())
+            }
+            _ => None,
+        };
+        if let Some(model) = model {
+            events.push(ScanEvent::Model(model));
+        }
+        return;
+    }
+    match kind {
+        "user_message_chunk" if !update.meta.host_turn => {
+            let prompt_index = update
+                .meta
+                .prompt_index
+                .filter(|n| n.unsigned_abs() <= SAFE.unsigned_abs());
+            if update.content.is_image() {
+                events.push(ScanEvent::User {
+                    prompt_index,
+                    prompt_text: None,
+                });
+            } else {
+                let body = update.content.block_text();
+                if is_visible(body) {
+                    let prompt_text = if need_prompt && prompt_at.is_none() {
+                        let found = title(body);
+                        if found.is_some() {
+                            *prompt_at = Some(events.len());
+                        }
+                        found
+                    } else {
+                        None
+                    };
+                    events.push(ScanEvent::User {
+                        prompt_index,
+                        prompt_text,
+                    });
+                }
+            }
+        }
+        "agent_message_chunk" | "agent_thought_chunk" => {
+            if is_visible(update.content.block_text()) {
+                events.push(ScanEvent::Assistant {
+                    prompt_id: trimmed_nonempty(record.prompt_id.as_deref()),
+                });
+            }
+        }
+        "plan" => {
+            if update.has_plan_entries {
+                events.push(ScanEvent::Assistant {
+                    prompt_id: trimmed_nonempty(record.prompt_id.as_deref()),
+                });
+            }
+        }
+        "tool_call" => {
+            if trimmed_nonempty(update.tool_call_id.as_deref()).is_some() {
+                events.push(ScanEvent::Assistant {
+                    prompt_id: trimmed_nonempty(record.prompt_id.as_deref()),
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
+fn replay_scan_events(
+    events: Vec<ScanEvent>,
+    mut model: Option<String>,
+) -> Metadata {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Role {
+        User,
+        Assistant,
+    }
+
+    let mut message_count = 0usize;
+    let mut prompt = None;
+    let mut active = None;
+    let mut user_prompt = None;
+    let mut assistant_prompt: Option<String> = None;
+    for event in events {
+        match event {
+            ScanEvent::Model(m) => model = Some(m),
+            ScanEvent::User {
+                prompt_index,
+                prompt_text,
+            } => {
+                if prompt.is_none() {
+                    prompt = prompt_text;
+                }
+                let reuse = active == Some(Role::User)
+                    && (prompt_index.is_none()
+                        || user_prompt.is_none()
+                        || prompt_index == user_prompt);
+                if !reuse {
+                    message_count += 1;
+                }
+                active = Some(Role::User);
+                user_prompt = prompt_index;
+                assistant_prompt = None;
+            }
+            ScanEvent::Assistant { prompt_id } => {
+                let reuse = active == Some(Role::Assistant)
+                    && !(prompt_id.is_some()
+                        && assistant_prompt.is_some()
+                        && prompt_id != assistant_prompt);
+                if !reuse {
+                    message_count += 1;
+                }
+                assistant_prompt = prompt_id.or_else(|| {
+                    reuse.then(|| assistant_prompt.take()).flatten()
+                });
+                active = Some(Role::Assistant);
+                user_prompt = None;
+            }
+        }
+    }
+    Metadata {
+        message_count,
+        prompt,
+        model,
+    }
+}
+
+/// Lightweight discovery scan for `updates.jsonl`: streams lines without
+/// retaining `Value` DOMs or building tool/message payloads.
+pub fn scan(
+    path: &Path,
+    model: Option<String>,
+    need_prompt: bool,
+) -> crate::Result<Metadata> {
+    use std::io::BufRead;
+
+    let mut reader = std::io::BufReader::with_capacity(
+        64 * 1024,
+        crate::storage::source_io::open(path)?,
+    );
+    let mut line = Vec::new();
+    let mut events = Vec::new();
+    let mut starts = Vec::new();
+    let mut has_seen = false;
+    let mut in_run = false;
+    let mut current = None;
+    let mut prompt_at: Option<usize> = None;
+
+    loop {
+        line.clear();
+        if crate::storage::source_io::at(
+            path,
+            reader.read_until(b'\n', &mut line),
+        )? == 0
+        {
+            break;
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let record = if let Some(fast) = parse_scan_record(&line) {
+            fast
+        } else if let Some(value) = crate::compat::json::from_slice(&line)
+            .ok()
+            .filter(Value::is_object)
+        {
+            scan_record_from_value(&value)
+        } else {
+            continue;
+        };
+        let Some(update) = record.update.as_ref() else {
+            in_run = false;
+            current = None;
+            continue;
+        };
+        let kind = update.kind.as_deref().unwrap_or("");
+        if record.xai
+            && kind == "rewind_marker"
+            && let Some(target) = update
+                .target_prompt_index
+                .filter(|n| *n <= SAFE.unsigned_abs())
+                .and_then(|n| usize::try_from(n).ok())
+        {
+            let new_len = starts.get(target).copied().unwrap_or(events.len());
+            events.truncate(new_len);
+            starts.truncate(target);
+            if prompt_at.is_some_and(|idx| idx >= new_len) {
+                prompt_at = None;
+            }
+            in_run = false;
+            current = None;
+            continue;
+        }
+        if !record.xai && kind == "user_message_chunk" && !update.meta.host_turn
+        {
+            let prompt =
+                update.meta.prompt_index.filter(|n| (0..=SAFE).contains(n));
+            if prompt.is_some() {
+                has_seen = true;
+            }
+            let counted = !has_seen || prompt.is_some();
+            let new = !in_run
+                || ((has_seen || prompt.is_some()) && prompt != current);
+            in_run = true;
+            if new {
+                current = prompt;
+                if counted {
+                    starts.push(events.len());
+                }
+            }
+        } else {
+            in_run = false;
+            current = None;
+        }
+        push_scan_event(
+            &record,
+            update,
+            kind,
+            need_prompt,
+            &mut prompt_at,
+            &mut events,
+        );
+    }
+
+    Ok(replay_scan_events(events, model))
+}
+
 pub fn read(
     path: &Path,
     session: &str,
@@ -710,7 +1792,5 @@ pub fn read(
     Ok(Transcript {
         stats: stats(&records, fallback, &messages),
         messages,
-        prompt: builder.prompt,
-        model: builder.model,
     })
 }

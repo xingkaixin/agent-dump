@@ -81,27 +81,26 @@ impl Grok {
         if !updates.exists() {
             return Ok(None);
         }
-        let transcript = transcript::read(
+        let summary_title = string(&summary["generated_title"])
+            .or_else(|| string(&summary["session_summary"]))
+            .and_then(|text| title(&text));
+        let meta = transcript::scan(
             &updates,
-            &id,
-            created_at.as_millisecond(),
             initial.clone(),
-            &mut |_| Ok(()),
+            summary_title.is_none(),
         )?;
-        if transcript.messages.is_empty() {
+        if meta.message_count == 0 {
             return Ok(None);
         }
-        let title = string(&summary["generated_title"])
-            .or_else(|| string(&summary["session_summary"]))
-            .and_then(|text| title(&text))
-            .or(transcript.prompt)
+        let title = summary_title
+            .or(meta.prompt)
             .or_else(|| crate::providers::title::basename(&directory))
             .unwrap_or_else(|| "Untitled Session".into());
         let source = path.parent().ok_or("Grok session has no directory")?;
         Ok(Some(Session {
             directory,
-            model: transcript.model.unwrap_or_default(),
-            message_count: Some(transcript.messages.len()),
+            model: meta.model.unwrap_or_default(),
+            message_count: Some(meta.message_count),
             source_metadata: serde_json::json!({ "model": initial }),
             ..Session::new(id, title, source.to_owned(), created_at, updated_at)
         }))
