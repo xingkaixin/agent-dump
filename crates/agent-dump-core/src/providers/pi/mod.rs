@@ -273,6 +273,7 @@ impl Provider for Pi {
     ) -> crate::Result<crate::providers::contract::Discovery> {
         let kind = self.kind;
         file_sessions::discover(
+            kind.agent(),
             self.files()?,
             window,
             true,

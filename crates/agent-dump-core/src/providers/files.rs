@@ -1,4 +1,7 @@
 use crate::providers::contract::{Discovery, Lookup, SessionFailure, Window};
+use crate::providers::discovery_cache::{
+    CacheCandidate, DiscoveryCache, Fingerprinter,
+};
 use crate::session::Session;
 use crate::session::timestamp::Timestamp;
 use std::ffi::OsString;
@@ -205,10 +208,76 @@ pub fn files(
     Ok(files)
 }
 
+enum Probe {
+    Pruned,
+    Candidate(CacheCandidate),
+    Uncached,
+}
+
+fn probe(
+    path: &Path,
+    prune_mtime: bool,
+    since: Option<Timestamp>,
+    fingerprinter: &Fingerprinter,
+) -> Probe {
+    let Ok(metadata) = path.metadata() else {
+        return Probe::Uncached;
+    };
+    if prune_mtime && let Some(since) = since {
+        let Some(modified) = metadata
+            .modified()
+            .ok()
+            .and_then(|time| Timestamp::try_from(time).ok())
+        else {
+            return Probe::Uncached;
+        };
+        if modified < since {
+            return Probe::Pruned;
+        }
+    }
+    fingerprinter
+        .fingerprint(path, &metadata)
+        .map_or(Probe::Uncached, Probe::Candidate)
+}
+
 pub fn discover<S: Send>(
+    provider: &'static str,
     files: SourceFiles,
     window: Window,
     prune_mtime: bool,
+    scan: impl Fn(&Path) -> crate::Result<S> + Sync,
+    parse: impl FnMut(&Path, S, Option<Timestamp>) -> crate::Result<Option<Session>>,
+) -> crate::Result<Discovery> {
+    let cache = (!files.paths.is_empty())
+        .then(|| DiscoveryCache::open_for_paths(&files.paths))
+        .flatten();
+    discover_with_cache(
+        provider,
+        files,
+        window,
+        prune_mtime,
+        cache,
+        scan,
+        parse,
+    )
+}
+
+pub fn discover_uncached<S: Send>(
+    files: SourceFiles,
+    window: Window,
+    prune_mtime: bool,
+    scan: impl Fn(&Path) -> crate::Result<S> + Sync,
+    parse: impl FnMut(&Path, S, Option<Timestamp>) -> crate::Result<Option<Session>>,
+) -> crate::Result<Discovery> {
+    discover_with_cache("", files, window, prune_mtime, None, scan, parse)
+}
+
+pub fn discover_with_cache<S: Send>(
+    provider: &'static str,
+    files: SourceFiles,
+    window: Window,
+    prune_mtime: bool,
+    mut cache: Option<DiscoveryCache>,
     scan: impl Fn(&Path) -> crate::Result<S> + Sync,
     mut parse: impl FnMut(
         &Path,
@@ -224,6 +293,136 @@ pub fn discover<S: Send>(
         failures,
         ..Discovery::default()
     };
+    if paths.is_empty() {
+        return Ok(discovery);
+    }
+
+    if let Some(cache) = cache.as_mut() {
+        let mut fingerprinter = Fingerprinter::prepare(provider, &paths);
+        let mut hits: Vec<Option<Session>> = vec![None; paths.len()];
+        let mut misses: Vec<(usize, Option<CacheCandidate>)> = Vec::new();
+        let read_ok = cache
+            .with_reader(|reader| {
+                let mut handle = |idx: usize, probed: Probe| match probed {
+                    Probe::Pruned => {}
+                    Probe::Candidate(cand) => {
+                        if let Some(session) =
+                            reader.get(provider, &cand.key, &cand.fingerprint)
+                        {
+                            if cutoff.is_none_or(|cutoff| {
+                                session.created_at >= cutoff
+                            }) {
+                                hits[idx] = Some(session);
+                            }
+                        } else {
+                            misses.push((idx, Some(cand)));
+                        }
+                    }
+                    Probe::Uncached => misses.push((idx, None)),
+                };
+                if paths.len() >= 64 {
+                    let indexed: Vec<(usize, &Path)> = paths
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, path)| (idx, path.as_path()))
+                        .collect();
+                    let _ = crate::parallel::ordered(
+                        &indexed,
+                        |&(idx, path)| {
+                            (
+                                idx,
+                                probe(path, prune_mtime, since, &fingerprinter),
+                            )
+                        },
+                        |(idx, probed)| {
+                            handle(idx, probed);
+                            Ok(())
+                        },
+                    );
+                } else {
+                    for (idx, path) in paths.iter().enumerate() {
+                        let probed =
+                            probe(path, prune_mtime, since, &fingerprinter);
+                        handle(idx, probed);
+                    }
+                }
+            })
+            .is_some();
+
+        if read_ok {
+            if !misses.is_empty() {
+                let mut pending_writes: Vec<(String, String, String)> =
+                    Vec::new();
+                crate::parallel::ordered(
+                    &misses,
+                    |miss| {
+                        let (idx, ref cand) = *miss;
+                        let path = paths[idx].as_path();
+                        let scanned = (|| {
+                            if cand.is_none()
+                                && prune_mtime
+                                && let Some(since) = since
+                                && Timestamp::try_from(
+                                    path.metadata()?.modified()?,
+                                )? < since
+                            {
+                                return Ok(None);
+                            }
+                            scan(path).map(Some)
+                        })();
+                        (miss, scanned)
+                    },
+                    |(&(idx, ref cand), scanned)| {
+                        let path = paths[idx].as_path();
+                        match scanned.and_then(|scanned| {
+                            scanned.map_or(Ok(None), |scanned| {
+                                parse(path, scanned, cutoff)
+                            })
+                        }) {
+                            Ok(Some(session)) => {
+                                if let Some(cand) = cand
+                                    && fingerprinter.is_cacheable(cand)
+                                    && let Ok(json) =
+                                        serde_json::to_string(&session)
+                                {
+                                    pending_writes.push((
+                                        cand.key.clone(),
+                                        cand.fingerprint.clone(),
+                                        json,
+                                    ));
+                                }
+                                if cutoff.is_none_or(|cutoff| {
+                                    session.created_at >= cutoff
+                                }) {
+                                    hits[idx] = Some(session);
+                                }
+                            }
+                            Err(error) => {
+                                discovery.failures.push(SessionFailure {
+                                    source:
+                                        crate::storage::source_io::path_text(
+                                            path,
+                                        ),
+                                    error,
+                                });
+                            }
+                            Ok(None) => {}
+                        }
+                        Ok(())
+                    },
+                )?;
+                if !pending_writes.is_empty() {
+                    cache.put_batch(provider, &pending_writes);
+                }
+            }
+            discovery.sessions = hits.into_iter().flatten().collect();
+            discovery
+                .sessions
+                .sort_by(|a, b| b.created_at.cmp(&a.created_at));
+            return Ok(discovery);
+        }
+    }
+
     crate::parallel::ordered(
         &paths,
         |path| {

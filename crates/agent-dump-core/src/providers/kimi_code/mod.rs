@@ -207,6 +207,7 @@ impl Provider for KimiCode {
     ) -> crate::Result<crate::providers::contract::Discovery> {
         self.work_dirs = None;
         file_sessions::discover(
+            "kimi-code",
             self.files()?,
             window,
             // updated_at follows wire.jsonl, which can be newer than state.json.

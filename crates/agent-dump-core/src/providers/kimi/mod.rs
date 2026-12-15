@@ -290,6 +290,7 @@ impl Provider for Kimi {
     ) -> crate::Result<crate::providers::contract::Discovery> {
         self.settings = None;
         file_sessions::discover(
+            "kimi",
             self.files()?,
             window,
             false,

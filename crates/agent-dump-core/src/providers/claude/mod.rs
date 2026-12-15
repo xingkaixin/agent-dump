@@ -552,6 +552,7 @@ impl Provider for Claude {
     ) -> crate::Result<crate::providers::contract::Discovery> {
         self.titles.clear();
         file_sessions::discover(
+            self.kind.agent(),
             self.files()?,
             window,
             true,
