@@ -12,7 +12,8 @@ use crate::session::{
     parse_timestamp,
 };
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 #[derive(Default)]
@@ -533,6 +534,387 @@ impl Decoder {
     }
 }
 
+#[derive(Default)]
+struct SkippedRefs {
+    uuids: HashSet<String>,
+    max_timestamp: Option<(i64, String)>,
+}
+
+const fn is_lower_hex(b: u8) -> bool {
+    matches!(b, b'0'..=b'9' | b'a'..=b'f')
+}
+
+fn scan_uuids(text: &str, ids: &mut HashSet<String>) {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    if len < 36 {
+        return;
+    }
+    let mut pos = 8;
+    let limit = len - 27;
+    while pos < limit {
+        let Some(offset) = bytes[pos..limit].iter().position(|&b| b == b'-')
+        else {
+            break;
+        };
+        let dash = pos + offset;
+        if bytes[dash + 5] == b'-'
+            && bytes[dash + 10] == b'-'
+            && bytes[dash + 15] == b'-'
+        {
+            let start = dash - 8;
+            let end = start + 36;
+            if bytes[start..dash].iter().all(|&b| is_lower_hex(b))
+                && bytes[dash + 1..dash + 5].iter().all(|&b| is_lower_hex(b))
+                && bytes[dash + 6..dash + 10].iter().all(|&b| is_lower_hex(b))
+                && bytes[dash + 11..dash + 15].iter().all(|&b| is_lower_hex(b))
+                && bytes[dash + 16..end].iter().all(|&b| is_lower_hex(b))
+            {
+                let candidate = &text[start..end];
+                if !ids.contains(candidate) {
+                    ids.insert(candidate.to_owned());
+                }
+                pos = end + 8;
+                continue;
+            }
+        }
+        pos = dash + 1;
+    }
+}
+
+struct KeySeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for KeySeed {
+    type Value = Cow<'de, str>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Cow<'de, str>;
+
+            fn expecting(
+                &self,
+                formatter: &mut std::fmt::Formatter<'_>,
+            ) -> std::fmt::Result {
+                formatter.write_str("a string key")
+            }
+
+            fn visit_borrowed_str<E>(
+                self,
+                v: &'de str,
+            ) -> Result<Self::Value, E> {
+                Ok(Cow::Borrowed(v))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(Cow::Owned(v.to_owned()))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(Cow::Owned(v))
+            }
+        }
+        deserializer.deserialize_str(V)
+    }
+}
+
+macro_rules! ignore_scalars {
+    ($default:expr $(, $skip:ident)*) => {
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+            Ok($default)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+            Ok($default)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+            Ok($default)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+            Ok($default)
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok($default)
+        }
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok($default)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok($default)
+        }
+        $(ignore_scalars!(@extra $skip, $default);)*
+    };
+    (@extra str, $default:expr) => {
+        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+            Ok($default)
+        }
+    };
+    (@extra map, $default:expr) => {
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok($default)
+        }
+    };
+}
+
+struct OptStrSeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for OptStrSeed {
+    type Value = Option<Cow<'de, str>>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Option<Cow<'de, str>>;
+
+            fn expecting(
+                &self,
+                formatter: &mut std::fmt::Formatter<'_>,
+            ) -> std::fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+
+            fn visit_borrowed_str<E>(
+                self,
+                v: &'de str,
+            ) -> Result<Self::Value, E> {
+                Ok(Some(Cow::Borrowed(v)))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(Some(Cow::Owned(v.to_owned())))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(Some(Cow::Owned(v)))
+            }
+
+            ignore_scalars!(None, map);
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Default)]
+struct PayloadPrecheck<'de> {
+    is_token_count: bool,
+    timestamp: Option<Cow<'de, str>>,
+}
+
+struct PayloadPrecheckSeed {
+    abort_on_token_count: bool,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for PayloadPrecheckSeed {
+    type Value = PayloadPrecheck<'de>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        struct V {
+            abort_on_token_count: bool,
+        }
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = PayloadPrecheck<'de>;
+
+            fn expecting(
+                &self,
+                formatter: &mut std::fmt::Formatter<'_>,
+            ) -> std::fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut seen_type = false;
+                let mut out = PayloadPrecheck::default();
+                while let Some(key) = map.next_key_seed(KeySeed)? {
+                    match key.as_ref() {
+                        "type" => {
+                            if seen_type {
+                                return Err(serde::de::Error::custom(
+                                    "duplicate",
+                                ));
+                            }
+                            seen_type = true;
+                            if let Some(kind) =
+                                map.next_value_seed(OptStrSeed)?
+                                && kind.as_ref() == "token_count"
+                            {
+                                if self.abort_on_token_count {
+                                    return Err(serde::de::Error::custom(
+                                        "consumed",
+                                    ));
+                                }
+                                out.is_token_count = true;
+                            }
+                        }
+                        "timestamp" => {
+                            out.timestamp = map.next_value_seed(OptStrSeed)?;
+                        }
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+
+            ignore_scalars!(PayloadPrecheck::default(), str);
+        }
+        deserializer.deserialize_any(V {
+            abort_on_token_count: self.abort_on_token_count,
+        })
+    }
+}
+
+/// Validates a line as a standard JSON object without building a `Value` DOM.
+/// Returns `true` only when `Decoder::record` is guaranteed to ignore it,
+/// recording any referenced UUIDs and latest timestamp for `children::References`.
+fn skip_ignored_record(line: &[u8], refs: &mut SkippedRefs) -> bool {
+    struct Top;
+    struct ResultObj<'de> {
+        top_ts: Option<Cow<'de, str>>,
+        payload_ts: Option<Cow<'de, str>>,
+    }
+    impl<'de> serde::de::Visitor<'de> for Top {
+        type Value = ResultObj<'de>;
+
+        fn expecting(
+            &self,
+            formatter: &mut std::fmt::Formatter<'_>,
+        ) -> std::fmt::Result {
+            formatter.write_str("a JSON object")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut seen_type = false;
+            let mut seen_payload = false;
+            let mut is_event_msg = false;
+            let mut payload_token_count = false;
+            let mut top_ts = None;
+            let mut payload_ts = None;
+            while let Some(key) = map.next_key_seed(KeySeed)? {
+                match key.as_ref() {
+                    "type" => {
+                        if seen_type {
+                            return Err(serde::de::Error::custom("duplicate"));
+                        }
+                        seen_type = true;
+                        if let Some(kind) = map.next_value_seed(OptStrSeed)? {
+                            match kind.as_ref() {
+                                "session_meta" | "turn_context"
+                                | "token_usage_record" | "compacted"
+                                | "response_item" => {
+                                    return Err(serde::de::Error::custom(
+                                        "consumed",
+                                    ));
+                                }
+                                "event_msg" => {
+                                    if payload_token_count {
+                                        return Err(serde::de::Error::custom(
+                                            "consumed",
+                                        ));
+                                    }
+                                    is_event_msg = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    "timestamp" => {
+                        top_ts = map.next_value_seed(OptStrSeed)?;
+                    }
+                    "payload" => {
+                        if seen_payload {
+                            return Err(serde::de::Error::custom("duplicate"));
+                        }
+                        seen_payload = true;
+                        let payload =
+                            map.next_value_seed(PayloadPrecheckSeed {
+                                abort_on_token_count: is_event_msg,
+                            })?;
+                        payload_token_count = payload.is_token_count;
+                        payload_ts = payload.timestamp;
+                    }
+                    _ => {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+            }
+            if is_event_msg && payload_token_count {
+                return Err(serde::de::Error::custom("consumed"));
+            }
+            Ok(ResultObj { top_ts, payload_ts })
+        }
+    }
+
+    let Some(start) = line
+        .iter()
+        .position(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\r'))
+    else {
+        return false;
+    };
+    let trimmed = &line[start..];
+    if !trimmed.starts_with(b"{") {
+        return false;
+    }
+    // Parse incrementally from bytes so consumed records (e.g. large
+    // response_item lines) abort on "type" without scanning the full slice.
+    let mut deserializer = serde_json::Deserializer::from_slice(trimmed);
+    let Ok(result) =
+        serde::Deserializer::deserialize_map(&mut deserializer, Top)
+    else {
+        return false;
+    };
+    if deserializer.end().is_err() {
+        return false;
+    }
+    // IgnoredAny skips string bytes without checking UTF-8; verify UTF-8 on
+    // skipped lines to match compat::json::from_slice diagnostics.
+    let Ok(text) = std::str::from_utf8(trimmed) else {
+        return false;
+    };
+    scan_uuids(text, &mut refs.uuids);
+    let ts = [result.top_ts, result.payload_ts]
+        .into_iter()
+        .flatten()
+        .find_map(|value| {
+            parse_timestamp(value.trim())
+                .map(|time| (time.as_millisecond(), value))
+        });
+    if let Some((ms, value)) = ts
+        && refs
+            .max_timestamp
+            .as_ref()
+            .is_none_or(|(prev, _)| ms > *prev)
+    {
+        refs.max_timestamp = Some((ms, value.into_owned()));
+    }
+    true
+}
+
 pub fn read(
     session: &Session,
     zh: bool,
@@ -541,19 +923,45 @@ pub fn read(
 ) -> crate::Result<SessionData> {
     let mut decoder = Decoder::default();
     let mut references = children::References::default();
-    rollout::scan(
+    let mut skipped_refs = SkippedRefs::default();
+    rollout::scan_lines(
         &session.source_path,
         diagnostics,
-        |mut record, diagnostics| {
+        |line, diagnostics| {
+            // Once Usage is initialized by the first record, valid JSON objects
+            // that Decoder::record discards need no Value DOM.
+            if decoder.usage.is_some()
+                && skip_ignored_record(line, &mut skipped_refs)
+            {
+                return Ok(true);
+            }
+            let Some(mut record) = rollout::object(line) else {
+                return Ok(false);
+            };
             references.visit(&record);
             if let Err(error) = decoder.record(&mut record, zh) {
                 diagnostics(RecoverableDiagnostic::MessageConvertFailed(
                     error.to_string(),
                 ))?;
             }
-            Ok(())
+            Ok(true)
         },
     )?;
+    if !skipped_refs.uuids.is_empty() || skipped_refs.max_timestamp.is_some() {
+        let mut summary = serde_json::Map::new();
+        if let Some((_, ts)) = skipped_refs.max_timestamp {
+            summary.insert("timestamp".into(), Value::String(ts));
+        }
+        if !skipped_refs.uuids.is_empty() {
+            summary.insert(
+                "uuids".into(),
+                Value::Array(
+                    skipped_refs.uuids.into_iter().map(Value::String).collect(),
+                ),
+            );
+        }
+        references.visit(&Value::Object(summary));
+    }
     decoder.finish_plan("fail", None);
     crate::providers::text::clean_messages(&mut decoder.messages);
     let mut totals = decoder
