@@ -97,9 +97,23 @@ fn inside_selected_sources(
         return true;
     };
     let mut roots: HashSet<PathBuf> = HashSet::new();
+    let mut checked_ancestors: HashSet<PathBuf> = HashSet::new();
     for path in source_paths {
         if let Some(parent) = path.parent() {
             roots.insert(parent.to_owned());
+            for ancestor in parent.ancestors() {
+                if ancestor.as_os_str().is_empty()
+                    || !checked_ancestors.insert(ancestor.to_owned())
+                {
+                    break;
+                }
+                if ancestor
+                    .symlink_metadata()
+                    .is_ok_and(|meta| meta.file_type().is_symlink())
+                {
+                    roots.insert(ancestor.to_owned());
+                }
+            }
         }
     }
     for registration in crate::providers::registry::all() {
@@ -658,7 +672,13 @@ fn load_antigravity_parent_dependent(
                 .get::<_, Option<String>>(1)?
                 .as_deref()
                 .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
-                .is_some_and(|uris| uris.len() == 1);
+                .is_some_and(|uris| {
+                    uris.len() == 1
+                        && url::Url::parse(&uris[0])
+                            .ok()
+                            .and_then(|url| url.to_file_path().ok())
+                            .is_some_and(|path| !path.as_os_str().is_empty())
+                });
             if !single_workspace {
                 uncacheable.insert((dir.to_owned(), id));
             }
@@ -1181,8 +1201,10 @@ mod tests {
         std::fs::create_dir_all(&ag_conv).unwrap();
 
         let child_db = ag_conv.join("child.db");
+        let web_uri_db = ag_conv.join("web_uri.db");
         let solo_db = ag_conv.join("solo.db");
         std::fs::write(&child_db, "db").unwrap();
+        std::fs::write(&web_uri_db, "db").unwrap();
         std::fs::write(&solo_db, "db").unwrap();
 
         let summaries = ag_root.join("conversation_summaries.db");
@@ -1197,18 +1219,24 @@ mod tests {
             );
             INSERT INTO conversation_summaries VALUES
                 ('child', 'Child', '["file:///ws1","file:///ws2"]', NULL, 'parent'),
+                ('web_uri', 'Web', '["https://example.com/ws"]', NULL, 'parent'),
                 ('solo', 'Solo', '["file:///ws1"]', NULL, 'parent');"#,
         )
         .unwrap();
         drop(conn);
 
         let child_scans = AtomicUsize::new(0);
+        let web_scans = AtomicUsize::new(0);
         let solo_scans = AtomicUsize::new(0);
         for _ in 0..2 {
             let discovery = files::discover_with_cache(
                 "antigravity-cli",
                 SourceFiles {
-                    paths: vec![child_db.clone(), solo_db.clone()],
+                    paths: vec![
+                        child_db.clone(),
+                        web_uri_db.clone(),
+                        solo_db.clone(),
+                    ],
                     failures: Vec::new(),
                 },
                 Window::All,
@@ -1217,6 +1245,8 @@ mod tests {
                 |path| {
                     if path == child_db {
                         child_scans.fetch_add(1, Ordering::Relaxed);
+                    } else if path == web_uri_db {
+                        web_scans.fetch_add(1, Ordering::Relaxed);
                     } else {
                         solo_scans.fetch_add(1, Ordering::Relaxed);
                     }
@@ -1225,9 +1255,10 @@ mod tests {
                 |p, (), _| Ok(Some(sample_session(p, "S"))),
             )
             .unwrap();
-            assert_eq!(discovery.sessions.len(), 2);
+            assert_eq!(discovery.sessions.len(), 3);
         }
         assert_eq!(child_scans.load(Ordering::Relaxed), 2);
+        assert_eq!(web_scans.load(Ordering::Relaxed), 2);
         assert_eq!(solo_scans.load(Ordering::Relaxed), 1);
     }
 
@@ -1265,27 +1296,27 @@ mod tests {
         .unwrap();
         assert_eq!(discovery.sessions, vec![expected]);
 
-        // Cache path inside a selected session directory (including through a
-        // symlink) is refused without creating directories or files.
-        let real_sessions = dir.path().join("external-sessions");
-        std::fs::create_dir_all(&real_sessions).unwrap();
-        let session_file = real_sessions.join("rollout-2026-01-15-abc.jsonl");
+        // Cache path inside a selected session or symlinked archive root
+        // (even when files live under nested date subdirs) is refused without
+        // creating directories or files.
+        let real_archive = dir.path().join("external-archive");
+        let nested = real_archive.join("2026/01/15");
+        std::fs::create_dir_all(&nested).unwrap();
+        let session_file = nested.join("rollout-2026-01-15-abc.jsonl");
         std::fs::write(&session_file, "{}\n").unwrap();
 
         #[cfg(unix)]
         let linked_file = {
             let link_root = dir.path().join("codex-home");
             std::fs::create_dir_all(&link_root).unwrap();
-            let linked_sessions = link_root.join("sessions");
-            std::os::unix::fs::symlink(&real_sessions, &linked_sessions)
-                .unwrap();
-            linked_sessions.join("rollout-2026-01-15-abc.jsonl")
+            let linked_archive = link_root.join("archived_sessions");
+            std::os::unix::fs::symlink(&real_archive, &linked_archive).unwrap();
+            linked_archive.join("2026/01/15/rollout-2026-01-15-abc.jsonl")
         };
         #[cfg(not(unix))]
         let linked_file = session_file;
 
-        let inside =
-            real_sessions.join("agent-dump-test-never-create/cache.db");
+        let inside = real_archive.join("agent-dump-test-never-create/cache.db");
         assert!(
             DiscoveryCache::open_checked_for_paths(&inside, &[linked_file])
                 .is_none()
