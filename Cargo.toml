@@ -32,8 +32,8 @@ serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision
 regex = "1"
 sha2 = "0.11"
 tempfile = "3"
-walkdir = "2"
-rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
+walkdir = "3"
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
 num-bigint = "0.5"
 toml_edit = "0.25"
 ureq = { version = "3", features = ["json"] }
