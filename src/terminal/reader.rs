@@ -2587,6 +2587,9 @@ fn format_entry_meta(entry: &Entry, provider: usize, avail: usize) -> String {
             return format!("{} {time}", pad(&left, room));
         }
     }
+    if entry.model.is_empty() {
+        return append_place(fit(&entry.provider, avail), &entry.place, avail);
+    }
     let sep = " · ";
     if sep.width() + entry.model.width() + 3 <= avail {
         let prov_room = avail - sep.width() - entry.model.width();
@@ -3577,6 +3580,11 @@ mod tests {
             meta: String::new(),
             uri: "claude://s1".into(),
         };
+
+        assert_eq!(
+            format_entry_meta(&make("Claude Code", "", "go"), 11, 16),
+            "Claude Code · go"
+        );
 
         // 90-col split list width (avail=30): claude-sonnet-4-5 vs -4-6 stay distinct.
         let s45 = format_entry_meta(

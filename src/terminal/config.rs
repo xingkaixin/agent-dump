@@ -210,9 +210,9 @@ impl Form {
         if (self.step == 0 || confirm) && area.width >= 50 {
             footer.push(Span::styled(
                 if self.zh {
-                    "  ↑↓ 选择"
+                    "  ←→ 选择"
                 } else {
-                    "  ↑↓ select"
+                    "  ←→ select"
                 },
                 dim(),
             ));
@@ -291,8 +291,12 @@ pub fn edit(
                                 form.provider == 0
                             }
                         }
-                        KeyCode::Home | KeyCode::PageUp => false,
-                        KeyCode::End | KeyCode::PageDown => true,
+                        KeyCode::Left | KeyCode::Home | KeyCode::PageUp => {
+                            false
+                        }
+                        KeyCode::Right | KeyCode::End | KeyCode::PageDown => {
+                            true
+                        }
                         _ => continue,
                     };
                     if confirm {
