@@ -54,13 +54,6 @@ const fn help(zh: bool, multiple: bool) -> &'static str {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ChoiceMode {
-    Single,
-    Multiple,
-    Confirm,
-}
-
 pub fn select(
     title: &str,
     rows: &[Row],
@@ -68,27 +61,6 @@ pub fn select(
     initial: usize,
     zh: bool,
 ) -> crate::Result<Option<Vec<usize>>> {
-    select_mode(
-        title,
-        rows,
-        if multiple {
-            ChoiceMode::Multiple
-        } else {
-            ChoiceMode::Single
-        },
-        initial,
-        zh,
-    )
-}
-
-fn select_mode(
-    title: &str,
-    rows: &[Row],
-    mode: ChoiceMode,
-    initial: usize,
-    zh: bool,
-) -> crate::Result<Option<Vec<usize>>> {
-    let multiple = mode == ChoiceMode::Multiple;
     if rows.is_empty() {
         return Ok(Some(Vec::new()));
     }
@@ -117,12 +89,6 @@ fn select_mode(
             return Ok(None);
         }
         match key.code {
-            KeyCode::Char('y' | 'Y') if mode == ChoiceMode::Confirm => {
-                return Ok(Some(vec![0]));
-            }
-            KeyCode::Char('n' | 'N') if mode == ChoiceMode::Confirm => {
-                return Ok(Some(vec![1]));
-            }
             KeyCode::Up | KeyCode::Char('k') => {
                 cursor = cursor.checked_sub(1).unwrap_or(rows.len() - 1);
             }
@@ -236,143 +202,6 @@ fn draw_selection(
         }),
         areas[2],
     );
-}
-
-pub fn input(
-    prompt: &str,
-    default: &str,
-    secret: bool,
-    zh: bool,
-) -> crate::Result<Option<String>> {
-    use unicode_width::UnicodeWidthChar;
-    let _restore = Restore;
-    let mut terminal = init()?;
-    let mut text: Vec<char> = default.chars().collect();
-    let mut cursor = text.len();
-    loop {
-        terminal.draw(|frame| {
-            let areas = Layout::vertical([
-                Constraint::Length(2),
-                Constraint::Length(3),
-                Constraint::Min(0),
-            ])
-            .split(frame.area());
-            frame.render_widget(
-                Paragraph::new(prompt)
-                    .style(Style::default().add_modifier(Modifier::BOLD)),
-                areas[0],
-            );
-            let width = areas[1].width.saturating_sub(2) as usize;
-            let visible: Vec<char> = if secret {
-                vec!['*'; text.len()]
-            } else {
-                text.clone()
-            };
-            let mut start = cursor;
-            let mut offset = 0;
-            while start > 0 {
-                let next = visible[start - 1].width().unwrap_or(0);
-                if offset + next >= width {
-                    break;
-                }
-                start -= 1;
-                offset += next;
-            }
-            frame.render_widget(
-                Paragraph::new(visible[start..].iter().collect::<String>())
-                    .block(Block::bordered()),
-                areas[1],
-            );
-            if width > 0 && areas[1].height > 1 {
-                frame.set_cursor_position((
-                    areas[1].x
-                        + 1
-                        + u16::try_from(offset).expect(
-                            "cursor offset is bounded by terminal width",
-                        ),
-                    areas[1].y + 1,
-                ));
-            }
-            frame.render_widget(
-                Paragraph::new(if zh {
-                    "Enter 确认 · Esc/Ctrl+C 取消"
-                } else {
-                    "Enter confirm · Esc/Ctrl+C cancel"
-                }),
-                areas[2],
-            );
-        })?;
-        match event::read()? {
-            Event::Paste(value) => {
-                let value = render::safe_line(&value);
-                let added: Vec<_> = value.chars().collect();
-                let count = added.len();
-                text.splice(cursor..cursor, added);
-                cursor += count;
-            }
-            Event::Key(key) if key.kind != KeyEventKind::Release => {
-                if key.code == KeyCode::Esc
-                    || (key.code == KeyCode::Char('c')
-                        && key.modifiers.contains(KeyModifiers::CONTROL))
-                {
-                    return Ok(None);
-                }
-                match key.code {
-                    KeyCode::Enter => return Ok(Some(text.iter().collect())),
-                    KeyCode::Left => cursor = cursor.saturating_sub(1),
-                    KeyCode::Right => cursor = (cursor + 1).min(text.len()),
-                    KeyCode::Home => cursor = 0,
-                    KeyCode::End => cursor = text.len(),
-                    KeyCode::Backspace if cursor > 0 => {
-                        cursor -= 1;
-                        text.remove(cursor);
-                    }
-                    KeyCode::Delete if cursor < text.len() => {
-                        text.remove(cursor);
-                    }
-                    KeyCode::Char('u')
-                        if key.modifiers.contains(KeyModifiers::CONTROL) =>
-                    {
-                        text.drain(..cursor);
-                        cursor = 0;
-                    }
-                    KeyCode::Char(c)
-                        if !key.modifiers.intersects(
-                            KeyModifiers::CONTROL | KeyModifiers::ALT,
-                        ) && !c.is_control() =>
-                    {
-                        text.insert(cursor, c);
-                        cursor += 1;
-                    }
-                    _ => {}
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-pub fn confirm(prompt: &str, default: bool, zh: bool) -> crate::Result<bool> {
-    let rows = [
-        Row {
-            title: if zh { "是" } else { "Yes" }.into(),
-            detail: String::new(),
-            group: String::new(),
-        },
-        Row {
-            title: if zh { "否" } else { "No" }.into(),
-            detail: String::new(),
-            group: String::new(),
-        },
-    ];
-    Ok(select_mode(
-        prompt,
-        &rows,
-        ChoiceMode::Confirm,
-        usize::from(!default),
-        zh,
-    )?
-    .is_some_and(|v| v == [0]))
 }
 
 pub fn secret_line(prompt: &str) -> crate::Result<Option<String>> {
