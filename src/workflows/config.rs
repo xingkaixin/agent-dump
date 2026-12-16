@@ -220,29 +220,20 @@ fn prompt(
 ) -> crate::Result<Edited> {
     let default_provider = existing.map_or("openai", |ai| ai.provider.as_str());
     let tty = crate::terminal::tui::available();
-    let provider = if tty {
+    let defaults = [
+        existing.map_or("", |ai| ai.base_url.as_str()),
+        existing.map_or("", |ai| ai.model.as_str()),
+        existing.map_or("", |ai| ai.api_key.as_str()),
+        old_output,
+    ];
+    let (provider, values) = if tty {
         out.flush()?;
-        let rows =
-            ["OpenAI", "Anthropic"].map(|name| crate::terminal::tui::Row {
-                title: name.into(),
-                detail: String::new(),
-                group: String::new(),
-            });
-        let Some(selected) = crate::terminal::tui::select(
-            &t("CONFIG_SELECT_PROVIDER", zh, &[]),
-            &rows,
-            false,
-            usize::from(default_provider == "anthropic"),
-            zh,
-        )?
+        let Some(edited) =
+            crate::terminal::config::edit(default_provider, defaults, zh)?
         else {
             return Ok(None);
         };
-        if selected[0] == 0 {
-            "openai"
-        } else {
-            "anthropic"
-        }
+        (edited.0, Vec::from(edited.1))
     } else {
         writeln!(
             out,
@@ -250,55 +241,27 @@ fn prompt(
             t("CONFIG_SELECT_PROVIDER", zh, &[])
         )?;
         let answer = read_line(&t("CONFIG_INPUT_PROMPT", zh, &[]), out, input)?;
-        match answer.as_str() {
+        let provider = match answer.as_str() {
             "" => default_provider,
             "1" => "openai",
             "2" => "anthropic",
             _ => return Ok(None),
-        }
-    };
-    let defaults = [
-        existing.map_or("", |ai| ai.base_url.as_str()),
-        existing.map_or("", |ai| ai.model.as_str()),
-        existing.map_or("", |ai| ai.api_key.as_str()),
-        old_output,
-    ];
-    let mut values = Vec::new();
-    for ((key, secret), default) in [
-        ("CONFIG_INPUT_BASE_URL", false),
-        ("CONFIG_INPUT_MODEL", false),
-        ("CONFIG_INPUT_API_KEY", true),
-        ("CONFIG_INPUT_EXPORT_OUTPUT", false),
-    ]
-    .into_iter()
-    .zip(defaults)
-    {
-        let shown = if secret {
-            mask_key(default)
-        } else {
-            render::safe_line(default)
         };
-        if tty {
-            let shown_default = if secret {
-                default.to_owned()
+        let mut values = Vec::new();
+        for ((key, secret), default) in [
+            ("CONFIG_INPUT_BASE_URL", false),
+            ("CONFIG_INPUT_MODEL", false),
+            ("CONFIG_INPUT_API_KEY", true),
+            ("CONFIG_INPUT_EXPORT_OUTPUT", false),
+        ]
+        .into_iter()
+        .zip(defaults)
+        {
+            let shown = if secret {
+                mask_key(default)
             } else {
                 render::safe_line(default)
             };
-            let Some(value) = crate::terminal::tui::input(
-                &t(key, zh, &[]),
-                &shown_default,
-                secret,
-                zh,
-            )?
-            else {
-                return Ok(None);
-            };
-            values.push(if value == shown_default {
-                default.to_owned()
-            } else {
-                value
-            });
-        } else {
             let prompt = format!("{} [{shown}]: ", t(key, zh, &[]));
             let value = if secret && std::io::stdin().is_terminal() {
                 out.flush()?;
@@ -316,7 +279,8 @@ fn prompt(
                 value
             });
         }
-    }
+        (provider, values)
+    };
     let ai = (existing.is_some() || values[..3].iter().any(|v| !v.is_empty()))
         .then(|| AiConfig {
             provider: provider.trim().into(),
@@ -328,24 +292,19 @@ fn prompt(
                 .map_or(serde_json::Value::Null, |ai| ai.extra_body.clone()),
         });
     let output = values[3].trim().to_owned();
-    writeln!(out, "{}", t("CONFIG_CONFIRM_TITLE", zh, &[]))?;
-    fields(ai.as_ref(), &output, zh, out)?;
-    let confirmed = if tty {
-        out.flush()?;
-        crate::terminal::tui::confirm(
-            &t("CONFIG_CONFIRM_WRITE", zh, &[]),
-            true,
-            zh,
-        )?
-    } else {
+    if !tty {
+        writeln!(out, "{}", t("CONFIG_CONFIRM_TITLE", zh, &[]))?;
+        fields(ai.as_ref(), &output, zh, out)?;
         let answer = read_line(
             &format!("{} (y/N): ", t("CONFIG_CONFIRM_WRITE", zh, &[])),
             out,
             input,
         )?;
-        matches!(answer.to_lowercase().as_str(), "y" | "yes")
-    };
-    if !confirmed || (ai.is_none() && output == old_output) {
+        if !matches!(answer.to_lowercase().as_str(), "y" | "yes") {
+            return Ok(None);
+        }
+    }
+    if ai.is_none() && output == old_output {
         return Ok(None);
     }
     Ok(Some((ai, output)))

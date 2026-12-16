@@ -17,7 +17,6 @@ use std::path::Path;
 struct Results {
     positions: Vec<(usize, usize)>,
     rows: Vec<Entry>,
-    status: String,
     notices: String,
     partial: bool,
 }
@@ -99,15 +98,6 @@ fn results(scan: &Scan, query: &Query, zh: bool) -> crate::Result<Results> {
         })
         .collect();
     let notice_text = render::safe_line(&String::from_utf8_lossy(&notices));
-    let mut status = if selection.matches.is_empty() {
-        t("READER_NO_MATCHES", zh, &[])
-    } else {
-        String::new()
-    };
-    if !notice_text.is_empty() {
-        status.push(' ');
-        status.push_str(&notice_text);
-    }
     Ok(Results {
         positions: selection
             .matches
@@ -115,7 +105,6 @@ fn results(scan: &Scan, query: &Query, zh: bool) -> crate::Result<Results> {
             .map(|matched| (matched.group, matched.session))
             .collect(),
         rows,
-        status,
         notices: notice_text,
         partial: scan.failed_providers.iter().any(|name| {
             query
@@ -188,10 +177,11 @@ fn entry(
     let place = std::path::Path::new(&location)
         .file_name()
         .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    let uri = format!("{scheme}{}", session.id);
     let meta = [
-        provider,
-        session.model.as_str(),
+        uri.as_str(),
         location.as_str(),
+        session.model.as_str(),
         count.as_str(),
         &format!(
             "{} → {}",
@@ -225,7 +215,7 @@ fn entry(
             render::safe_line(snippet)
         },
         meta: render::safe_line(&meta),
-        uri: format!("{scheme}{}", session.id),
+        uri,
     }
 }
 
@@ -500,7 +490,7 @@ pub fn run(
         scope(&query, window, zh),
         zh,
     )?;
-    reader.status = selected.status;
+    reader.status = selected.notices;
     reader.partial = selected.partial;
     let mut cache = SessionDataCache::default();
     loop {
@@ -550,7 +540,7 @@ pub fn run(
                         positions = selected.positions;
                         query = next;
                         reader.set_results(selected.rows, &query);
-                        reader.status = selected.status;
+                        reader.status = selected.notices;
                         reader.partial = selected.partial;
                     }
                     Err(error) => {

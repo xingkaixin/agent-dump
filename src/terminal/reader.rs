@@ -1,4 +1,7 @@
-use super::tui;
+use super::{
+    theme::{UI, badge, bold, dim},
+    tui,
+};
 use agent_dump_core::{
     output::{i18n::t, render},
     query::{
@@ -17,20 +20,15 @@ use crossterm::{
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
-    style::{Color, Modifier, Style},
+    style::{Color, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Paragraph, Wrap},
+    widgets::{Paragraph, Wrap},
 };
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::time::Duration;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-const ACCENT: Color = Color::Cyan;
-const HIT: Color = Color::Yellow;
-const DIM: Color = Color::DarkGray;
-const OK: Color = Color::Green;
-const ERR: Color = Color::Red;
 const MAX_COLLAPSED_TOOLS: usize = 6;
 // Long enough to swallow key repeat while scrolling the list, short enough
 // that a single keypress still feels immediate.
@@ -132,6 +130,7 @@ struct ViewRow {
     marker: &'static str,
     row: Row,
     active: bool,
+    focused: bool,
 }
 
 #[derive(Default)]
@@ -308,7 +307,7 @@ impl Reader {
                 self.list_offset,
                 slot.top,
                 slot.end,
-                usize::from(list.height),
+                usize::from(split_list(list).1.height),
             );
         }
         let view = if geometry.body.is_some() && self.state.body.built {
@@ -368,7 +367,7 @@ impl Reader {
         self.state.rebuild(data, error, self.zh);
         self.measure()?;
         if jump {
-            self.state.jump(data);
+            self.state.jump(data, self.page);
         }
         Ok(())
     }
@@ -606,11 +605,7 @@ impl Reader {
                 if !self.state.marked.remove(&self.state.selected) {
                     self.state.marked.insert(self.state.selected);
                 }
-                self.status = t(
-                    "READER_MARKED",
-                    self.zh,
-                    &[("count", self.state.marked.len().to_string())],
-                );
+                self.status.clear();
             }
             KeyCode::Char('e')
                 if !self.state.marked.is_empty()
@@ -776,7 +771,7 @@ fn slots(entries: &[Entry]) -> Vec<Slot> {
             let header =
                 !entry.day.is_empty() && previous != Some(entry.day.as_str());
             previous = Some(entry.day.as_str());
-            if header && line > 0 {
+            if line > 0 {
                 line += 1;
             }
             let top = line;
@@ -904,9 +899,15 @@ impl State {
             .unwrap_or_default();
     }
 
-    fn jump(&mut self, data: Option<&SessionData>) {
+    fn jump(&mut self, data: Option<&SessionData>, page: usize) {
         if let (Some(data), Some(&message)) = (data, self.hits.get(self.hit)) {
-            self.body.locate(data, message, self.finder.as_ref());
+            let before = if self.context.is_some() {
+                page / 2
+            } else {
+                2.min(page.saturating_sub(1))
+            };
+            self.body
+                .locate(data, message, self.finder.as_ref(), before);
         }
     }
 
@@ -1211,6 +1212,7 @@ impl Body {
         data: &SessionData,
         message: usize,
         finder: Option<&TextQuery>,
+        before: usize,
     ) {
         let Some(chunk) = self.chunk_of(message) else {
             return;
@@ -1225,7 +1227,7 @@ impl Body {
             .unwrap_or(0);
         self.top = (chunk, row);
         self.active = Some((chunk, row));
-        self.up(Some(data), 2);
+        self.up(Some(data), before);
         self.focused = Some(chunk);
     }
 
@@ -1245,6 +1247,7 @@ impl Body {
                     marker: "",
                     row: Row::text(text),
                     active: false,
+                    focused: false,
                 })
                 .collect();
             return view;
@@ -1257,6 +1260,7 @@ impl Body {
             self.top = (chunk, row);
         }
         view.first = self.chunks.get(chunk).map_or(0, |chunk| chunk.first);
+        let focused = self.focused_chunk_index(data);
         let active = self.active;
         let target = hits.get(hit).copied();
         while view.rows.len() < height && chunk < self.chunks.len() {
@@ -1281,6 +1285,7 @@ impl Body {
                     marker: if index == 0 { marker } else { "" },
                     row: item.clone(),
                     active: active == Some((chunk, index)),
+                    focused: focused == Some(chunk) && item.kind != Kind::Blank,
                 });
             }
             view.last = span.last;
@@ -1889,14 +1894,6 @@ struct Screen<'a> {
     zh: bool,
 }
 
-fn dim() -> Style {
-    Style::default().fg(DIM)
-}
-
-fn bold() -> Style {
-    Style::default().add_modifier(Modifier::BOLD)
-}
-
 fn spread(
     mut left: Vec<Span<'static>>,
     right: Vec<Span<'static>>,
@@ -1910,52 +1907,83 @@ fn spread(
 
 fn draw(frame: &mut Frame<'_>, geometry: &Geometry, screen: &Screen<'_>) {
     let area = frame.area();
+    frame.buffer_mut().set_style(area, UI.base);
     let zh = screen.zh;
     if area.height < 7 || area.width < 20 {
         frame.render_widget(Paragraph::new(t("READER_SMALL", zh, &[])), area);
         return;
     }
     if let Overlay::Help(offset) = screen.state.overlay {
-        let mut scope = render::safe_body(screen.scope);
-        if screen.partial {
-            scope = format!("{scope}\n{}", t("READER_PARTIAL", zh, &[]));
-        }
-        frame.render_widget(
-            Paragraph::new(format!(
-                "{}\n\n{}\n\n{}",
-                scope,
-                t("READER_HELP_FULL", zh, &[]),
-                render::safe_body(screen.status)
-            ))
-            .wrap(Wrap { trim: false })
-            .scroll((offset, 0))
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(t("READER_HELP_TITLE", zh, &[]))
-                    .border_style(Style::default().fg(ACCENT)),
-            ),
-            area,
-        );
+        draw_help(frame, area, screen, offset);
         return;
     }
-    draw_top(frame, geometry.top, geometry.filters.is_none(), screen);
-    if let Some(filters) = geometry.filters {
-        draw_filters(frame, filters, screen);
-    }
+    frame.buffer_mut().set_style(
+        Rect {
+            height: geometry.upper_rule.y + 1,
+            ..area
+        },
+        Style::new().bg(UI.side),
+    );
+    frame.buffer_mut().set_style(
+        Rect {
+            y: geometry.status.y,
+            height: 1,
+            ..area
+        },
+        Style::new().bg(UI.bar),
+    );
+    draw_top(frame, geometry, screen);
     for rule in [geometry.upper_rule, geometry.lower_rule] {
         frame.render_widget(
-            Paragraph::new("─".repeat(usize::from(rule.width))).style(dim()),
+            Paragraph::new("─".repeat(usize::from(rule.width)))
+                .style(Style::new().fg(UI.line)),
             rule,
         );
     }
+    if !screen.status.is_empty() {
+        frame.render_widget(
+            Line::styled(
+                pad(
+                    &render::safe_line(screen.status),
+                    usize::from(geometry.lower_rule.width),
+                ),
+                UI.hit,
+            ),
+            geometry.lower_rule,
+        );
+    }
+    if screen.entries.is_empty() {
+        let empty = Rect {
+            y: geometry.upper_rule.y + 1,
+            height: geometry
+                .lower_rule
+                .y
+                .saturating_sub(geometry.upper_rule.y + 1),
+            ..geometry.top
+        };
+        frame.render_widget(
+            Paragraph::new(t("READER_NO_MATCHES", zh, &[]))
+                .wrap(Wrap { trim: false }),
+            empty,
+        );
+        draw_status(frame, geometry.status, screen);
+        return;
+    }
     if let Some(list) = geometry.list {
+        frame.buffer_mut().set_style(
+            Rect {
+                x: 0,
+                width: list.right() + 1,
+                ..list
+            },
+            Style::new().bg(UI.side),
+        );
         draw_list(frame, list, screen);
     }
     if let Some(divider) = geometry.divider {
         frame.render_widget(
             Paragraph::new(vec![Line::raw("│"); usize::from(divider.height)])
-                .style(dim()),
+                .style(Style::new().fg(UI.line)),
             divider,
         );
     }
@@ -1965,85 +1993,140 @@ fn draw(frame: &mut Frame<'_>, geometry: &Geometry, screen: &Screen<'_>) {
     draw_status(frame, geometry.status, screen);
 }
 
-fn draw_top(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    inline_search: bool,
-    screen: &Screen,
-) {
+fn draw_help(frame: &mut Frame<'_>, area: Rect, screen: &Screen, offset: u16) {
     let zh = screen.zh;
-    let width = usize::from(area.width);
-    let count = t(
-        "READER_COUNT_SESSIONS",
-        zh,
-        &[("count", screen.entries.len().to_string())],
+    let mut lines = vec![
+        Line::styled(t("READER_HELP_TITLE", zh, &[]), bold().fg(UI.accent)),
+        Line::default(),
+    ];
+    let scope = render::safe_body(screen.scope);
+    lines.extend(
+        scope
+            .lines()
+            .map(|line| Line::styled(line.to_owned(), dim())),
     );
+    if screen.partial {
+        lines.push(Line::styled(t("READER_PARTIAL", zh, &[]), UI.hit));
+    }
+    let sections = [
+        "READER_HELP_MOVE",
+        "READER_HELP_FIND",
+        "READER_HELP_FILTER",
+        "READER_HELP_EXPORT",
+    ]
+    .map(|key| {
+        let text = t(key, zh, &[]);
+        let mut rows = text.lines();
+        let mut group = vec![Line::styled(
+            rows.next().unwrap_or_default().to_owned(),
+            bold().fg(UI.accent),
+        )];
+        for row in rows {
+            let (keys, description) = row.split_once(' ').unwrap_or((row, ""));
+            group.push(Line::from(vec![
+                Span::styled(pad(keys, 14), bold()),
+                Span::styled(description.to_owned(), dim()),
+            ]));
+        }
+        group
+    });
+    let col = usize::from(area.width) / 2;
+    let wide = sections
+        .iter()
+        .flatten()
+        .all(|line| line.width() + 3 <= col);
+    for pair in sections.chunks(if wide { 2 } else { 1 }) {
+        lines.push(Line::default());
+        for i in 0..pair.iter().map(Vec::len).max().unwrap_or(0) {
+            let mut line = pair[0].get(i).cloned().unwrap_or_default();
+            if let Some(right) = pair.get(1).and_then(|rows| rows.get(i)) {
+                line.push_span(" ".repeat(col - line.width()));
+                line.spans.extend(right.spans.iter().cloned());
+            }
+            lines.push(line);
+        }
+    }
+    lines.push(Line::default());
+    lines.push(Line::styled(render::safe_line(screen.status), UI.hit));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((offset, 0)),
+        area.inner(ratatui::layout::Margin::new(1, 1)),
+    );
+}
+
+fn draw_top(frame: &mut Frame<'_>, geometry: &Geometry, screen: &Screen) {
+    let zh = screen.zh;
+    let top = geometry.top;
     let keyword = screen
         .query
         .keyword
         .as_deref()
-        .filter(|keyword| !keyword.trim().is_empty());
-    let mut right = match keyword {
-        Some(keyword) if inline_search => vec![
-            Span::styled(
-                format!("{} ", t("READER_SEARCH_LABEL", zh, &[])),
-                dim(),
-            ),
-            Span::styled(
-                fit(&render::safe_line(keyword), width / 3),
-                bold().fg(HIT),
-            ),
-            Span::styled(
-                format!(
-                    " · {} · {count}",
-                    t(
-                        if screen.query.mode == Mode::Terms {
-                            "READER_TERMS"
-                        } else {
-                            "READER_PHRASE"
-                        },
-                        zh,
-                        &[]
-                    )
-                ),
-                dim(),
-            ),
-        ],
-        Some(_) => vec![Span::styled(
-            format!(
-                "{} · {count}",
-                t(
-                    if screen.query.mode == Mode::Terms {
-                        "READER_TERMS"
-                    } else {
-                        "READER_PHRASE"
-                    },
-                    zh,
-                    &[]
-                )
-            ),
-            dim(),
-        )],
-        None => vec![Span::styled(count, dim())],
-    };
-    if screen.partial {
-        right.insert(
-            0,
-            Span::styled(
-                format!("{} · ", t("READER_PARTIAL_TAG", zh, &[])),
-                Style::default().fg(HIT),
-            ),
-        );
-    }
-    let left = vec![Span::styled("agent-dump", bold().fg(ACCENT))];
-    let left_w: usize = left.iter().map(Span::width).sum();
-    let right_w: usize = right.iter().map(Span::width).sum();
-    let line = if left_w + 1 + right_w <= width {
-        spread(left, right, width)
+        .filter(|s| !s.trim().is_empty());
+    let mut brand = vec![
+        Span::styled(">_ ", bold().fg(UI.accent)),
+        Span::styled("agent-dump", bold()),
+    ];
+    let mut filters = geometry.filters;
+    if let Some(row) = &mut filters
+        && row.width >= 78
+        && !screen.partial
+        && keyword.is_none()
+        && extra_filter_tags(screen.query).is_empty()
+    {
+        brand.push(Span::styled("  │  ", dim()));
+        let label = Line::from(brand);
+        let used = u16::try_from(label.width()).unwrap();
+        frame.render_widget(label, *row);
+        row.x += used;
+        row.width -= used;
     } else {
-        Line::from(right)
-    };
-    frame.render_widget(Paragraph::new(line), area);
+        let mut parts = Vec::new();
+        if screen.partial {
+            parts.push(t("READER_PARTIAL_TAG", zh, &[]));
+        }
+        if let Some(word) = keyword {
+            if filters.is_none()
+                || screen.state.query.keyword != screen.query.keyword
+            {
+                parts.push(format!(
+                    "s {}",
+                    fit(&render::safe_line(word), usize::from(top.width) / 3)
+                ));
+            }
+            parts.push(t(
+                if screen.query.mode == Mode::Terms {
+                    "READER_TERMS"
+                } else {
+                    "READER_PHRASE"
+                },
+                zh,
+                &[],
+            ));
+        }
+        parts.push(t(
+            "READER_COUNT_SESSIONS",
+            zh,
+            &[("count", screen.entries.len().to_string())],
+        ));
+        let width = usize::from(top.width);
+        let right = Span::styled(
+            fit(&parts.join(" · "), width),
+            if screen.partial {
+                bold().fg(UI.hit)
+            } else {
+                dim()
+            },
+        );
+        if right.width() + 14 > width {
+            brand.clear();
+        }
+        frame.render_widget(spread(brand, vec![right], width), top);
+    }
+    if let Some(row) = filters {
+        draw_filters(frame, row, screen);
+    }
 }
 
 struct FilterChip {
@@ -2070,7 +2153,7 @@ fn filter_chips(screen: &Screen) -> Vec<FilterChip> {
     );
     let (provider_label, provider_active) =
         query.providers.as_ref().map_or_else(
-            || (t("READER_ALL", zh, &[]), false),
+            || (t("READER_CHIP_PROVIDERS", zh, &[]), false),
             |names| {
                 let text = names.iter().cloned().collect::<Vec<_>>().join(",");
                 (render::safe_line(&text), true)
@@ -2084,7 +2167,19 @@ fn filter_chips(screen: &Screen) -> Vec<FilterChip> {
         WindowScope::Range(since, until) => (format!("{since}..{until}"), true),
     };
     let error_active = query.requires_error();
-    let error_label = t("READER_CHIP_ERRORS", zh, &[]);
+    let error_label = t(
+        if error_active {
+            "READER_CHIP_ERRORS"
+        } else {
+            "READER_CHIP_ANY"
+        },
+        zh,
+        &[],
+    );
+    let local =
+        screen.state.query.keyword.as_ref().filter(|key| {
+            Some(*key) != query.keyword.as_ref() && !key.is_empty()
+        });
     let (search_label, search_active) = query
         .keyword
         .as_deref()
@@ -2095,38 +2190,38 @@ fn filter_chips(screen: &Screen) -> Vec<FilterChip> {
         );
     vec![
         FilterChip {
-            key: "[.]",
-            label: here_label,
-            active: here_active,
-            color: ACCENT,
-            max_width: 18,
-        },
-        FilterChip {
-            key: "[p]",
+            key: "p",
             label: provider_label,
             active: provider_active,
-            color: ACCENT,
+            color: UI.accent,
             max_width: 18,
         },
         FilterChip {
-            key: "[d]",
+            key: "d",
             label: window_label,
             active: window_active,
-            color: ACCENT,
+            color: UI.accent,
             max_width: 22,
         },
         FilterChip {
-            key: "[f]",
+            key: ".",
+            label: here_label,
+            active: here_active,
+            color: UI.accent,
+            max_width: 18,
+        },
+        FilterChip {
+            key: "f",
             label: error_label,
             active: error_active,
-            color: ERR,
+            color: UI.error,
             max_width: 12,
         },
         FilterChip {
-            key: "[s]",
-            label: search_label,
-            active: search_active,
-            color: HIT,
+            key: if local.is_some() { "/" } else { "s" },
+            label: local.map_or(search_label, |word| render::safe_line(word)),
+            active: local.is_some() || search_active,
+            color: UI.hit,
             max_width: 24,
         },
     ]
@@ -2162,6 +2257,7 @@ fn draw_filters(frame: &mut Frame<'_>, area: Rect, screen: &Screen) {
         active.extend(inactive);
         active
     };
+    let extras = extra_filter_tags(screen.query);
     let mut spans = Vec::new();
     let mut used = 0usize;
     for index in order {
@@ -2179,19 +2275,25 @@ fn draw_filters(frame: &mut Frame<'_>, area: Rect, screen: &Screen) {
             spans.push(Span::raw(" ".repeat(sep)));
             used += sep;
         }
-        let (key_style, label_style) = if chip.active {
-            (
-                bold().fg(Color::Black).bg(chip.color),
-                bold().fg(chip.color),
-            )
+        let style = if chip.active {
+            bold().fg(chip.color)
         } else {
-            (dim(), dim())
+            dim()
         };
         used += chip.key.width() + 1 + label.width();
-        spans.push(Span::styled(chip.key, key_style));
-        spans.push(Span::styled(format!(" {label}"), label_style));
+        if matches!(chip.key, "s" | "/")
+            && full_width <= width
+            && extras.is_empty()
+        {
+            spans.push(Span::raw(" ".repeat(width - used)));
+            used = width;
+        }
+        spans.push(Span::styled(
+            chip.key,
+            bold().fg(if chip.active { chip.color } else { UI.accent }),
+        ));
+        spans.push(Span::styled(format!(" {label}"), style));
     }
-    let extras = extra_filter_tags(screen.query);
     if !extras.is_empty() {
         let sep = if used > 0 { gap } else { 0 };
         let avail = width.saturating_sub(used + sep);
@@ -2237,14 +2339,54 @@ fn extra_filter_tags(query: &Query) -> String {
     tags.join(" · ")
 }
 
+const fn split_list(area: Rect) -> (Option<Rect>, Rect) {
+    if area.height < 8 {
+        return (None, area);
+    }
+    (
+        Some(Rect { height: 1, ..area }),
+        Rect {
+            y: area.y + 2,
+            height: area.height - 2,
+            ..area
+        },
+    )
+}
+
 fn draw_list(frame: &mut Frame<'_>, area: Rect, screen: &Screen) {
-    if screen.entries.is_empty() {
-        frame.render_widget(
-            Paragraph::new(t("READER_NO_MATCHES", screen.zh, &[]))
-                .wrap(Wrap { trim: false }),
-            area,
+    let (header, area) = split_list(area);
+    if let Some(header) = header {
+        let state = screen.state;
+        let title = Span::styled(
+            t("READER_LIST", screen.zh, &[]),
+            if state.body_focus {
+                bold()
+            } else {
+                bold().fg(UI.accent)
+            },
         );
-        return;
+        let count = if state.marked.is_empty() {
+            Span::styled(
+                format!("{} / {}", state.selected + 1, screen.entries.len()),
+                dim(),
+            )
+        } else {
+            Span::styled(
+                format!(
+                    "✓ {}",
+                    t(
+                        "READER_SELECTED",
+                        screen.zh,
+                        &[("count", state.marked.len().to_string())]
+                    )
+                ),
+                bold().fg(UI.accent),
+            )
+        };
+        frame.render_widget(
+            spread(vec![title], vec![count], usize::from(header.width)),
+            header,
+        );
     }
     let width = usize::from(area.width);
     let height = usize::from(area.height);
@@ -2270,7 +2412,13 @@ fn draw_list(frame: &mut Frame<'_>, area: Rect, screen: &Screen) {
         if slot.header {
             item.push((
                 slot.top,
-                Line::styled(format!("  {}", entry.day), dim()),
+                Line::from(vec![
+                    Span::styled(format!("{} ", entry.day), dim()),
+                    Span::styled(
+                        "─".repeat(width.saturating_sub(entry.day.width() + 1)),
+                        UI.line,
+                    ),
+                ]),
             ));
         }
         item.extend(
@@ -2422,58 +2570,27 @@ fn append_place(base: String, place: &str, avail: usize) -> String {
 }
 
 fn format_entry_meta(entry: &Entry, provider: usize, avail: usize) -> String {
-    let mut tail = Vec::new();
-    if !entry.model.is_empty() {
-        let model = if entry.place.is_empty() {
-            entry.model.clone()
-        } else {
-            fit_model(&entry.model, 18)
-        };
-        tail.push(model);
-    }
-    if !entry.place.is_empty() {
-        tail.push(entry.place.clone());
-    }
-    let full = if tail.is_empty() {
-        format!(
-            "{} {} {:>7}",
-            pad(&entry.provider, provider + 1),
-            entry.time,
-            entry.count
-        )
+    let provider = pad(&entry.provider, provider.min(12));
+    let model = fit_model(&entry.model, 18);
+    let prefix = if model.is_empty() {
+        provider
     } else {
-        format!(
-            "{} {} {:>7} · {}",
-            pad(&entry.provider, provider + 1),
-            entry.time,
-            entry.count,
-            tail.join(" · ")
-        )
+        format!("{provider}  {model}")
     };
-    if full.width() <= avail || entry.model.is_empty() {
-        return full;
-    }
-    // Compact layout when the full line overflows: keep provider, compact
-    // time, full/middle-elided model (preserving version suffix), and fill
-    // any remaining columns with the truncated workspace name.
-    let prov = fit(&entry.provider, 12);
-    let med_time = compact_time(&entry.time, false);
-    let short_time = compact_time(&entry.time, true);
-
-    let candidates = [
-        format!("{prov} {med_time} {}", entry.count),
-        format!("{prov} {med_time}"),
-        format!("{prov} {short_time}"),
-        fit(&entry.provider, 8),
-    ];
-    let sep = " · ";
-    for prefix in &candidates {
-        let prefix_sep = prefix.width() + sep.width();
-        if prefix_sep + entry.model.width() <= avail {
-            let base = format!("{prefix}{sep}{}", entry.model);
-            return append_place(base, &entry.place, avail);
+    for time in [
+        compact_time(&entry.time, false),
+        compact_time(&entry.time, true),
+    ] {
+        let room = avail.saturating_sub(time.width() + 1);
+        if prefix.width() <= room {
+            let left = append_place(prefix, &entry.place, room);
+            return format!("{} {time}", pad(&left, room));
         }
     }
+    if entry.model.is_empty() {
+        return append_place(fit(&entry.provider, avail), &entry.place, avail);
+    }
+    let sep = " · ";
     if sep.width() + entry.model.width() + 3 <= avail {
         let prov_room = avail - sep.width() - entry.model.width();
         let short_prov = fit(&entry.provider, prov_room);
@@ -2481,11 +2598,7 @@ fn format_entry_meta(entry: &Entry, provider: usize, avail: usize) -> String {
         return append_place(base, &entry.place, avail);
     }
     // Still tight: give the model enough room for a distinguishing suffix.
-    let tight_prefixes = [
-        candidates[2].clone(),
-        candidates[3].clone(),
-        fit(&entry.provider, 5),
-    ];
+    let tight_prefixes = [fit(&entry.provider, 8), fit(&entry.provider, 5)];
     for prefix in &tight_prefixes {
         let prefix_sep = prefix.width() + sep.width();
         if prefix_sep + 6 <= avail {
@@ -2504,43 +2617,51 @@ fn entry_lines(
 ) -> Vec<Line<'static>> {
     let state = screen.state;
     let selected = index == state.selected;
-    let bar = if selected {
-        Span::styled(
-            "▎ ",
-            Style::default().fg(if state.body_focus { DIM } else { ACCENT }),
-        )
+    let focused = selected && !state.body_focus;
+    let marked = state.marked.contains(&index);
+    let prefix = if marked && selected {
+        "›✓"
+    } else if marked {
+        "✓ "
+    } else if selected {
+        "› "
     } else {
-        Span::raw("  ")
-    };
-    let inner = width.saturating_sub(4);
-    let title = pad(&entry.title, inner);
-    let mark = if state.marked.contains(&index) {
-        " ●"
-    } else {
-        ""
+        "  "
     };
     let avail = width.saturating_sub(2);
+    let title = if focused {
+        bold().fg(UI.accent)
+    } else if selected {
+        bold()
+    } else {
+        Style::new()
+    };
     let meta = format_entry_meta(entry, provider, avail);
     let mut lines = vec![
         Line::from(vec![
-            bar.clone(),
-            Span::styled(
-                title,
-                if selected { bold() } else { Style::default() },
-            ),
-            Span::styled(mark, Style::default().fg(ACCENT)),
+            Span::styled(prefix, bold().fg(UI.accent)),
+            Span::styled(pad(&entry.title, avail), title),
         ]),
-        Line::from(vec![bar.clone(), Span::styled(fit(&meta, avail), dim())]),
+        Line::styled(format!("  {}", pad(&meta, avail)), dim()),
     ];
     if !entry.snippet.is_empty() {
-        let mut spans = vec![bar];
+        let mut spans = vec![Span::raw("  ")];
         spans.extend(highlight(
-            &fit(&entry.snippet, width.saturating_sub(2)),
+            &pad(&entry.snippet, avail),
             screen.finder,
-            Style::default(),
-            bold().fg(HIT),
+            dim(),
+            bold().fg(UI.hit),
         ));
         lines.push(Line::from(spans));
+    }
+    if selected {
+        for line in &mut lines {
+            line.style = Style::new().bg(if focused {
+                UI.selection
+            } else {
+                UI.passive
+            });
+        }
     }
     lines
 }
@@ -2600,7 +2721,7 @@ fn draw_body(frame: &mut Frame<'_>, area: Rect, screen: &Screen) {
         let width = usize::from(header.width);
         let position = position(screen);
         let title_style = if state.body_focus {
-            bold().fg(ACCENT)
+            bold().fg(UI.accent)
         } else {
             bold()
         };
@@ -2610,11 +2731,18 @@ fn draw_body(frame: &mut Frame<'_>, area: Rect, screen: &Screen) {
             Paragraph::new(vec![
                 spread(
                     vec![Span::styled(title, title_style)],
-                    vec![Span::styled(position, dim())],
+                    vec![Span::styled(
+                        position,
+                        if state.hits.is_empty() {
+                            dim()
+                        } else {
+                            bold().fg(UI.hit)
+                        },
+                    )],
                     width,
                 ),
                 Line::styled(fit(&entry.meta, width), dim()),
-                Line::styled("─".repeat(width), dim()),
+                Line::styled("─".repeat(width), UI.line),
             ]),
             header,
         );
@@ -2641,7 +2769,15 @@ fn draw_body(frame: &mut Frame<'_>, area: Rect, screen: &Screen) {
         .view
         .rows
         .iter()
-        .map(|row| body_line(row, gutter, body_width, state.finder.as_ref()))
+        .map(|row| {
+            body_line(
+                row,
+                gutter,
+                body_width,
+                state.finder.as_ref(),
+                state.body_focus,
+            )
+        })
         .collect::<Vec<_>>();
     frame.render_widget(
         Paragraph::new(lines),
@@ -2669,55 +2805,45 @@ fn body_line(
     gutter: usize,
     width: usize,
     finder: Option<&TextQuery>,
+    body_focus: bool,
 ) -> Line<'static> {
-    let gutter_style = match row.row.kind {
-        Kind::User => Style::default().fg(ACCENT),
-        Kind::ToolError if !row.row.gutter.is_empty() => {
-            Style::default().fg(ERR)
-        }
-        _ => dim(),
+    let focused = body_focus && row.focused;
+    let marker = if row.marker.is_empty() && focused {
+        Span::styled("▎ ", UI.accent)
+    } else {
+        Span::styled(pad(row.marker, 2), UI.hit)
     };
     let mut spans = vec![
-        Span::styled(pad(row.marker, 2), Style::default().fg(HIT)),
-        Span::styled(pad(&row.row.gutter, gutter - 2), gutter_style),
+        marker,
+        Span::styled(pad(&row.row.gutter, gutter - 2), dim()),
     ];
     let text = row.row.text.clone();
     match row.row.kind {
-        Kind::User => {
-            let used = gutter + text.width();
-            spans.push(Span::styled(text, bold().fg(ACCENT)));
-            let rule_len = width.saturating_sub(used + 1);
-            if rule_len >= 2 {
-                spans.push(Span::styled(
-                    format!(" {}", "─".repeat(rule_len)),
-                    dim(),
-                ));
-            }
-        }
+        Kind::User => spans.push(Span::styled(text, bold().fg(UI.accent))),
         Kind::Assistant => spans.push(Span::styled(text, bold())),
         Kind::Role => spans.push(Span::styled(text, dim())),
         Kind::ToolOk => {
             if let Some(rest) = text.strip_prefix("✓ ") {
-                spans.push(Span::styled("✓ ", Style::default().fg(OK)));
+                spans.push(Span::styled("✓ ", Style::default().fg(UI.accent)));
                 push_tool_name_target(&mut spans, rest);
             } else {
-                spans.push(Span::styled(text, Style::default().fg(OK)));
+                spans.push(Span::styled(text, Style::default().fg(UI.accent)));
             }
         }
         Kind::ToolError => {
             if let Some(rest) = text.strip_prefix("✗ ") {
-                spans.push(Span::styled("✗ ", bold().fg(ERR)));
+                spans.push(Span::styled("✗ ", bold().fg(UI.error)));
                 spans.push(Span::styled(
                     rest.to_owned(),
-                    Style::default().fg(ERR),
+                    Style::default().fg(UI.error),
                 ));
             } else {
-                spans.push(Span::styled(text, Style::default().fg(ERR)));
+                spans.push(Span::styled(text, Style::default().fg(UI.error)));
             }
         }
         Kind::Tool => {
             if let Some(rest) = text.strip_prefix("▾ ") {
-                spans.push(Span::styled("▾ ", Style::default().fg(ACCENT)));
+                spans.push(Span::styled("▾ ", Style::default().fg(UI.accent)));
                 spans.push(Span::styled(rest.to_owned(), bold()));
             } else if let Some(rest) = text.strip_prefix("· ") {
                 spans.push(Span::styled("· ", dim()));
@@ -2731,14 +2857,21 @@ fn body_line(
             finder,
             Style::default(),
             if row.active {
-                bold().fg(Color::Black).bg(HIT)
+                bold()
+                    .fg(UI.hit)
+                    .add_modifier(ratatui::style::Modifier::REVERSED)
             } else {
-                bold().fg(HIT)
+                bold().fg(UI.hit)
             },
         )),
         Kind::Blank => {}
     }
-    Line::from(spans)
+    let mut line = Line::from(spans);
+    if focused {
+        line.push_span(" ".repeat(width.saturating_sub(line.width())));
+        line.style = Style::new().bg(UI.passive);
+    }
+    line
 }
 
 fn push_tool_name_target(spans: &mut Vec<Span<'static>>, rest: &str) {
@@ -2757,7 +2890,10 @@ fn draw_scrollbar(
     total: usize,
 ) {
     let height = usize::from(area.height);
-    if view.rows.is_empty() || height == 0 {
+    if view.rows.is_empty()
+        || height == 0
+        || (view.first == 0 && view.last + 1 == total)
+    {
         return;
     }
     let start = view.first * height / total;
@@ -2765,17 +2901,13 @@ fn draw_scrollbar(
     let lines = (0..height)
         .map(|y| {
             if (start..start + length).contains(&y) {
-                Line::styled("┃", Style::default().fg(ACCENT))
+                Line::styled("┃", Style::default().fg(UI.accent))
             } else {
                 Line::styled("│", dim())
             }
         })
         .collect::<Vec<_>>();
     frame.render_widget(Paragraph::new(lines), area);
-}
-
-fn badge(label: &str) -> Span<'static> {
-    Span::styled(format!(" {label} "), bold().fg(Color::Black).bg(ACCENT))
 }
 
 fn draw_status(frame: &mut Frame<'_>, area: Rect, screen: &Screen) {
@@ -2791,14 +2923,17 @@ fn draw_status(frame: &mut Frame<'_>, area: Rect, screen: &Screen) {
             zh,
             &[],
         );
-        let label = badge(&label);
+        let label = badge(&label, UI.accent);
         let room = width.saturating_sub(label.width() + 4);
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 label,
-                Span::styled(" › ", Style::default().fg(ACCENT)),
-                Span::raw(fit(&render::safe_line(input), room)),
-                Span::styled("▏", Style::default().fg(ACCENT)),
+                Span::styled(" › ", Style::default().fg(UI.accent)),
+                Span::raw(take_suffix(
+                    &render::safe_line(input).chars().collect::<Vec<_>>(),
+                    room,
+                )),
+                Span::styled("▏", Style::default().fg(UI.accent)),
             ])),
             area,
         );
@@ -2806,43 +2941,49 @@ fn draw_status(frame: &mut Frame<'_>, area: Rect, screen: &Screen) {
     }
     let mode = if state.context.is_some() {
         "READER_MODE_EXCERPT"
-    } else if screen.finder.is_some() || !state.hits.is_empty() {
+    } else if screen.finder.is_some() || state.finder.is_some() {
         "READER_MODE_SEARCH"
+    } else if state.body_focus {
+        "READER_MODE_BODY"
     } else {
         "READER_MODE_BROWSE"
     };
-    let label = badge(&t(mode, zh, &[]));
-    let right = if screen.status.is_empty() {
-        let mut parts = Vec::new();
-        if !state.marked.is_empty() {
-            parts.push(t(
-                "READER_SELECTED",
-                zh,
-                &[("count", state.marked.len().to_string())],
-            ));
-        }
-        if !screen.entries.is_empty() {
-            parts.push(format!(
-                "{} / {}",
-                state.selected + 1,
-                screen.entries.len()
-            ));
-        }
-        Span::styled(
-            fit(&parts.join(" · "), width.saturating_sub(label.width() + 1)),
-            dim(),
+    let label = badge(
+        &t(mode, zh, &[]),
+        if state.context.is_some() || !state.hits.is_empty() {
+            UI.hit
+        } else {
+            UI.accent
+        },
+    );
+    let export = if screen.entries.is_empty() {
+        String::new()
+    } else if let Some(range) = state.context_range(state.body.total) {
+        t(
+            "READER_EXPORT_EXCERPT",
+            zh,
+            &[
+                ("start", (range.start + 1).to_string()),
+                ("end", range.end.to_string()),
+            ],
+        )
+    } else if !state.marked.is_empty() {
+        t(
+            "READER_EXPORT_SELECTED",
+            zh,
+            &[("count", state.marked.len().to_string())],
         )
     } else {
-        Span::styled(
-            fit(
-                &render::safe_line(screen.status),
-                width.saturating_sub(label.width() + 2),
-            ),
-            Style::default().fg(HIT),
-        )
+        t("READER_EXPORT_CURRENT", zh, &[])
     };
+    let right = Span::styled(
+        fit(&export, width.saturating_sub(label.width() + 1)),
+        bold().fg(UI.accent),
+    );
     let hints = t(
-        if state.context.is_some() {
+        if screen.entries.is_empty() {
+            "READER_HINTS_EMPTY"
+        } else if state.context.is_some() {
             "READER_HINTS_EXCERPT"
         } else if !state.hits.is_empty() {
             "READER_HINTS_HITS"
@@ -2854,7 +2995,7 @@ fn draw_status(frame: &mut Frame<'_>, area: Rect, screen: &Screen) {
         zh,
         &[],
     );
-    let mut room = width.saturating_sub(label.width() + right.width() + 2);
+    let mut room = width.saturating_sub(label.width() + right.width() + 1);
     let mut left = vec![label];
     for hint in hints.split(" · ") {
         let (key, text) = hint.split_once(' ').unwrap_or((hint, ""));
@@ -2874,6 +3015,7 @@ fn draw_status(frame: &mut Frame<'_>, area: Rect, screen: &Screen) {
 mod tests {
     use super::*;
     use agent_dump_core::session::{Session, Stats, timestamp::Timestamp};
+    use ratatui::style::Modifier;
     use ratatui::{Terminal, backend::TestBackend};
 
     fn session(messages: Vec<Message>) -> SessionData {
@@ -3281,19 +3423,20 @@ mod tests {
             };
             if width >= 140 {
                 let filter_row = row_text(1);
-                assert!(filter_row.contains("[.] agent-dump"), "{filter_row}");
-                assert!(filter_row.contains("[p] codex"), "{filter_row}");
-                assert!(filter_row.contains("[d] 30d"), "{filter_row}");
-                assert!(filter_row.contains("[f] errors"), "{filter_row}");
-                assert!(filter_row.contains("[s] panic"), "{filter_row}");
+                assert!(filter_row.contains(". agent-dump"), "{filter_row}");
+                assert!(filter_row.contains("p codex"), "{filter_row}");
+                assert!(filter_row.contains("d 30d"), "{filter_row}");
+                assert!(filter_row.contains("f errors"), "{filter_row}");
+                assert!(filter_row.contains("s panic"), "{filter_row}");
                 let full: String = (0..height).map(row_text).collect();
                 assert!(full.contains("gpt-5-codex"), "{full}");
+                assert!(full.contains("e export current"), "{full}");
                 assert!(full.contains("✗ Bash cargo test"), "{full}");
                 // Verify User vs Assistant role header visual distinction.
                 let user_cell = buf
                     .content
                     .iter()
-                    .find(|cell| cell.symbol() == "u" && cell.fg == ACCENT)
+                    .find(|cell| cell.symbol() == "u" && cell.fg == UI.accent)
                     .expect("expected accented user header cell");
                 assert!(user_cell.modifier.contains(Modifier::BOLD));
                 let assistant_row = (0..height)
@@ -3304,11 +3447,11 @@ mod tests {
                 let assistant_cell = &buf.content
                     [usize::from(assistant_row) * usize::from(width) + col];
                 assert!(assistant_cell.modifier.contains(Modifier::BOLD));
-                assert_ne!(assistant_cell.fg, DIM);
+                assert_ne!(assistant_cell.fg, UI.dim);
             }
             let status_row = row_text(height - 1);
             assert!(
-                status_row.contains("Search") || status_row.contains("Browse"),
+                status_row.contains("Search"),
                 "width={width} height={height} status={status_row:?}"
             );
         }
@@ -3372,7 +3515,7 @@ mod tests {
         state.search(Some(&data));
         state.rebuild(Some(&data), None, false);
         state.body.set_width(40);
-        state.jump(Some(&data));
+        state.jump(Some(&data), 16);
         state.expanded = true;
         state.rebuild(Some(&data), None, false);
         assert_eq!(
@@ -3437,6 +3580,11 @@ mod tests {
             meta: String::new(),
             uri: "claude://s1".into(),
         };
+
+        assert_eq!(
+            format_entry_meta(&make("Claude Code", "", "go"), 11, 16),
+            "Claude Code · go"
+        );
 
         // 90-col split list width (avail=30): claude-sonnet-4-5 vs -4-6 stay distinct.
         let s45 = format_entry_meta(
@@ -3570,7 +3718,10 @@ mod tests {
         let short_place =
             format_entry_meta(&make("Codex", "gpt-5.4-codex", "go"), 5, 46);
         assert!(short_place.width() <= 46, "{short_place:?}");
-        assert!(short_place.ends_with(" · go"), "{short_place:?}");
+        assert!(
+            short_place.contains(" · go") && short_place.ends_with("14:20"),
+            "{short_place:?}"
+        );
     }
 
     #[test]
@@ -3620,7 +3771,7 @@ mod tests {
             state.body.set_width(
                 usize::from(content.width) - gutter_width(state.body.total) - 2,
             );
-            state.jump(Some(&data));
+            state.jump(Some(&data), usize::from(content.height));
             let query = Query::default();
             let mut terminal =
                 Terminal::new(TestBackend::new(100, 24)).unwrap();
