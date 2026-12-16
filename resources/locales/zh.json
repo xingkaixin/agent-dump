@@ -446,6 +446,7 @@
   "READER_MODE_BROWSE": "列表",
   "READER_MODE_SEARCH": "搜索",
   "READER_MODE_EXCERPT": "摘录",
+  "READER_HINTS_EMPTY": "s 修改搜索 · c 清除关键词 · d 天数 · ? 帮助",
   "READER_HINTS_LIST": "↑↓ 移动 · Enter 阅读 · 空格 标记 · / 查找 · ? 帮助 · q 退出",
   "READER_HINTS_BODY": "← 列表 · Enter 工具详情 · / 查找 · C 引用 · ? 帮助 · q 退出",
   "READER_HINTS_HITS": "n/N 切换命中 · x 摘录 · c 清除 · ? 帮助 · Enter 工具详情",

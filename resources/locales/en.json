@@ -446,6 +446,7 @@
   "READER_MODE_BROWSE": "List",
   "READER_MODE_SEARCH": "Search",
   "READER_MODE_EXCERPT": "Excerpt",
+  "READER_HINTS_EMPTY": "s search · c clear · d days · ? help",
   "READER_HINTS_LIST": "↑↓ move · Enter read · Space mark · / find · ? help · q quit",
   "READER_HINTS_BODY": "← list · Enter details · / find · C cite · ? help · q quit",
   "READER_HINTS_HITS": "n/N hits · x excerpt · c clear · ? help · Enter details",

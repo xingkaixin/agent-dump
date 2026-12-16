@@ -367,7 +367,7 @@ impl Reader {
         self.state.rebuild(data, error, self.zh);
         self.measure()?;
         if jump {
-            self.state.jump(data);
+            self.state.jump(data, self.page);
         }
         Ok(())
     }
@@ -899,9 +899,15 @@ impl State {
             .unwrap_or_default();
     }
 
-    fn jump(&mut self, data: Option<&SessionData>) {
+    fn jump(&mut self, data: Option<&SessionData>, page: usize) {
         if let (Some(data), Some(&message)) = (data, self.hits.get(self.hit)) {
-            self.body.locate(data, message, self.finder.as_ref());
+            let before = if self.context.is_some() {
+                page / 2
+            } else {
+                2.min(page.saturating_sub(1))
+            };
+            self.body
+                .locate(data, message, self.finder.as_ref(), before);
         }
     }
 
@@ -1206,6 +1212,7 @@ impl Body {
         data: &SessionData,
         message: usize,
         finder: Option<&TextQuery>,
+        before: usize,
     ) {
         let Some(chunk) = self.chunk_of(message) else {
             return;
@@ -1220,7 +1227,7 @@ impl Body {
             .unwrap_or(0);
         self.top = (chunk, row);
         self.active = Some((chunk, row));
-        self.up(Some(data), 2);
+        self.up(Some(data), before);
         self.focused = Some(chunk);
     }
 
@@ -1991,8 +1998,13 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect, screen: &Screen, offset: u16) {
     let mut lines = vec![
         Line::styled(t("READER_HELP_TITLE", zh, &[]), bold().fg(UI.accent)),
         Line::default(),
-        Line::styled(render::safe_line(screen.scope), dim()),
     ];
+    let scope = render::safe_body(screen.scope);
+    lines.extend(
+        scope
+            .lines()
+            .map(|line| Line::styled(line.to_owned(), dim())),
+    );
     if screen.partial {
         lines.push(Line::styled(t("READER_PARTIAL", zh, &[]), UI.hit));
     }
@@ -2075,8 +2087,13 @@ fn draw_top(frame: &mut Frame<'_>, geometry: &Geometry, screen: &Screen) {
             parts.push(t("READER_PARTIAL_TAG", zh, &[]));
         }
         if let Some(word) = keyword {
-            if filters.is_none() {
-                parts.push(render::safe_line(word));
+            if filters.is_none()
+                || screen.state.query.keyword != screen.query.keyword
+            {
+                parts.push(format!(
+                    "s {}",
+                    fit(&render::safe_line(word), usize::from(top.width) / 3)
+                ));
             }
             parts.push(t(
                 if screen.query.mode == Mode::Terms {
@@ -2599,7 +2616,9 @@ fn entry_lines(
     let selected = index == state.selected;
     let focused = selected && !state.body_focus;
     let marked = state.marked.contains(&index);
-    let prefix = if marked {
+    let prefix = if marked && selected {
+        "›✓"
+    } else if marked {
         "✓ "
     } else if selected {
         "› "
@@ -2709,7 +2728,14 @@ fn draw_body(frame: &mut Frame<'_>, area: Rect, screen: &Screen) {
             Paragraph::new(vec![
                 spread(
                     vec![Span::styled(title, title_style)],
-                    vec![Span::styled(position, dim())],
+                    vec![Span::styled(
+                        position,
+                        if state.hits.is_empty() {
+                            dim()
+                        } else {
+                            bold().fg(UI.hit)
+                        },
+                    )],
                     width,
                 ),
                 Line::styled(fit(&entry.meta, width), dim()),
@@ -2861,7 +2887,10 @@ fn draw_scrollbar(
     total: usize,
 ) {
     let height = usize::from(area.height);
-    if view.rows.is_empty() || height == 0 {
+    if view.rows.is_empty()
+        || height == 0
+        || (view.first == 0 && view.last + 1 == total)
+    {
         return;
     }
     let start = view.first * height / total;
@@ -2949,7 +2978,9 @@ fn draw_status(frame: &mut Frame<'_>, area: Rect, screen: &Screen) {
         bold().fg(UI.accent),
     );
     let hints = t(
-        if state.context.is_some() {
+        if screen.entries.is_empty() {
+            "READER_HINTS_EMPTY"
+        } else if state.context.is_some() {
             "READER_HINTS_EXCERPT"
         } else if !state.hits.is_empty() {
             "READER_HINTS_HITS"
@@ -2961,7 +2992,7 @@ fn draw_status(frame: &mut Frame<'_>, area: Rect, screen: &Screen) {
         zh,
         &[],
     );
-    let mut room = width.saturating_sub(label.width() + right.width() + 2);
+    let mut room = width.saturating_sub(label.width() + right.width() + 1);
     let mut left = vec![label];
     for hint in hints.split(" · ") {
         let (key, text) = hint.split_once(' ').unwrap_or((hint, ""));
@@ -3481,7 +3512,7 @@ mod tests {
         state.search(Some(&data));
         state.rebuild(Some(&data), None, false);
         state.body.set_width(40);
-        state.jump(Some(&data));
+        state.jump(Some(&data), 16);
         state.expanded = true;
         state.rebuild(Some(&data), None, false);
         assert_eq!(
@@ -3732,7 +3763,7 @@ mod tests {
             state.body.set_width(
                 usize::from(content.width) - gutter_width(state.body.total) - 2,
             );
-            state.jump(Some(&data));
+            state.jump(Some(&data), usize::from(content.height));
             let query = Query::default();
             let mut terminal =
                 Terminal::new(TestBackend::new(100, 24)).unwrap();
