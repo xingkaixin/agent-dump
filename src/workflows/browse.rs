@@ -188,10 +188,11 @@ fn entry(
     let place = std::path::Path::new(&location)
         .file_name()
         .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    let uri = format!("{scheme}{}", session.id);
     let meta = [
-        provider,
-        session.model.as_str(),
+        uri.as_str(),
         location.as_str(),
+        session.model.as_str(),
         count.as_str(),
         &format!(
             "{} → {}",
@@ -225,7 +226,7 @@ fn entry(
             render::safe_line(snippet)
         },
         meta: render::safe_line(&meta),
-        uri: format!("{scheme}{}", session.id),
+        uri,
     }
 }
 
