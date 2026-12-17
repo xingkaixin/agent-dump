@@ -4,7 +4,7 @@ use crate::session::{
     ImagePart, Message, Part, PlanPart, Stats, TextPart, ToolPart,
 };
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 const XAI: &str = "_x.ai/session/update";
@@ -16,12 +16,13 @@ pub struct Transcript {
     pub stats: Stats,
     pub prompt: Option<String>,
     pub model: Option<String>,
+    pub subtargets: Vec<String>,
 }
 
-struct Event<'a> {
-    xai: bool,
+pub(super) struct Event<'a> {
+    pub(super) xai: bool,
     params: &'a Value,
-    update: &'a Value,
+    pub(super) update: &'a Value,
     time: i64,
     inferred: bool,
 }
@@ -99,15 +100,28 @@ fn prompt_index(value: &Value) -> Option<i64> {
         .filter(|n| n.unsigned_abs() <= SAFE.unsigned_abs())
 }
 
-fn unpack(record: &Value, fallback: i64) -> Option<Event<'_>> {
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "Seconds are range-checked to fit safely in integer milliseconds"
+)]
+fn timestamp_seconds_ms(value: &Value) -> Option<i64> {
+    let seconds = value.as_f64()?;
+    if !seconds.is_finite() || seconds < 0.0 || seconds > (SAFE / 1000) as f64 {
+        return None;
+    }
+    Some((seconds * 1000.0).round_ties_even() as i64)
+}
+
+pub(super) fn unpack(record: &Value, fallback: i64) -> Option<Event<'_>> {
     let params = record
         .get("params")
         .filter(|params| params.is_object())
         .unwrap_or(record);
     let update = params.get("update").filter(|update| update.is_object())?;
-    let time = safe(&params["_meta"]["agentTimestampMs"], SAFE).or_else(|| {
-        safe(&record["timestamp"], SAFE / 1000).map(|seconds| seconds * 1000)
-    });
+    let time = safe(&params["_meta"]["agentTimestampMs"], SAFE)
+        .or_else(|| safe(&record["timestamp_us"], SAFE).map(|us| us / 1000))
+        .or_else(|| timestamp_seconds_ms(&record["timestamp"]));
     Some(Event {
         xai: record["method"] == XAI,
         params,
@@ -230,7 +244,7 @@ fn usage(update: &Value) -> Option<Usage> {
     })
 }
 
-fn canonical(records: &[Value], fallback: i64) -> Vec<usize> {
+pub(super) fn canonical(records: &[Value], fallback: i64) -> Vec<usize> {
     let mut surviving = Vec::new();
     let mut starts = Vec::new();
     let mut has_seen = false;
@@ -306,8 +320,92 @@ fn tool_title(name: &str) -> &str {
         "search_replace" => "edit",
         "todo_write" => "todo",
         "web_fetch" => "web fetch",
+        "web_search" => "web search",
+        "x_search" => "x search",
         _ => name,
     }
+}
+
+fn normalize_tool_name(raw: &str) -> Option<String> {
+    let head = raw.split_once(": ").map_or(raw, |(prefix, _)| prefix);
+    let stripped = head.trim().trim_end_matches(':').trim();
+    if stripped.is_empty() {
+        return None;
+    }
+    Some(
+        stripped
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join("_")
+            .to_lowercase(),
+    )
+}
+
+fn variant_tool_name(value: &Value) -> Option<&'static str> {
+    match string(value)?.as_str() {
+        "XSearch" => Some("x_search"),
+        "WebSearch" => Some("web_search"),
+        _ => None,
+    }
+}
+
+fn tool_name(update: &Value) -> String {
+    if let Some(name) = string(&update["_meta"]["x.ai/tool"]["name"]) {
+        return name;
+    }
+    if let Some(name) = variant_tool_name(&update["rawInput"]["variant"]) {
+        return name.into();
+    }
+    string(&update["title"])
+        .and_then(|raw| normalize_tool_name(&raw))
+        .unwrap_or_else(|| "tool".into())
+}
+
+fn informative_tool_title(raw: &str, tool: &str) -> Option<String> {
+    let stripped = if raw.contains(": ") {
+        raw.trim()
+    } else {
+        raw.trim().trim_end_matches(':').trim()
+    };
+    if stripped.is_empty() {
+        return None;
+    }
+    let normalized = stripped
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("_")
+        .to_lowercase();
+    let base = tool_title(tool)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("_")
+        .to_lowercase();
+    if normalized == tool.to_lowercase() || normalized == base {
+        return None;
+    }
+    Some(stripped.to_owned())
+}
+
+fn is_spawn_subagent_tool(tool: &ToolPart) -> bool {
+    tool.tool == "spawn_subagent"
+        || tool
+            .state
+            .get("input")
+            .and_then(|input| input["variant"].as_str())
+            == Some("Task")
+}
+
+fn extract_subagent_id_from_output(output: &Value) -> Option<String> {
+    let body = match output {
+        Value::String(s) => s.as_str(),
+        Value::Object(map) => map.get("text").and_then(Value::as_str)?,
+        _ => return None,
+    };
+    body.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("subagent_id:")?;
+        let id = rest.trim();
+        (!id.is_empty()).then(|| id.to_owned())
+    })
 }
 
 fn output(update: &Value) -> Option<Value> {
@@ -333,11 +431,17 @@ fn output(update: &Value) -> Option<Value> {
     })
 }
 
-fn tool(update: &Value, call: String, time: i64) -> Part {
+fn tool(update: &Value, call: String, time: i64) -> (Part, bool) {
     let native = &update["_meta"]["x.ai/tool"];
-    let name = string(&native["name"])
-        .or_else(|| string(&update["title"]))
-        .unwrap_or_else(|| "tool".into());
+    let has_native_name = string(&native["name"]).is_some();
+    let name = tool_name(update);
+    let display_title = if has_native_name {
+        tool_title(&name).into()
+    } else {
+        string(&update["title"])
+            .and_then(|raw| informative_tool_title(&raw, &name))
+            .unwrap_or_else(|| tool_title(&name).into())
+    };
     let mut metadata = Map::new();
     if let Some(kind) = native
         .get("kind")
@@ -349,31 +453,43 @@ fn tool(update: &Value, call: String, time: i64) -> Part {
     if let Some(locations) = update.get("locations") {
         metadata.insert("locations".into(), locations.clone());
     }
-    Part::Tool(Box::new(ToolPart {
-        subagent_type: None,
-        title: tool_title(&name).into(),
-        tool: name,
-        call_id: call,
-        state: Map::from_iter([
-            (
-                "status".into(),
-                status(&update["status"]).unwrap_or("running").into(),
-            ),
-            (
-                "input".into(),
-                update.get("rawInput").cloned().unwrap_or_default(),
-            ),
-            ("output".into(), Value::Null),
-            ("metadata".into(), metadata.into()),
-        ]),
-        time_created: time,
-        nickname: None,
-        subagent_id: None,
-    }))
+    (
+        Part::Tool(Box::new(ToolPart {
+            subagent_type: None,
+            title: display_title,
+            tool: name,
+            call_id: call,
+            state: Map::from_iter([
+                (
+                    "status".into(),
+                    status(&update["status"]).unwrap_or("running").into(),
+                ),
+                (
+                    "input".into(),
+                    update.get("rawInput").cloned().unwrap_or_default(),
+                ),
+                ("output".into(), Value::Null),
+                ("metadata".into(), metadata.into()),
+            ]),
+            time_created: time,
+            nickname: None,
+            subagent_id: None,
+        })),
+        has_native_name,
+    )
+}
+
+struct SpawnEvent {
+    message_index: Option<usize>,
+    child_id: String,
+    subagent_type: Option<String>,
+    description: Option<String>,
+    tool_call_id: Option<String>,
 }
 
 #[derive(Default)]
 struct Builder {
+    session_id: String,
     messages: Vec<Message>,
     prompt: Option<String>,
     model: Option<String>,
@@ -383,6 +499,9 @@ struct Builder {
     assistant_prompt: Option<String>,
     latest_plan: Option<(usize, usize)>,
     tools: HashMap<String, (usize, usize)>,
+    native_tools: HashSet<String>,
+    subtargets: Vec<String>,
+    spawns: Vec<SpawnEvent>,
 }
 
 impl Builder {
@@ -417,12 +536,24 @@ impl Builder {
                 }
             }
             "subagent_spawned" => {
-                if let Some(index) = self.active("assistant")
-                    && self.messages[index].subagent_id.is_none()
+                let Some(child_id) = string(&update["child_session_id"])
+                    .or_else(|| string(&update["subagent_id"]))
+                else {
+                    return;
+                };
+                if child_id != self.session_id
+                    && !self.subtargets.contains(&child_id)
                 {
-                    self.messages[index].subagent_id =
-                        string(&update["child_session_id"]);
+                    self.subtargets.push(child_id.clone());
                 }
+                self.spawns.push(SpawnEvent {
+                    message_index: self.active("assistant"),
+                    child_id,
+                    subagent_type: string(&update["subagent_type"]),
+                    description: string(&update["description"]),
+                    tool_call_id: string(&update["tool_call_id"])
+                        .or_else(|| string(&update["toolCallId"])),
+                });
             }
             "turn_completed" => self.turn(update),
             _ => {}
@@ -479,14 +610,48 @@ impl Builder {
         let Part::Tool(tool) = &mut self.messages[index].parts[position] else {
             return;
         };
+        let was_backend = tool
+            .state
+            .get("input")
+            .is_some_and(|v| v["backend"] == true);
+        if let Some(input) = update.get("rawInput") {
+            tool.state.insert("input".into(), input.clone());
+        }
+        if !self.native_tools.contains(&tool.call_id)
+            && let Some(variant_name) =
+                variant_tool_name(&update["rawInput"]["variant"])
+        {
+            let old_default = tool_title(&tool.tool).to_owned();
+            tool.tool = variant_name.into();
+            if tool.title == old_default {
+                tool.title = tool_title(&tool.tool).into();
+            }
+        }
+        let is_backend = was_backend
+            || matches!(tool.tool.as_str(), "x_search" | "web_search")
+            || tool
+                .state
+                .get("input")
+                .is_some_and(|v| v["backend"] == true);
+        if is_backend
+            && let Some(raw_title) = string(&update["title"])
+            && let Some(updated_title) =
+                informative_tool_title(&raw_title, &tool.tool)
+        {
+            tool.title = updated_title;
+        }
         let status = status(&update["status"]);
         if let Some(status) = status {
             tool.state.insert("status".into(), status.into());
         }
-        if let Some(input) = update.get("rawInput") {
-            tool.state.insert("input".into(), input.clone());
-        }
         if let Some(output) = output(update) {
+            if tool.subagent_id.is_none()
+                && is_spawn_subagent_tool(tool)
+                && let Some(subagent_id) =
+                    extract_subagent_id_from_output(&output)
+            {
+                tool.subagent_id = Some(subagent_id);
+            }
             let key = if status == Some("error") {
                 "error"
             } else {
@@ -503,6 +668,113 @@ impl Builder {
                 if let Some(value) = update.get(key) {
                     metadata.insert(key.into(), value.clone());
                 }
+            }
+        }
+    }
+
+    fn attach_subagents(&mut self) {
+        let mut message_children: Vec<Vec<String>> =
+            vec![Vec::new(); self.messages.len()];
+        let mut linked = vec![false; self.spawns.len()];
+
+        for (spawn_idx, spawn) in self.spawns.iter().enumerate() {
+            if let Some(mi) = spawn.message_index
+                && !message_children[mi].contains(&spawn.child_id)
+            {
+                message_children[mi].push(spawn.child_id.clone());
+            }
+            if let Some(call_id) = &spawn.tool_call_id
+                && let Some(&(mi, pi)) = self.tools.get(call_id)
+                && let Part::Tool(tool) = &mut self.messages[mi].parts[pi]
+            {
+                if tool.subagent_id.is_none() {
+                    tool.subagent_id = Some(spawn.child_id.clone());
+                }
+                if tool.subagent_type.is_none() {
+                    tool.subagent_type.clone_from(&spawn.subagent_type);
+                }
+                linked[spawn_idx] = true;
+                continue;
+            }
+            if let Some(mi) = spawn.message_index
+                && let Some(Part::Tool(tool)) =
+                    self.messages[mi].parts.iter_mut().find(|part| match part {
+                        Part::Tool(tool) => {
+                            tool.subagent_id.as_deref()
+                                == Some(spawn.child_id.as_str())
+                        }
+                        _ => false,
+                    })
+            {
+                if tool.subagent_type.is_none() {
+                    tool.subagent_type.clone_from(&spawn.subagent_type);
+                }
+                linked[spawn_idx] = true;
+            }
+        }
+
+        // Parallel `spawn_subagent` calls can emit `subagent_spawned` out of
+        // call order, so match by description before falling back to order.
+        for (spawn_idx, spawn) in self.spawns.iter().enumerate() {
+            if linked[spawn_idx] {
+                continue;
+            }
+            let (Some(mi), Some(desc)) =
+                (spawn.message_index, spawn.description.as_deref())
+            else {
+                continue;
+            };
+            if let Some(Part::Tool(tool)) =
+                self.messages[mi].parts.iter_mut().find(|part| match part {
+                    Part::Tool(tool) => {
+                        tool.subagent_id.is_none()
+                            && is_spawn_subagent_tool(tool)
+                            && tool
+                                .state
+                                .get("input")
+                                .and_then(|input| string(&input["description"]))
+                                .as_deref()
+                                == Some(desc)
+                    }
+                    _ => false,
+                })
+            {
+                tool.subagent_id = Some(spawn.child_id.clone());
+                if tool.subagent_type.is_none() {
+                    tool.subagent_type.clone_from(&spawn.subagent_type);
+                }
+                linked[spawn_idx] = true;
+            }
+        }
+
+        for (spawn_idx, spawn) in self.spawns.iter().enumerate() {
+            if linked[spawn_idx] {
+                continue;
+            }
+            let Some(mi) = spawn.message_index else {
+                continue;
+            };
+            if let Some(Part::Tool(tool)) =
+                self.messages[mi].parts.iter_mut().find(|part| match part {
+                    Part::Tool(tool) => {
+                        tool.subagent_id.is_none()
+                            && is_spawn_subagent_tool(tool)
+                    }
+                    _ => false,
+                })
+            {
+                tool.subagent_id = Some(spawn.child_id.clone());
+                if tool.subagent_type.is_none() {
+                    tool.subagent_type.clone_from(&spawn.subagent_type);
+                }
+            }
+        }
+
+        for (message, children) in
+            self.messages.iter_mut().zip(message_children)
+        {
+            if children.len() == 1 && message.subagent_id.is_none() {
+                message.subagent_id = children.into_iter().next();
             }
         }
     }
@@ -550,7 +822,7 @@ impl Builder {
 
     fn assistant(&mut self, session: &str, kind: &str, event: &Event) {
         let update = event.update;
-        let part = match kind {
+        let (part, native_tool) = match kind {
             "agent_message_chunk" | "agent_thought_chunk" => {
                 let body = block_text(&update["content"]);
                 if !visible(body) {
@@ -560,14 +832,17 @@ impl Builder {
                     text: body.into(),
                     time_created: event.time,
                 };
-                if kind == "agent_message_chunk" {
-                    Part::Text(body)
-                } else {
-                    Part::Reasoning(body)
-                }
+                (
+                    if kind == "agent_message_chunk" {
+                        Part::Text(body)
+                    } else {
+                        Part::Reasoning(body)
+                    },
+                    false,
+                )
             }
             "plan" => match plan(update, event.time) {
-                Some(part) => part,
+                Some(part) => (part, false),
                 None => return,
             },
             "tool_call" => match string(&update["toolCallId"]) {
@@ -616,6 +891,9 @@ impl Builder {
         if let Part::Tool(tool) = &part {
             self.tools
                 .insert(tool.call_id.clone(), (index, message.parts.len()));
+            if native_tool {
+                self.native_tools.insert(tool.call_id.clone());
+            }
             message.mode = Some("tool".into());
         } else if message.mode.is_none() {
             message.mode.clone_from(&self.mode);
@@ -675,6 +953,7 @@ pub struct Metadata {
     pub message_count: usize,
     pub prompt: Option<String>,
     pub model: Option<String>,
+    pub subtargets: Vec<String>,
 }
 
 fn is_visible(value: &str) -> bool {
@@ -1249,6 +1528,8 @@ struct ScanUpdate<'a> {
     target_prompt_index: Option<u64>,
     model_id: Option<std::borrow::Cow<'a, str>>,
     new_model_id: Option<std::borrow::Cow<'a, str>>,
+    child_session_id: Option<std::borrow::Cow<'a, str>>,
+    subagent_id: Option<std::borrow::Cow<'a, str>>,
     tool_call_id: Option<std::borrow::Cow<'a, str>>,
     meta: ScanUpdateMeta,
     content: ScanContent<'a>,
@@ -1305,6 +1586,14 @@ impl<'de> serde::de::DeserializeSeed<'de> for ScanUpdateSeed {
                         }
                         "new_model_id" => {
                             out.new_model_id =
+                                map.next_value_seed(OptStrSeed)?;
+                        }
+                        "child_session_id" => {
+                            out.child_session_id =
+                                map.next_value_seed(OptStrSeed)?;
+                        }
+                        "subagent_id" => {
+                            out.subagent_id =
                                 map.next_value_seed(OptStrSeed)?;
                         }
                         "toolCallId" => {
@@ -1525,6 +1814,8 @@ fn scan_record_from_value(record: &Value) -> ScanRecord<'static> {
             target_prompt_index: u["target_prompt_index"].as_u64(),
             model_id: opt(&u["model_id"]),
             new_model_id: opt(&u["new_model_id"]),
+            child_session_id: opt(&u["child_session_id"]),
+            subagent_id: opt(&u["subagent_id"]),
             tool_call_id: opt(&u["toolCallId"]),
             meta: ScanUpdateMeta {
                 host_turn: u["_meta"]["hostTurn"] == true,
@@ -1550,6 +1841,7 @@ fn trimmed_nonempty(value: Option<&str>) -> Option<String> {
 
 enum ScanEvent {
     Model(String),
+    Subagent(String),
     User {
         prompt_index: Option<i64>,
         prompt_text: Option<String>,
@@ -1568,15 +1860,32 @@ fn push_scan_event(
     events: &mut Vec<ScanEvent>,
 ) -> bool {
     if record.xai {
-        let model = match kind {
-            "model_changed" => trimmed_nonempty(update.model_id.as_deref()),
-            "model_auto_switched" => {
-                trimmed_nonempty(update.new_model_id.as_deref())
+        match kind {
+            "model_changed" => {
+                if let Some(model) =
+                    trimmed_nonempty(update.model_id.as_deref())
+                {
+                    events.push(ScanEvent::Model(model));
+                }
             }
-            _ => None,
-        };
-        if let Some(model) = model {
-            events.push(ScanEvent::Model(model));
+            "model_auto_switched" => {
+                if let Some(model) =
+                    trimmed_nonempty(update.new_model_id.as_deref())
+                {
+                    events.push(ScanEvent::Model(model));
+                }
+            }
+            "subagent_spawned" => {
+                if let Some(child) =
+                    trimmed_nonempty(update.child_session_id.as_deref())
+                        .or_else(|| {
+                            trimmed_nonempty(update.subagent_id.as_deref())
+                        })
+                {
+                    events.push(ScanEvent::Subagent(child));
+                }
+            }
+            _ => {}
         }
         return true;
     }
@@ -1645,6 +1954,7 @@ fn push_scan_event(
 
 fn replay_scan_events(
     events: Vec<ScanEvent>,
+    session_id: &str,
     mut model: Option<String>,
 ) -> Metadata {
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1658,9 +1968,15 @@ fn replay_scan_events(
     let mut active = None;
     let mut user_prompt = None;
     let mut assistant_prompt: Option<String> = None;
+    let mut subtargets = Vec::new();
     for event in events {
         match event {
             ScanEvent::Model(m) => model = Some(m),
+            ScanEvent::Subagent(child) => {
+                if child != session_id && !subtargets.contains(&child) {
+                    subtargets.push(child);
+                }
+            }
             ScanEvent::User {
                 prompt_index,
                 prompt_text,
@@ -1699,6 +2015,7 @@ fn replay_scan_events(
         message_count,
         prompt,
         model,
+        subtargets,
     }
 }
 
@@ -1708,6 +2025,7 @@ fn replay_scan_events(
 /// the caller to fall back to `read`.
 pub fn scan(
     path: &Path,
+    session_id: &str,
     model: Option<String>,
     need_prompt: bool,
 ) -> crate::Result<Option<Metadata>> {
@@ -1803,7 +2121,7 @@ pub fn scan(
         }
     }
 
-    Ok(Some(replay_scan_events(events, model)))
+    Ok(Some(replay_scan_events(events, session_id, model)))
 }
 
 pub fn read(
@@ -1819,6 +2137,7 @@ pub fn read(
         Ok(())
     })?;
     let mut builder = Builder {
+        session_id: session.to_owned(),
         model,
         ..Builder::default()
     };
@@ -1840,6 +2159,7 @@ pub fn read(
             _ => builder.assistant(session, kind, &event),
         }
     }
+    builder.attach_subagents();
     let mut messages = builder.messages;
     crate::providers::text::clean_messages(&mut messages);
     Ok(Transcript {
@@ -1847,5 +2167,6 @@ pub fn read(
         messages,
         prompt: builder.prompt,
         model: builder.model,
+        subtargets: builder.subtargets,
     })
 }

@@ -1043,7 +1043,10 @@ impl SearchIndex {
                     &mut stat_cache,
                 )
                 .signature();
-                if matches!(group.info.name, "antigravity-cli" | "opencode") {
+                if matches!(
+                    group.info.name,
+                    "antigravity-cli" | "opencode" | "grok"
+                ) {
                     signature.push_str("|v2");
                 }
                 if indexed

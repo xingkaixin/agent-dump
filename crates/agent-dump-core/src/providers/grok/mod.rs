@@ -9,6 +9,7 @@ use crate::providers::kimi::title;
 use crate::session::timestamp::Timestamp;
 use crate::session::{Session, SessionData, parse_timestamp};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 const SUMMARY: &str = "summary.json";
@@ -32,6 +33,146 @@ fn timestamp(value: &Value) -> Option<Timestamp> {
 
 fn model(session: &Session) -> Option<String> {
     string(&session.source_metadata["model"])
+}
+
+fn valid_summary_id(summary_path: &Path) -> Option<String> {
+    if !std::fs::metadata(summary_path)
+        .ok()
+        .is_some_and(|meta| meta.is_file())
+    {
+        return None;
+    }
+    let bytes = crate::storage::source_io::read(summary_path).ok()?;
+    let summary = crate::compat::json::from_slice(&bytes).ok()?;
+    let info = &summary["info"];
+    let id = string(&info["id"])?;
+    string(&info["cwd"])?;
+    Some(id)
+}
+
+fn scan_updates_for_parent(
+    updates_path: &Path,
+    child_id: &str,
+) -> Option<String> {
+    use std::io::BufRead;
+
+    let summary_path = updates_path.with_file_name(SUMMARY);
+    if !std::fs::metadata(&summary_path)
+        .ok()
+        .is_some_and(|meta| meta.is_file())
+        || !std::fs::metadata(updates_path)
+            .ok()
+            .is_some_and(|meta| meta.is_file())
+    {
+        return None;
+    }
+    let file = crate::storage::source_io::open(updates_path).ok()?;
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    let mut line = Vec::new();
+    let mut spawn_lines = Vec::new();
+    let mut has_rewind = false;
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line).ok()? == 0 {
+            break;
+        }
+        let text = String::from_utf8_lossy(&line);
+        if text.contains("rewind_marker") {
+            has_rewind = true;
+        }
+        if text.contains("subagent_spawned") {
+            spawn_lines.push(text.into_owned());
+        }
+    }
+    if spawn_lines.is_empty() {
+        return None;
+    }
+    let summary_id = valid_summary_id(&summary_path)?;
+    let match_spawn = |value: &Value| -> Option<String> {
+        let event = transcript::unpack(value, 0)?;
+        if !event.xai || event.update["sessionUpdate"] != "subagent_spawned" {
+            return None;
+        }
+        let spawned = string(&event.update["child_session_id"])
+            .or_else(|| string(&event.update["subagent_id"]))?;
+        if spawned != child_id {
+            return None;
+        }
+        string(&event.update["parent_session_id"])
+            .filter(|parent| parent != child_id)
+            .or_else(|| (summary_id != child_id).then(|| summary_id.clone()))
+    };
+    if has_rewind {
+        let mut records = Vec::new();
+        crate::providers::jsonl::scan(updates_path, &mut |_| Ok(()), |r, _| {
+            records.push(r);
+            Ok(())
+        })
+        .ok()?;
+        for index in transcript::canonical(&records, 0) {
+            if let Some(parent) = match_spawn(&records[index]) {
+                return Some(parent);
+            }
+        }
+        return None;
+    }
+    for raw in &spawn_lines {
+        if let Ok(value) = crate::compat::json::from_slice(raw.as_bytes())
+            && value.is_object()
+            && let Some(parent) = match_spawn(&value)
+        {
+            return Some(parent);
+        }
+    }
+    None
+}
+
+fn find_spawn_parent(
+    session_dir: &Path,
+    base: Option<&Path>,
+    child_id: &str,
+) -> Option<String> {
+    let mut checked = HashSet::new();
+    checked.insert(session_dir.join(UPDATES));
+    if let Some(project_dir) = session_dir.parent()
+        && let Ok(entries) = std::fs::read_dir(project_dir)
+    {
+        for entry in entries.flatten() {
+            let updates = entry.path().join(UPDATES);
+            if !checked.insert(updates.clone()) {
+                continue;
+            }
+            if let Some(parent) = scan_updates_for_parent(&updates, child_id) {
+                return Some(parent);
+            }
+        }
+    }
+    let fallback_base;
+    let search_base = if let Some(base) = base {
+        Some(base)
+    } else {
+        fallback_base = session_dir
+            .ancestors()
+            .take(5)
+            .find(|dir| dir.file_name().is_some_and(|name| name == "sessions"))
+            .map(Path::to_path_buf);
+        fallback_base.as_deref()
+    };
+    if let Some(base) = search_base.filter(|dir| dir.is_dir()) {
+        for entry in walkdir::WalkDir::new(base).into_iter().flatten() {
+            if !entry.file_type().is_file() || entry.file_name() != UPDATES {
+                continue;
+            }
+            let updates = entry.into_path();
+            if !checked.insert(updates.clone()) {
+                continue;
+            }
+            if let Some(parent) = scan_updates_for_parent(&updates, child_id) {
+                return Some(parent);
+            }
+        }
+    }
+    None
 }
 
 impl Grok {
@@ -77,6 +218,9 @@ impl Grok {
             .or_else(|| timestamp(&summary["updated_at"]))
             .unwrap_or(created_at);
         let initial = string(&summary["current_model_id"]);
+        let session_kind = string(&summary["session_kind"]);
+        let parent_session_id =
+            string(&summary["parent_session_id"]).filter(|p| p != &id);
         let updates = path.with_file_name(UPDATES);
         if !updates.exists() {
             return Ok(None);
@@ -86,6 +230,7 @@ impl Grok {
             .and_then(|text| title(&text));
         let meta = if let Some(meta) = transcript::scan(
             &updates,
+            &id,
             initial.clone(),
             summary_title.is_none(),
         )? {
@@ -102,6 +247,7 @@ impl Grok {
                 message_count: transcript.messages.len(),
                 prompt: transcript.prompt,
                 model: transcript.model,
+                subtargets: transcript.subtargets,
             }
         };
         if meta.message_count == 0 {
@@ -116,9 +262,33 @@ impl Grok {
             directory,
             model: meta.model.unwrap_or_default(),
             message_count: Some(meta.message_count),
-            source_metadata: serde_json::json!({ "model": initial }),
+            subtargets: meta.subtargets,
+            source_metadata: serde_json::json!({
+                "model": initial,
+                "session_kind": session_kind,
+                "parent_session_id": parent_session_id,
+            }),
             ..Session::new(id, title, source.to_owned(), created_at, updated_at)
         }))
+    }
+
+    fn parent_session_id(&self, session: &Session) -> Option<String> {
+        if let Some(parent) =
+            string(&session.source_metadata["parent_session_id"])
+                .filter(|parent| parent != &session.id)
+        {
+            return Some(parent);
+        }
+        if string(&session.source_metadata["session_kind"]).as_deref()
+            == Some("subagent")
+        {
+            return find_spawn_parent(
+                &session.source_path,
+                self.roots.base.as_deref(),
+                &session.id,
+            );
+        }
+        None
     }
 
     fn missing(
@@ -199,7 +369,12 @@ impl Provider for Grok {
             model(session),
             diagnostics,
         )?;
-        Ok(session.payload(transcript.messages, transcript.stats))
+        let mut data = session.payload(transcript.messages, transcript.stats);
+        if let Some(parent_id) = self.parent_session_id(session) {
+            data.extra
+                .insert("parent_session_id".into(), Value::String(parent_id));
+        }
+        Ok(data)
     }
 
     fn search_roots(&self) -> crate::Result<Vec<(&'static str, PathBuf)>> {
@@ -227,5 +402,516 @@ impl Provider for Grok {
             return Err(self.missing("raw session source is missing", &path)?);
         }
         Ok(RawExport::File(path))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::contract::Window;
+    use crate::session::Part;
+    use serde_json::json;
+
+    fn update_record(
+        time: i64,
+        prompt: &str,
+        kind: &str,
+        mut fields: Value,
+    ) -> Value {
+        fields["sessionUpdate"] = kind.into();
+        let method = if matches!(
+            kind,
+            "rewind_marker" | "turn_completed" | "subagent_spawned"
+        ) {
+            "_x.ai/session/update"
+        } else {
+            "session/update"
+        };
+        json!({
+            "method": method,
+            "params": {
+                "update": fields,
+                "_meta": {
+                    "agentTimestampMs": time,
+                    "promptId": prompt,
+                    "eventId": format!("event-{time}")
+                }
+            }
+        })
+    }
+
+    fn write_grok_session(
+        project: &Path,
+        id: &str,
+        extra_summary: &Value,
+        records: &[Value],
+    ) -> PathBuf {
+        let dir = project.join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut summary = json!({
+            "info": {"id": id, "cwd": "/tmp/project"},
+            "created_at": "2026-01-15T12:00:00Z"
+        });
+        if let Some(obj) = extra_summary.as_object() {
+            for (k, v) in obj {
+                summary[k] = v.clone();
+            }
+        }
+        std::fs::write(dir.join(SUMMARY), summary.to_string()).unwrap();
+        let lines = records
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(dir.join(UPDATES), lines).unwrap();
+        dir
+    }
+
+    fn provider_at(root: &Path) -> Grok {
+        Grok {
+            roots: file_sessions::SourceRoots::fixed(
+                root.to_path_buf(),
+                "sessions",
+                root.join("fallback"),
+                "GROK_HOME/sessions",
+            ),
+        }
+    }
+
+    #[test]
+    fn unpack_prefers_agent_ms_then_timestamp_us_then_float_seconds() {
+        let with_agent_ms = json!({
+            "method": "session/update",
+            "timestamp": 1_795_862_669_i64,
+            "timestamp_us": 1_795_862_669_999_999_i64,
+            "params": {
+                "update": {"sessionUpdate": "user_message_chunk"},
+                "_meta": {"agentTimestampMs": 1_795_862_669_123_i64}
+            }
+        });
+        let with_us = json!({
+            "method": "session/update",
+            "timestamp": 1_795_862_669_i64,
+            "timestamp_us": 1_795_862_669_416_517_i64,
+            "params": {"update": {"sessionUpdate": "user_message_chunk"}}
+        });
+        let with_float_sec = json!({
+            "method": "session/update",
+            "timestamp": 1_768_478_400.123_f64,
+            "params": {"update": {"sessionUpdate": "user_message_chunk"}}
+        });
+        let with_int_sec = json!({
+            "method": "session/update",
+            "timestamp": 1_795_862_669_i64,
+            "params": {"update": {"sessionUpdate": "user_message_chunk"}}
+        });
+        let without_time = json!({
+            "method": "session/update",
+            "params": {"update": {"sessionUpdate": "user_message_chunk"}}
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(UPDATES);
+        let records = [
+            with_agent_ms,
+            with_us,
+            with_float_sec,
+            with_int_sec,
+            without_time,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut r)| {
+            r["params"]["update"]["content"] =
+                json!({"type": "text", "text": format!("msg-{i}")});
+            r["params"]["update"]["_meta"] = json!({"promptIndex": i});
+            r
+        })
+        .collect::<Vec<_>>();
+        std::fs::write(
+            &path,
+            records
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+
+        let transcript =
+            transcript::read(&path, "s", 42, None, &mut |_| Ok(())).unwrap();
+        let times: Vec<(i64, bool)> = transcript
+            .messages
+            .iter()
+            .map(|m| (m.time_created, m.inferred_time))
+            .collect();
+        assert_eq!(
+            times,
+            vec![
+                (1_795_862_669_123, false),
+                (1_795_862_669_416, false),
+                (1_768_478_400_123, false),
+                (1_795_862_669_000, false),
+                (42, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn normalizes_backend_search_tools_and_updates_titles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(UPDATES);
+        let records = [
+            update_record(
+                1,
+                "p",
+                "tool_call",
+                json!({
+                    "toolCallId": "x1",
+                    "title": "X search:",
+                    "kind": "search",
+                    "status": "in_progress",
+                    "rawInput": {"variant": "XSearch", "backend": true},
+                    "_meta": {"backend": true}
+                }),
+            ),
+            update_record(
+                2,
+                "p",
+                "tool_call_update",
+                json!({
+                    "toolCallId": "x1",
+                    "title": "X search:",
+                    "status": "completed",
+                    "rawOutput": {"name": "x_keyword_search"}
+                }),
+            ),
+            update_record(
+                3,
+                "p",
+                "tool_call",
+                json!({
+                    "toolCallId": "w1",
+                    "title": "Web search:",
+                    "kind": "search",
+                    "status": "in_progress",
+                    "rawInput": {"variant": "WebSearch", "backend": true},
+                    "_meta": {"backend": true}
+                }),
+            ),
+            update_record(
+                4,
+                "p",
+                "tool_call_update",
+                json!({
+                    "toolCallId": "w1",
+                    "title": "Web search: rust async",
+                    "status": "completed",
+                    "rawOutput": {"action": {"type": "search", "query": "rust async"}}
+                }),
+            ),
+            update_record(
+                5,
+                "p",
+                "tool_call",
+                json!({
+                    "toolCallId": "g1",
+                    "title": "Search:",
+                    "status": "in_progress"
+                }),
+            ),
+            update_record(
+                6,
+                "p",
+                "tool_call_update",
+                json!({
+                    "toolCallId": "g1",
+                    "title": "Web search: late variant",
+                    "status": "completed",
+                    "rawInput": {"variant": "WebSearch", "backend": true}
+                }),
+            ),
+            update_record(
+                7,
+                "p",
+                "tool_call",
+                json!({
+                    "toolCallId": "c1",
+                    "title": "Code search:",
+                    "status": "in_progress",
+                    "rawInput": {"backend": true}
+                }),
+            ),
+            update_record(
+                8,
+                "p",
+                "tool_call",
+                json!({
+                    "toolCallId": "r1",
+                    "title": "read_file",
+                    "rawInput": {"target_file": "/repo/README.md"},
+                    "_meta": {"x.ai/tool": {"name": "read_file", "kind": "read"}}
+                }),
+            ),
+            update_record(
+                9,
+                "p",
+                "tool_call_update",
+                json!({
+                    "toolCallId": "r1",
+                    "title": "Read `/repo/README.md`",
+                    "status": "completed"
+                }),
+            ),
+        ];
+        std::fs::write(
+            &path,
+            records
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+
+        let transcript =
+            transcript::read(&path, "s", 0, None, &mut |_| Ok(())).unwrap();
+        assert_eq!(transcript.messages.len(), 1);
+        let tools: Vec<(&str, &str)> = transcript.messages[0]
+            .parts
+            .iter()
+            .map(|part| match part {
+                Part::Tool(tool) => (tool.tool.as_str(), tool.title.as_str()),
+                _ => panic!("expected tool part"),
+            })
+            .collect();
+        assert_eq!(
+            tools,
+            vec![
+                ("x_search", "x search"),
+                ("web_search", "Web search: rust async"),
+                ("web_search", "Web search: late variant"),
+                ("code_search", "code_search"),
+                ("read_file", "read"),
+            ]
+        );
+    }
+
+    #[test]
+    fn links_parallel_subagents_and_ignores_orphan_or_rewound_parents() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("sessions/project-a");
+        let parent_records = [
+            update_record(
+                1,
+                "p1",
+                "user_message_chunk",
+                json!({"content": {"type": "text", "text": "Research"}, "_meta": {"promptIndex": 0}}),
+            ),
+            update_record(
+                2,
+                "p1",
+                "tool_call",
+                json!({
+                    "toolCallId": "call-a",
+                    "title": "spawn_subagent",
+                    "rawInput": {"description": "Task A"},
+                    "_meta": {"x.ai/tool": {"name": "spawn_subagent", "kind": "task"}}
+                }),
+            ),
+            update_record(
+                3,
+                "p1",
+                "tool_call",
+                json!({
+                    "toolCallId": "call-b",
+                    "title": "spawn_subagent",
+                    "rawInput": {"description": "Task B"},
+                    "_meta": {"x.ai/tool": {"name": "spawn_subagent", "kind": "task"}}
+                }),
+            ),
+            // Spawns arrive out of tool_call order.
+            update_record(
+                4,
+                "p1",
+                "subagent_spawned",
+                json!({
+                    "parent_session_id": "parent",
+                    "child_session_id": "child-b",
+                    "subagent_type": "general-purpose",
+                    "description": "Task B"
+                }),
+            ),
+            update_record(
+                5,
+                "p1",
+                "subagent_spawned",
+                json!({
+                    "parent_session_id": "parent",
+                    "child_session_id": "child-a",
+                    "subagent_type": "explore",
+                    "description": "Task A"
+                }),
+            ),
+            update_record(
+                6,
+                "p2",
+                "user_message_chunk",
+                json!({"content": {"type": "text", "text": "Discard"}, "_meta": {"promptIndex": 1}}),
+            ),
+            update_record(
+                7,
+                "p2",
+                "subagent_spawned",
+                json!({
+                    "parent_session_id": "parent",
+                    "child_session_id": "child-rewound"
+                }),
+            ),
+            update_record(
+                8,
+                "p2",
+                "rewind_marker",
+                json!({"target_prompt_index": 1}),
+            ),
+            update_record(
+                9,
+                "p3",
+                "user_message_chunk",
+                json!({"content": {"type": "text", "text": "Solo"}, "_meta": {"promptIndex": 1}}),
+            ),
+            update_record(
+                10,
+                "p3",
+                "tool_call",
+                json!({
+                    "toolCallId": "call-solo",
+                    "title": "spawn_subagent",
+                    "rawInput": {"description": "Solo task"},
+                    "_meta": {"x.ai/tool": {"name": "spawn_subagent", "kind": "task"}}
+                }),
+            ),
+            update_record(
+                11,
+                "p3",
+                "subagent_spawned",
+                json!({
+                    "parent_session_id": "parent",
+                    "child_session_id": "child-solo",
+                    "subagent_type": "general-purpose",
+                    "description": "Solo task"
+                }),
+            ),
+        ];
+        write_grok_session(&project, "parent", &json!({}), &parent_records);
+        for cid in [
+            "child-a",
+            "child-b",
+            "child-solo",
+            "child-rewound",
+            "child-orphan",
+        ] {
+            write_grok_session(
+                &project,
+                cid,
+                &json!({"session_kind": "subagent"}),
+                &[update_record(
+                    20,
+                    "c",
+                    "user_message_chunk",
+                    json!({"content": {"type": "text", "text": cid}}),
+                )],
+            );
+        }
+        // Orphan updates.jsonl without summary.json must be ignored everywhere.
+        let orphan_dir = project.join("orphan-parent");
+        std::fs::create_dir_all(&orphan_dir).unwrap();
+        std::fs::write(
+            orphan_dir.join(UPDATES),
+            update_record(
+                30,
+                "op",
+                "subagent_spawned",
+                json!({
+                    "parent_session_id": "orphan-parent",
+                    "child_session_id": "child-orphan"
+                }),
+            )
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut provider = provider_at(root.path());
+        let discovery =
+            provider.discover(Window::All, &mut |_| Ok(())).unwrap();
+        let by_id: std::collections::HashMap<&str, &Session> = discovery
+            .sessions
+            .iter()
+            .map(|s| (s.id.as_str(), s))
+            .collect();
+        assert!(!by_id.contains_key("orphan-parent"));
+        assert_eq!(
+            by_id["parent"].subtargets,
+            vec![
+                "child-b".to_owned(),
+                "child-a".to_owned(),
+                "child-solo".to_owned(),
+            ]
+        );
+
+        let parent_data = provider
+            .read(by_id["parent"], false, &mut |_| Ok(()))
+            .unwrap();
+        assert!(!parent_data.extra.contains_key("parent_session_id"));
+        // Parallel turn: message.subagent_id is None, each ToolPart gets its exact child.
+        assert_eq!(parent_data.messages[1].subagent_id, None);
+        let parallel_tools: Vec<(&str, Option<&str>, Option<&str>)> =
+            parent_data.messages[1]
+                .parts
+                .iter()
+                .map(|p| match p {
+                    Part::Tool(t) => (
+                        t.call_id.as_str(),
+                        t.subagent_id.as_deref(),
+                        t.subagent_type.as_deref(),
+                    ),
+                    _ => panic!("expected tool"),
+                })
+                .collect();
+        assert_eq!(
+            parallel_tools,
+            vec![
+                ("call-a", Some("child-a"), Some("explore")),
+                ("call-b", Some("child-b"), Some("general-purpose")),
+            ]
+        );
+        // Single-spawn turn: both message.subagent_id and ToolPart.subagent_id are populated.
+        assert_eq!(
+            parent_data.messages[3].subagent_id.as_deref(),
+            Some("child-solo")
+        );
+        let Part::Tool(solo_tool) = &parent_data.messages[3].parts[0] else {
+            panic!("expected tool");
+        };
+        assert_eq!(solo_tool.subagent_id.as_deref(), Some("child-solo"));
+
+        // Reverse-linked children record parent_session_id; rewound and orphan-parent children do not.
+        for cid in ["child-a", "child-b", "child-solo"] {
+            let child_data =
+                provider.read(by_id[cid], false, &mut |_| Ok(())).unwrap();
+            assert_eq!(
+                child_data.extra.get("parent_session_id"),
+                Some(&json!("parent")),
+                "child {cid} should link to parent"
+            );
+        }
+        for cid in ["child-rewound", "child-orphan"] {
+            let child_data =
+                provider.read(by_id[cid], false, &mut |_| Ok(())).unwrap();
+            assert!(
+                !child_data.extra.contains_key("parent_session_id"),
+                "child {cid} must not link"
+            );
+        }
     }
 }
