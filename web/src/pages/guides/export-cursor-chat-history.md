@@ -18,6 +18,10 @@ faq:
 
 Cursor keeps local composer and chat records inside an internal SQLite database (`state.vscdb`), making them hard to search or archive outside the editor. Agent Dump reads Cursor's database in read-only mode so you can list, search, browse, print, and export sessions as structured JSON without touching your IDE data.
 
+```sh
+npx @agent-dump/cli list --days 30 --query 'provider:cursor'
+```
+
 ## Install or run without installing
 
 ```sh

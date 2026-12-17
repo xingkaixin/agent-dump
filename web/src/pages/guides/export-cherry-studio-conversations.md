@@ -18,6 +18,10 @@ faq:
 
 Agent Dump reads Cherry Studio 2.x's local SQLite database (`cherrystudio.sqlite`) in read-only mode, letting you search, browse, and export both ordinary chats and agent sessions to Markdown or structured JSON.
 
+```sh
+npx @agent-dump/cli list --days 30 --query 'provider:cherry'
+```
+
 ## Install or run without installing
 
 ```sh

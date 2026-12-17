@@ -18,6 +18,10 @@ faq:
 
 Agent Dump 以只读方式读取本地 OpenCode SQLite 数据库（同时支持旧版结构与 OpenCode 2.x `session_v2`），可将对话导出为 Markdown 或结构化 JSON，不修改 `opencode.db`。
 
+```sh
+npx @agent-dump/cli list --days 30 --query 'provider:opencode'
+```
+
 ## 安装或免安装试用
 
 ```sh

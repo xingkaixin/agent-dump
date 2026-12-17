@@ -21,10 +21,10 @@ faq:
 Agent Dump 可以把本机保存的 Claude Code CLI 会话导出为干净的 Markdown 或结构化 JSON 文件，不修改任何原始记录。Markdown 适合归档笔记和代码评审，JSON 适合脚本处理与 Token 统计。整个过程在本地执行，不需要 API Key。
 
 ```sh
-# 列出近期 Claude Code 会话，并导出为 JSON + Markdown
 npx @agent-dump/cli list --days 30 --query 'provider:claude'
-npx @agent-dump/cli export 'claude://YOUR_SESSION_ID' --format json,markdown --output ./exports
 ```
+
+直接运行上方命令即可免安装列出本地 Claude Code 会话，再按下面步骤导出任意 `claude://` URI。
 
 > 本指南针对本地 **Claude Code CLI** 会话（`~/.claude/projects/`），不涉及 `claude.ai` 网页版数据导出。
 

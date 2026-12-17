@@ -18,6 +18,10 @@ faq:
 
 When you remember fixing a bug or making a design decision with an AI assistant—but cannot remember whether it happened in Claude Code, Codex, Cursor, or Gemini CLI—search all of your local transcripts at once with Agent Dump.
 
+```sh
+npx @agent-dump/cli browse --days 30
+```
+
 Install via `brew install xingkaixin/tap/agent-dump` or [other install methods](/#install). Search runs locally using a SQLite FTS5 index with no API key required.
 
 ## Search across all local AI sessions

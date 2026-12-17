@@ -1,6 +1,13 @@
 # Agent Dump
 
-> Agent Dump is a local command-line tool for finding, reading, exporting, and reusing AI coding conversations. Sources remain read-only. Supported tools include Codex, Claude Code, Qoder, Qoder CN, ZCode, Kimi, Kimi-Code, OpenCode, Cursor, Droid, Grok, Pi, oh-my-pi, Gemini CLI, DSH, DeepChat, Cherry Studio, MiniMax Code, and Antigravity CLI. Formats vary by provider.
+> Agent Dump is a local command-line tool and read-only stdio MCP server (`agent-dump mcp`) for finding, reading, exporting, and reusing AI coding conversations. Sources remain read-only. Supported tools include Codex, Claude Code, Qoder, Qoder CN, ZCode, Kimi, Kimi-Code, OpenCode, Cursor, Droid, Grok, Pi, oh-my-pi, Gemini CLI, DSH, DeepChat, Cherry Studio, MiniMax Code, and Antigravity CLI. Formats vary by provider.
+
+## Key capabilities
+
+- Full-text search and structured filters (`--here`, `provider:`, `role:`, `path:`, `file:`, `model:`, `has:error`, `has:subagent`, `limit:`).
+- Local read-only stdio MCP server (`agent-dump mcp`) exposing `list_sessions`, `search_sessions`, `head_session`, `read_session_page`, and `get_message_context`.
+- Markdown and JSON export with optional Obsidian-ready YAML frontmatter (`--frontmatter`) and deterministic readable filenames (`--readable-names`).
+- Work report collection (`collect`) with built-in AI summarization or zero-API-key external-agent handoff (`--emit-bundle`, `--emit-prompt`, `--verify-manifest`).
 
 ## Guides
 
@@ -14,9 +21,9 @@
 - [Export OpenCode sessions](https://agent-dump.xingkaixin.me/guides/export-opencode-sessions/): Export OpenCode 1.x and 2.x SQLite sessions from opencode.db to Markdown or JSON.
 - [Export Cherry Studio conversations](https://agent-dump.xingkaixin.me/guides/export-cherry-studio-conversations/): Export Cherry Studio 2.x chats and agent sessions from cherrystudio.sqlite to Markdown or JSON.
 - [Search coding history](https://agent-dump.xingkaixin.me/guides/search-ai-coding-history/): Full-text search, project filters, message locations, and cited excerpts.
-- [Hand off context to an agent](https://agent-dump.xingkaixin.me/guides/handoff-context-to-ai-agent/): Reading prompts, bounded JSON pages, cursors, and revision handling.
-- [Create work reports](https://agent-dump.xingkaixin.me/guides/weekly-report-from-ai-sessions/): Preview scope, configure AI collect, or generate a prompt for another agent.
-- [Save to Obsidian](https://agent-dump.xingkaixin.me/guides/save-ai-conversations-to-obsidian/): Export Markdown into a vault with a dedicated output directory.
+- [Hand off context to an agent](https://agent-dump.xingkaixin.me/guides/handoff-context-to-ai-agent/): Local read-only stdio MCP server (`agent-dump mcp`), reading prompts, bounded JSON pages, cursors, and revision handling.
+- [Create work reports](https://agent-dump.xingkaixin.me/guides/weekly-report-from-ai-sessions/): Preview scope, emit a deterministic pre-sliced input bundle (`--emit-bundle`) or prompt (`--emit-prompt`), or run built-in AI collect.
+- [Save to Obsidian](https://agent-dump.xingkaixin.me/guides/save-ai-conversations-to-obsidian/): Export Markdown into an Obsidian vault with optional YAML `--frontmatter` and `--readable-names`.
 - [将 Codex 会话导出为 Markdown](https://agent-dump.xingkaixin.me/zh/guides/export-codex-session/): 找到本地 Codex 会话 URI、导出 Markdown 或 JSON 及排查步骤。
 - [导出 Claude Code 对话](https://agent-dump.xingkaixin.me/zh/guides/export-claude-code-conversations/): 将本地 Claude Code 会话保存为 Markdown、结构化 JSON 或原始 JSONL。
 - [导出 Cursor 聊天记录](https://agent-dump.xingkaixin.me/zh/guides/export-cursor-chat-history/): 只读读取本地 Cursor state.vscdb 并导出为 JSON 或可阅读文本。
@@ -24,9 +31,9 @@
 - [导出 OpenCode 会话](https://agent-dump.xingkaixin.me/zh/guides/export-opencode-sessions/): 读取 OpenCode 1.x/2.x 数据库并导出 Markdown 或 JSON。
 - [导出 Cherry Studio 对话](https://agent-dump.xingkaixin.me/zh/guides/export-cherry-studio-conversations/): 从 cherrystudio.sqlite 导出 Cherry Studio 2.x 普通聊天与 Agent 会话。
 - [搜索 AI 编码历史](https://agent-dump.xingkaixin.me/zh/guides/search-ai-coding-history/): 全文搜索、按项目筛选、定位消息并导出带引用的上下文片段。
-- [把历史对话交给下一个 AI Agent](https://agent-dump.xingkaixin.me/zh/guides/handoff-context-to-ai-agent/): 读取提示词、有界 JSON 分页、续读游标与版本一致性。
-- [从 AI 编码会话生成日报或周报](https://agent-dump.xingkaixin.me/zh/guides/weekly-report-from-ai-sessions/): 预览范围、内置 AI 汇总或外部 Agent 提示词交接。
-- [将 AI 对话保存到 Obsidian](https://agent-dump.xingkaixin.me/zh/guides/save-ai-conversations-to-obsidian/): 按独立输出目录将 Markdown 导出到 Obsidian 笔记库。
+- [把历史对话交给下一个 AI Agent](https://agent-dump.xingkaixin.me/zh/guides/handoff-context-to-ai-agent/): 本地只读 stdio MCP（`agent-dump mcp`）、读取提示词、有界 JSON 分页、续读游标与版本一致性。
+- [从 AI 编码会话生成日报或周报](https://agent-dump.xingkaixin.me/zh/guides/weekly-report-from-ai-sessions/): 预览范围、预切分输入包（`--emit-bundle`）、外部 Agent 提示词交接或内置 AI 汇总。
+- [将 AI 对话保存到 Obsidian](https://agent-dump.xingkaixin.me/zh/guides/save-ai-conversations-to-obsidian/): 使用 `--frontmatter` 与 `--readable-names` 将 Markdown 导出到 Obsidian 笔记库。
 - [Codex セッションを Markdown・JSON にエクスポート](https://agent-dump.xingkaixin.me/ja/guides/export-codex-session/): ローカル Codex セッションの URI 確認、Markdown・JSON 出力、トラブルシューティング。
 - [Claude Code セッションを Markdown・JSON にエクスポート](https://agent-dump.xingkaixin.me/ja/guides/export-claude-code-conversations/): ローカル Claude Code セッションの Markdown・構造化 JSON・一括エクスポート。
 - [Cursor のチャット・Composer 履歴を state.vscdb からエクスポート](https://agent-dump.xingkaixin.me/ja/guides/export-cursor-chat-history/): ローカル Cursor の globalStorage/state.vscdb から Composer 履歴を読み取り、JSON 出力や閲覧を行う手順。
@@ -34,8 +41,8 @@
 
 ## Behavior boundaries
 
-- Search and direct export operate locally without a model API key. AI collect sends selected conversation content to the configured model provider.
-- --read-prompt and --collect --emit-prompt produce instructions; they do not launch another agent.
+- Search, direct export, and `agent-dump mcp` operate locally without a model API key. Built-in AI `collect` sends selected conversation content to the configured model provider.
+- `read-prompt`, `collect --emit-bundle`, and `collect --emit-prompt` prepare inputs or instructions; they do not launch another agent or write the final report.
 - Exported transcripts do not restore a running agent, its environment, or its execution state.
 - Cursor supports JSON and print, not Markdown or raw export.
 

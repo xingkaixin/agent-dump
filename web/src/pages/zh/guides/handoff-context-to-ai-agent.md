@@ -4,21 +4,49 @@ locale: "zh"
 slug: "handoff-context-to-ai-agent"
 category: "handoff"
 order: 8
-updated: "2026-11-22"
+updated: "2026-12-17"
 title: "给 AI Agent 交接会话上下文"
-description: "让新任务接续之前的 Codex 或 Claude Code 对话。生成读取说明，或通过带游标的 JSON 分页获取必要上下文，避免一次塞入整段历史。"
+description: "通过本地只读 MCP、读取说明或带游标的 JSON 分页，让新任务接续之前的 Codex、Claude Code 或 Cursor 对话上下文。"
+faq:
+  - question: "交接上下文会恢复原来运行中的 Agent 进程吗？"
+    answer: "不会。Agent Dump 交接的是历史对话记录与消息定位符的只读访问能力，不会恢复原进程、终端环境或内存中的运行时状态。"
+  - question: "应该用 agent-dump mcp 还是 CLI 的 read 命令？"
+    answer: "如果目标客户端支持本地 stdio MCP（如 Claude Desktop、Cursor、Codex），直接配 agent-dump mcp 让 Agent 调用 5 个只读工具最省事；在脚本或纯终端环境里，则用 read-prompt 或 read --json。"
+  - question: "分页读取期间原会话更新了怎么办？"
+    answer: "游标绑定到源会话版本（revision）。如果源文件变动导致游标失效，应从头重新读取，不要把不同版本的分页拼成同一份快照。"
 ---
 
-新开的 Agent 不会自动知道上一次编码会话里发生了什么。Agent Dump 可以为已保存的会话生成读取说明，让 Agent 先查阅原始讨论，再继续任务。交接的是上下文访问方式，不是原进程的执行状态。
+新开的 Agent 不会自动知道上一次编码会话里发生了什么。Agent Dump 可以通过本地只读 MCP 服务或分页 CLI 命令，让下一个 Agent 按预算查阅原始讨论，避免一次塞入整段历史。交接的是上下文访问方式，不是原进程的执行状态。
 
-在保存记录的机器上安装 CLI，先[找到目标会话](/zh/guides/search-ai-coding-history/)，复制它的 URI。
+```sh
+npx @agent-dump/cli list --here --days 7
+```
+
+在保存记录的机器上安装 CLI，先[找到目标会话](/zh/guides/search-ai-coding-history/)并复制它的 URI，或直接通过 MCP 接入。
+
+## 通过本地 stdio MCP 直接接入
+
+如果你的 Agent 客户端支持本地 MCP 服务，可以配置 `agent-dump mcp`，通过 stdio 暴露 5 个只读工具（`list_sessions`、`search_sessions`、`head_session`、`read_session_page`、`get_message_context`）：
+
+```json
+{
+  "mcpServers": {
+    "agent-dump": {
+      "command": "agent-dump",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+MCP 服务完全在本地只读运行，JSON-RPC 走标准输出、诊断信息走标准错误，不会改动源会话文件。
 
 ## 生成读取说明
 
-将 `YOUR_SESSION_ID` 替换为真实会话 ID：
+在未接入 MCP 的终端场景下，将 `YOUR_SESSION_ID` 替换为真实会话 ID，打印自包含读取说明：
 
 ```sh
-agent-dump 'codex://YOUR_SESSION_ID' --read-prompt
+agent-dump read-prompt 'codex://YOUR_SESSION_ID'
 ```
 
 将打印出的说明和当前任务一起交给 Agent，例如：“阅读这段会话，找出已经确定的迁移方案，并列出未完成的工作。”说明中包含分页读取命令。生成说明本身不会启动 Agent，也不会调用模型。
@@ -27,8 +55,10 @@ agent-dump 'codex://YOUR_SESSION_ID' --read-prompt
 
 ## 直接读取一页内容
 
+可以先用 `agent-dump head 'codex://YOUR_SESSION_ID' --json` 查看元数据，再按预算分页读取：
+
 ```sh
-agent-dump 'codex://YOUR_SESSION_ID' --read --order asc --limit 10 --max-chars 4000 --json
+agent-dump read 'codex://YOUR_SESSION_ID' --order asc --limit 10 --max-chars 4000 --json
 ```
 
 这会从对话开头读取，最多返回十条消息和 4,000 个 Unicode 正文字符。JSON 包装和游标元数据不计入字符预算。不指定 `--order asc` 时，默认从最近的消息位置开始读取。
@@ -40,7 +70,7 @@ agent-dump 'codex://YOUR_SESSION_ID' --read --order asc --limit 10 --max-chars 4
 当 `has_more` 为 true 时，原样使用 `data.next_cursor`：
 
 ```sh
-agent-dump 'codex://YOUR_SESSION_ID' --read --cursor 'NEXT_CURSOR_FROM_RESPONSE' --json
+agent-dump read 'codex://YOUR_SESSION_ID' --cursor 'NEXT_CURSOR_FROM_RESPONSE' --json
 ```
 
 使用游标时，不要重复或修改筛选条件、顺序和预算，游标已经保存这些选项。长消息可能分布在多页；`truncated` 只表示当前片段不完整，不代表后续内容永远读不到。
@@ -50,7 +80,7 @@ agent-dump 'codex://YOUR_SESSION_ID' --read --cursor 'NEXT_CURSOR_FROM_RESPONSE'
 ## 只读取任务需要的部分
 
 ```sh
-agent-dump 'claude://YOUR_SESSION_ID' --read --role user --match 'database migration' --limit 10 --json
+agent-dump read 'claude://YOUR_SESSION_ID' --role user --match 'database migration' --limit 10 --json
 ```
 
 这会筛选包含该字面短语的用户消息。`--details` 可以追加可读的推理和工具状态；默认只读文本部分。它不是跨消息的语义搜索。分页预算限制返回给 Agent 的内容，但底层仍可能解析整个源文件。

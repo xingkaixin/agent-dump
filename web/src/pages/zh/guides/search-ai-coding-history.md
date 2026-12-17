@@ -18,6 +18,10 @@ faq:
 
 记得以前和 AI 一起修过某个 bug 或做过某次架构取舍，但忘了当时用的是 Claude Code、Codex、Cursor 还是 Gemini CLI 时，可以用 Agent Dump 一次性跨 19 款工具全文检索本地记录。
 
+```sh
+npx @agent-dump/cli browse --days 30
+```
+
 通过 `brew install xingkaixin/tap/agent-dump` 或[其他方式](/zh/#install)安装即可使用，全文搜索完全在本地执行，无需 API Key。
 
 ## 跨工具全文搜索

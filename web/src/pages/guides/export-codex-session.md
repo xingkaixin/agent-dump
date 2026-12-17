@@ -19,10 +19,10 @@ faq:
 Use Agent Dump to export local OpenAI Codex CLI sessions to Markdown, structured JSON, or raw JSONL, or pipe a transcript directly to your clipboard. Everything runs locally in read-only mode—no OpenAI API key is required and your `~/.codex` files stay untouched.
 
 ```sh
-# Quick start: list Codex sessions, then export one to Markdown
 npx @agent-dump/cli list --days 30 --query 'provider:codex'
-npx @agent-dump/cli export 'codex://YOUR_SESSION_ID' --format markdown --output ./exports
 ```
+
+Run the command above to list your Codex sessions with zero setup, then export any `codex://` URI to Markdown or JSON below.
 
 ## 1. Install Agent Dump
 

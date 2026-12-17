@@ -55,6 +55,7 @@ const sections = [
   ...(guide.faq?.length ? [{ depth: 2, slug: "faq", text: t.faqHeading }] : []),
 ];
 const quickInstallMethods = [
+  { label: "npx", code: "npx @agent-dump/cli list --days 30" },
   { label: "Homebrew", code: "brew install xingkaixin/tap/agent-dump" },
   {
     label: "Scoop",
@@ -64,7 +65,6 @@ const quickInstallMethods = [
     label: "curl",
     code: "curl -sSfL https://github.com/xingkaixin/agent-dump/releases/latest/download/install.sh | sh",
   },
-  { label: "npx", code: "npx @agent-dump/cli list --days 30" },
   { label: "uv", code: "uv tool install agent-dump" },
 ];
 const numberedSteps = h2Headings.flatMap((heading) => {

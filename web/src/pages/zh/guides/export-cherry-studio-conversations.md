@@ -18,6 +18,10 @@ faq:
 
 Agent Dump 以只读方式读取 Cherry Studio 2.x 的本地 SQLite 数据库（`cherrystudio.sqlite`），支持统一搜索、终端浏览，并将普通聊天和 Agent 会话导出为 Markdown 或结构化 JSON。
 
+```sh
+npx @agent-dump/cli list --days 30 --query 'provider:cherry'
+```
+
 ## 安装或免安装试用
 
 ```sh
