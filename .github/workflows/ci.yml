@@ -55,12 +55,14 @@ jobs:
             echo "web=true" >> "${GITHUB_OUTPUT}"
           fi
 
-      # Intel macOS runner 排队和构建都最慢，是 PR CI 的瓶颈；
-      # darwin-x64 只在 main 和 release 上验证
+      # macOS runner 容量紧张、容易排队超时：PR 跳过所有 darwin 目标，
+      # main 只保留 darwin-arm64，darwin-x64 在 release 时验证
       - id: targets
         run: |
           matrix=$(node npm/scripts/native-targets.mjs)
           if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+            matrix=$(jq -c '.include |= map(select(.target | startswith("darwin-") | not))' <<< "${matrix}")
+          else
             matrix=$(jq -c '.include |= map(select(.target != "darwin-x64"))' <<< "${matrix}")
           fi
           echo "matrix=${matrix}" >> "${GITHUB_OUTPUT}"
@@ -116,7 +118,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # macOS 编译与 CLI 契约由 main 的 artifacts (darwin-arm64) 覆盖，不额外占一台 runner
+        os: [ubuntu-latest, windows-latest]
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -143,10 +146,7 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo fmt --all --check
 
-      # Windows 有大量 cfg(windows) 代码，需要单独 lint。macOS 独有的只有 private_files.rs
-      # 的一行 fsync，它由下面的 cargo test 编译，不值得再占一遍 macOS runner
       - name: Check Rust lints
-        if: runner.os != 'macOS'
         run: ${{ runner.os == 'Windows' && 'cargo' || 'mbx' }} clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Test Rust
