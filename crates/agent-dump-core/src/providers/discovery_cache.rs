@@ -827,7 +827,7 @@ impl Fingerprinter {
         }
 
         match self.provider {
-            "antigravity-cli" => fp.push_str("|v3"),
+            "antigravity-cli" | "grok" | "pi" | "codex" => fp.push_str("|v3"),
             "minimax" => {}
             _ => fp.push_str("|v2"),
         }
@@ -849,7 +849,6 @@ impl Fingerprinter {
                 ) {
                     return None;
                 }
-                fp.push_str("|v3");
             }
             "kimi" | "kimi-code" => {
                 fp.push_str("|ctx:");
@@ -897,9 +896,6 @@ impl Fingerprinter {
                 ) {
                     return None;
                 }
-            }
-            "pi" | "codex" => {
-                fp.push_str("|v2");
             }
             _ => {}
         }
@@ -1120,7 +1116,7 @@ mod tests {
         assert_eq!(sessions[0].title, "v4");
         assert_eq!(run("claude", &jsonl, "v4").0, 0);
 
-        // 2. Grok summary.json + updates.jsonl (+ |v2 version tag)
+        // 2. Grok summary.json + updates.jsonl (+ |v3 version tag)
         let grok_dir = dir.path().join("grok/s1");
         std::fs::create_dir_all(&grok_dir).unwrap();
         let summary = grok_dir.join("summary.json");
@@ -1131,7 +1127,7 @@ mod tests {
             Fingerprinter::prepare("grok", std::slice::from_ref(&summary))
                 .fingerprint(&summary, &std::fs::metadata(&summary).unwrap())
                 .unwrap();
-        assert!(grok_fp.fingerprint.ends_with("|v2"));
+        assert!(grok_fp.fingerprint.contains("|v3|"));
         assert_eq!(run("grok", &summary, "g1").0, 1);
         assert_eq!(run("grok", &summary, "g1").0, 0);
         std::fs::write(&updates, "a\nb\n").unwrap();
