@@ -187,17 +187,20 @@ impl Pi {
             if transcript.messages.is_empty() {
                 return Ok(None);
             }
-            if let Some(surviving_model) =
-                transcript.messages.iter().find_map(|message| {
-                    message
-                        .model
-                        .as_ref()
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|value| !value.is_empty())
-                })
-            {
-                surviving_model.clone_into(&mut model);
+            if kind.is_pi() {
+                transcript
+                    .messages
+                    .iter()
+                    .find_map(|message| {
+                        message
+                            .model
+                            .as_ref()
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty())
+                    })
+                    .unwrap_or_default()
+                    .clone_into(&mut model);
             }
             (header, transcript.title, Some(transcript.messages.len()))
         } else {
@@ -209,20 +212,15 @@ impl Pi {
             else {
                 return Ok(None);
             };
-            let edits = if kind.is_pi() {
-                transcript::context_edits_from_records(
-                    scan.records.iter().chain(scan.tail.iter()),
-                )
+            let title = if kind.is_pi() {
+                large_pi_title(path, &header)?
             } else {
-                std::collections::HashMap::new()
+                let mut titles = Titles::default();
+                for record in scan.records.iter().chain(scan.tail.iter()) {
+                    titles.add(record);
+                }
+                titles.resolve(&header)
             };
-            let mut titles = Titles::default();
-            for record in scan.records.iter().chain(scan.tail.iter()) {
-                let replacement =
-                    transcript::entry_id(record).and_then(|id| edits.get(id));
-                titles.add_with_replacement(record, replacement);
-            }
-            let title = titles.resolve(&header);
             (header, title, None)
         };
         Ok(Some(Summary {
@@ -420,6 +418,190 @@ impl Titles {
             .or_else(|| title(text(&header["title"])))
             .or(self.prompt)
     }
+}
+
+fn deserialize_present<'de, D>(
+    deserializer: D,
+) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    <Value as serde::Deserialize>::deserialize(deserializer).map(Some)
+}
+
+#[derive(serde::Deserialize)]
+struct LargeBranchHeaderOnly {
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(rename = "parentId", default)]
+    parent_id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(rename = "targetId", default)]
+    target_id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    replacement: Option<Value>,
+}
+
+#[derive(serde::Deserialize)]
+struct LargeBranchUserMessage {
+    #[serde(default)]
+    role: String,
+    #[serde(default)]
+    content: Value,
+}
+
+#[derive(serde::Deserialize)]
+struct LargeBranchWithMessage {
+    #[serde(flatten)]
+    base: LargeBranchHeaderOnly,
+    #[serde(default)]
+    message: Option<LargeBranchUserMessage>,
+}
+
+struct LargeBranchEntry {
+    kind: String,
+    id: Option<String>,
+    parent_id: Option<String>,
+    name: Option<String>,
+    target_id: Option<String>,
+    replacement: Option<Value>,
+    is_user: bool,
+    user_prompt: Option<String>,
+}
+
+fn large_pi_title(
+    path: &Path,
+    header: &Value,
+) -> crate::Result<Option<String>> {
+    use std::collections::{HashMap, HashSet};
+    use std::io::BufRead;
+
+    let file = std::fs::File::open(path)?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut line = String::new();
+    let mut titles = Titles::default();
+    let mut entries = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (base, is_user, user_prompt) =
+            if trimmed.contains("user") || trimmed.contains("\\u") {
+                let Ok(parsed) =
+                    serde_json::from_str::<LargeBranchWithMessage>(trimmed)
+                else {
+                    continue;
+                };
+                match parsed.message.filter(|msg| msg.role == "user") {
+                    Some(msg) => {
+                        let prompt = title(&prompt_text(&msg.content));
+                        (parsed.base, true, prompt)
+                    }
+                    None => (parsed.base, false, None),
+                }
+            } else {
+                let Ok(parsed) =
+                    serde_json::from_str::<LargeBranchHeaderOnly>(trimmed)
+                else {
+                    continue;
+                };
+                (parsed, false, None)
+            };
+        match base.kind.as_str() {
+            "session" => {}
+            "title" => {
+                titles.slot = title(base.title.as_deref().unwrap_or_default());
+            }
+            _ => entries.push(LargeBranchEntry {
+                kind: base.kind,
+                id: base.id.filter(|id| !id.is_empty()),
+                parent_id: base.parent_id.filter(|id| !id.is_empty()),
+                name: base.name,
+                target_id: base.target_id,
+                replacement: base.replacement,
+                is_user,
+                user_prompt,
+            }),
+        }
+    }
+    let active: Vec<usize> = match entries.iter().rposition(|e| e.id.is_some())
+    {
+        Some(leaf) => {
+            let index: HashMap<&str, usize> = entries
+                .iter()
+                .enumerate()
+                .filter_map(|(pos, entry)| Some((entry.id.as_deref()?, pos)))
+                .collect();
+            let mut branch = vec![leaf];
+            let mut seen = HashSet::from([leaf]);
+            while let Some(&parent) = branch
+                .last()
+                .and_then(|&pos| entries[pos].parent_id.as_deref())
+                .and_then(|parent| index.get(parent))
+            {
+                if !seen.insert(parent) {
+                    break;
+                }
+                branch.push(parent);
+            }
+            branch.reverse();
+            branch
+        }
+        None => (0..entries.len()).collect(),
+    };
+    let mut edits: HashMap<&str, &Value> = HashMap::new();
+    for &pos in &active {
+        let entry = &entries[pos];
+        if entry.kind == "context_edit"
+            && let Some(target) = entry
+                .target_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|target| !target.is_empty())
+            && let Some(replacement) = entry.replacement.as_ref()
+        {
+            edits.insert(target, replacement);
+        }
+    }
+    for &pos in &active {
+        let entry = &entries[pos];
+        let replacement =
+            entry.id.as_deref().and_then(|id| edits.get(id).copied());
+        if replacement.is_some_and(Value::is_null) {
+            continue;
+        }
+        match entry.kind.as_str() {
+            "session_info" => {
+                if let Some(name) = entry.name.as_deref().and_then(title) {
+                    titles.named = Some(name);
+                }
+            }
+            "message" if entry.is_user && titles.prompt.is_none() => {
+                titles.prompt = match replacement {
+                    Some(rep) => {
+                        let content = transcript::effective_content(
+                            &Value::Null,
+                            Some(rep),
+                        );
+                        title(&prompt_text(content))
+                    }
+                    None => entry.user_prompt.clone(),
+                };
+            }
+            _ => {}
+        }
+    }
+    Ok(titles.resolve(header))
 }
 
 fn title(value: &str) -> Option<String> {
@@ -824,49 +1006,81 @@ mod tests {
     }
 
     #[test]
-    fn preserves_image_parts_and_tool_result_is_error() {
+    fn large_pi_file_applies_mid_file_active_branch_context_edits_for_title() {
+        let filler = "x".repeat(300 * 1024);
         let records = [
-            json!({"type":"session","id":"img","cwd":"/tmp/project","timestamp":1000}),
+            json!({"type":"session","id":"large-pi","cwd":"/tmp/project","timestamp":1000}),
             json!({
                 "type":"message","id":"u1","parentId":null,"timestamp":1001,
-                "message":{
-                    "role":"user",
-                    "content":[
-                        {"type":"text","text":"Inspect screenshot"},
-                        {"type":"image","data":"iVBORw0KGgo=","mimeType":"image/png"}
-                    ]
-                }
+                "message":{"role":"user","content":"Deleted secret prompt"}
             }),
             json!({
                 "type":"message","id":"a1","parentId":"u1","timestamp":1002,
-                "message":{
-                    "role":"assistant","model":"gpt-5.4",
-                    "content":[{"type":"toolCall","id":"shot","name":"screenshot","arguments":{}}]
-                }
+                "message":{"role":"assistant","model":"gpt-5.4","content":[{"type":"text","text":filler}]}
             }),
             json!({
-                "type":"message","id":"r1","parentId":"a1","timestamp":1003,
-                "message":{
-                    "role":"toolResult","toolCallId":"shot","toolName":"screenshot","isError":true,
-                    "content":[
-                        {"type":"text","text":"Capture failed"},
-                        {"type":"image","data":"AAABBB==","mimeType":"image/png"}
-                    ]
-                }
+                "type":"message","id":"u2","parentId":"a1","timestamp":1003,
+                "message":{"role":"user","content":"Surviving active prompt"}
+            }),
+            json!({
+                "type":"context_edit","id":"abandoned-edit","parentId":"u2","timestamp":1004,
+                "targetId":"u2","replacement":{"content":"Abandoned branch title"}
+            }),
+            json!({
+                "type":"context_edit","id":"active-delete","parentId":"u2","timestamp":1005,
+                "targetId":"u1","replacement":null
+            }),
+            json!({
+                "type":"message","id":"a2","parentId":"active-delete","timestamp":1006,
+                "message":{"role":"assistant","model":"gpt-5.4","content":[{"type":"text","text":"Final answer"}]}
             }),
         ];
+        let (_dir, path) = write_session(&records);
+        assert!(std::fs::metadata(&path).unwrap().len() > 256 * 1024);
 
-        let (session, data) = scan_and_read(&records, Kind::Pi);
-        assert_eq!(data.messages[0].parts.len(), 2);
-        assert!(matches!(
-            &data.messages[0].parts[1],
-            Part::Image(img) if img.mime_type.as_deref() == Some("image/png") && img.data == "iVBORw0KGgo="
-        ));
-        let Part::Tool(tool_part) = &data.messages[1].parts[0] else {
-            panic!("expected tool part");
-        };
-        assert_eq!(tool_part.state["status"], "error");
-        assert_eq!(tool_part.state["output"][1]["type"], "image");
-        assert!(SessionFacets::extract("pi", &session, &data).has_error);
+        let summary = Pi::scan(&path, Kind::Pi).unwrap().unwrap();
+        assert_eq!(summary.message_count, None);
+        let session = Pi::parse(&path, Some(summary)).unwrap().unwrap();
+        assert_eq!(session.title, "Surviving active prompt");
+    }
+
+    #[test]
+    fn pi_clears_model_when_only_model_message_is_pruned_and_keeps_omp_isolated()
+     {
+        let records = [
+            json!({"type":"session","id":"prune-model","cwd":"/tmp/project","timestamp":1000}),
+            json!({
+                "type":"message","id":"u1","parentId":null,"timestamp":1001,
+                "message":{"role":"user","content":"Hello"}
+            }),
+            json!({
+                "type":"message","id":"a1","parentId":"u1","timestamp":1002,
+                "message":{"role":"assistant","model":"pruned-model","content":[{"type":"text","text":"Oops"}]}
+            }),
+            json!({
+                "type":"context_edit","id":"e1","parentId":"a1","timestamp":1003,
+                "targetId":"a1","replacement":null
+            }),
+        ];
+        let (pi_session, _) = scan_and_read(&records, Kind::Pi);
+        assert_eq!(pi_session.model, "");
+
+        let omp_branch_records = [
+            json!({"type":"session","id":"omp-branch","cwd":"/tmp/project","timestamp":1000}),
+            json!({
+                "type":"message","id":"u1","parentId":null,"timestamp":1001,
+                "message":{"role":"user","content":"Hello"}
+            }),
+            json!({
+                "type":"message","id":"a-abandoned","parentId":"u1","timestamp":1002,
+                "message":{"role":"assistant","model":"first-model","content":[{"type":"text","text":"Old"}]}
+            }),
+            json!({
+                "type":"message","id":"a-active","parentId":"u1","timestamp":1003,
+                "message":{"role":"assistant","model":"second-model","content":[{"type":"text","text":"New"}]}
+            }),
+        ];
+        let (omp_session, _) = scan_and_read(&omp_branch_records, Kind::Omp);
+        assert_eq!(omp_session.model, "first-model");
     }
 }

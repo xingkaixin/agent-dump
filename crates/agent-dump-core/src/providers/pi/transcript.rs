@@ -555,18 +555,7 @@ fn convert(
             agent_message(&record["message"], replacement, id, timestamp, kind)?
         }
         "compaction" | "branch_summary" => {
-            let summary = replacement
-                .and_then(|value| {
-                    value
-                        .get("summary")
-                        .or_else(|| value.get("content"))
-                        .unwrap_or(value)
-                        .as_str()
-                })
-                .map_or_else(
-                    || field(record, "summary").trim().to_owned(),
-                    |text| text.trim().to_owned(),
-                );
+            let summary = field(record, "summary").trim().to_owned();
             (!summary.is_empty()).then(|| {
                 Message::new(
                     id,
