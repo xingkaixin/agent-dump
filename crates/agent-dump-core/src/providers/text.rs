@@ -66,6 +66,92 @@ static T3_TITLE_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 
+fn code_spans(value: &str) -> Vec<(usize, usize)> {
+    if !value.contains('`') && !value.contains('~') {
+        return Vec::new();
+    }
+    let mut spans = Vec::new();
+    let mut fence: Option<(u8, usize, usize)> = None;
+    let mut offset = 0;
+
+    for segment in value.split_inclusive('\n') {
+        let line = segment.trim_end_matches(['\r', '\n']);
+        let trimmed = line.trim_start_matches([' ', '\t']);
+        let bytes = trimmed.as_bytes();
+        let fence_marker = bytes
+            .first()
+            .copied()
+            .filter(|&b| b == b'`' || b == b'~')
+            .map(|ch| {
+                let len = bytes.iter().take_while(|&&b| b == ch).count();
+                (ch, len, &trimmed[len..])
+            })
+            .filter(|&(_, len, _)| len >= 3);
+
+        if let Some((open_ch, open_len, start)) = fence {
+            if let Some((ch, len, rest)) = fence_marker
+                && ch == open_ch
+                && len >= open_len
+                && rest.trim().is_empty()
+            {
+                spans.push((start, offset + segment.len()));
+                fence = None;
+            }
+            offset += segment.len();
+            continue;
+        }
+
+        if let Some((ch, len, rest)) = fence_marker
+            && (ch != b'`' || !rest.contains('`'))
+        {
+            fence = Some((ch, len, offset));
+            offset += segment.len();
+            continue;
+        }
+
+        let line_bytes = line.as_bytes();
+        let mut i = 0;
+        while i < line_bytes.len() {
+            if line_bytes[i] != b'`' {
+                i += 1;
+                continue;
+            }
+            let tick_len =
+                line_bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            let mut j = i + tick_len;
+            let mut closed = None;
+            while j < line_bytes.len() {
+                if line_bytes[j] == b'`' {
+                    let close_len = line_bytes[j..]
+                        .iter()
+                        .take_while(|&&b| b == b'`')
+                        .count();
+                    if close_len == tick_len {
+                        closed = Some(j + close_len);
+                        break;
+                    }
+                    j += close_len;
+                } else {
+                    j += 1;
+                }
+            }
+            if let Some(end) = closed {
+                spans.push((offset + i, offset + end));
+                i = end;
+            } else {
+                i += tick_len;
+            }
+        }
+        offset += segment.len();
+    }
+
+    spans
+}
+
+fn in_code_span(spans: &[(usize, usize)], pos: usize) -> bool {
+    spans.iter().any(|&(start, end)| pos >= start && pos < end)
+}
+
 fn is_t3_wrapper_start(
     value: &str,
     cursor: usize,
@@ -90,10 +176,14 @@ fn strip_t3_wrappers_opt(value: &str) -> Option<String> {
     if !value.contains('<') {
         return None;
     }
+    let ignored = code_spans(value);
     let tags: Vec<(usize, usize, bool, T3TagKind)> = T3_TAG
         .captures_iter(value)
-        .map(|caps| {
+        .filter_map(|caps| {
             let full = caps.get(0).unwrap();
+            if in_code_span(&ignored, full.start()) {
+                return None;
+            }
             let is_close = !caps.get(1).unwrap().as_str().is_empty();
             let kind = match caps
                 .get(2)
@@ -106,7 +196,7 @@ fn strip_t3_wrappers_opt(value: &str) -> Option<String> {
                 "runtime_info" => T3TagKind::RuntimeInfo,
                 _ => T3TagKind::UserRequest,
             };
-            (full.start(), full.end(), is_close, kind)
+            Some((full.start(), full.end(), is_close, kind))
         })
         .collect();
     if tags.is_empty() {
@@ -481,6 +571,12 @@ mod tests {
         assert_eq!(
             strip_t3_wrappers(line_start_literal_user_request_before_wrapper),
             "<user_request> syntax\nGo"
+        );
+
+        let fenced_literal_inside_wrapper = "<user_request>\nExplain:\n```\n<user_request>\n```\n</user_request>";
+        assert_eq!(
+            strip_t3_wrappers(fenced_literal_inside_wrapper),
+            "Explain:\n```\n<user_request>\n```"
         );
 
         let nested = "<t3_code_instructions>inst</t3_code_instructions>\n\n<user_request>\nStrip `<t3_code_instructions>a</t3_code_instructions>` and `<user_request>b</user_request>`\n</user_request><runtime_info>meta</runtime_info>";
