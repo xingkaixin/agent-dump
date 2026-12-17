@@ -84,7 +84,10 @@ pub fn read(
         messages.push(message);
     }
     crate::providers::text::clean_messages(&mut messages);
-    messages.retain(|message| message.parts.iter().any(visible));
+    messages.retain(|message| {
+        let is_user = message.role == "user";
+        message.parts.iter().any(|part| visible(part, is_user))
+    });
     let mut stats = Stats {
         total_cost: serde_json::Number::from_f64(0.0).unwrap(),
         ..Stats::default()
@@ -170,7 +173,7 @@ pub fn facts(
             let time = integer(&row["time_created"]);
             let Some(part) = json_object(&row["data"])
                 .and_then(|data| part(&data, time))
-                .filter(visible)
+                .filter(|part| visible(part, entry.user))
             else {
                 return Ok(());
             };
@@ -178,7 +181,8 @@ pub fn facts(
             if entry.user
                 && entry.title.as_ref().is_none_or(|(first, _)| time < *first)
                 && let Part::Text(text) = &part
-                && let Some(title) = crate::providers::sqlite::title(&text.text)
+                && let Some(title) =
+                    crate::providers::sqlite::user_prompt_title(&text.text)
             {
                 entry.title = Some((time, title));
             }
@@ -214,8 +218,11 @@ fn internal(kind: &Value) -> bool {
     })
 }
 
-fn visible(part: &Part) -> bool {
+fn visible(part: &Part, user: bool) -> bool {
     match part {
+        Part::Text(part) if user => {
+            !crate::providers::text::clean_user(&part.text).is_empty()
+        }
         Part::Text(part) | Part::Reasoning(part) => {
             !clean(&part.text).is_empty()
         }

@@ -65,10 +65,8 @@ pub struct SearchResult {
 fn parser_signature_version(provider: &str) -> Option<&'static str> {
     match provider {
         "antigravity-cli" | "opencode" => Some("|v3"),
-        "claudecode" | "qoder" | "qoder-cn" | "grok" | "deepchat" => {
-            Some("|v2")
-        }
-        _ => None,
+        "minimax" => None,
+        _ => Some("|v2"),
     }
 }
 

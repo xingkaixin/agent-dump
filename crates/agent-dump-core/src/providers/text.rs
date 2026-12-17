@@ -66,6 +66,26 @@ static T3_TITLE_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 
+fn is_t3_wrapper_start(
+    value: &str,
+    cursor: usize,
+    start: usize,
+    stripped_before: bool,
+) -> bool {
+    if stripped_before
+        && value[cursor..start]
+            .bytes()
+            .all(|byte| byte.is_ascii_whitespace())
+    {
+        return true;
+    }
+    let before = &value[..start];
+    let line_start = before.rfind('\n').map_or(0, |pos| pos + 1);
+    before[line_start..]
+        .bytes()
+        .all(|byte| matches!(byte, b' ' | b'\t' | b'\r'))
+}
+
 fn strip_t3_wrappers_opt(value: &str) -> Option<String> {
     if !value.contains('<') {
         return None;
@@ -163,6 +183,10 @@ fn strip_t3_wrappers_opt(value: &str) -> Option<String> {
                 index = close_index + 1;
             }
             T3TagKind::UserRequest => {
+                if !is_t3_wrapper_start(value, cursor, start, changed) {
+                    index += 1;
+                    continue;
+                }
                 // Track nesting so literal <user_request> mentions inside a
                 // wrapped prompt stay intact.
                 let mut depth = 1usize;
@@ -431,6 +455,13 @@ mod tests {
         assert_eq!(
             strip_t3_wrappers(literal_instructions_before_wrapper),
             "Check <t3_code_instructions> tag"
+        );
+
+        let literal_user_request_before_wrapper =
+            "Explain <user_request> syntax\n<user_request>Go</user_request>";
+        assert_eq!(
+            strip_t3_wrappers(literal_user_request_before_wrapper),
+            "Explain <user_request> syntax\nGo"
         );
 
         let nested = "<t3_code_instructions>inst</t3_code_instructions>\n\n<user_request>\nStrip `<t3_code_instructions>a</t3_code_instructions>` and `<user_request>b</user_request>`\n</user_request><runtime_info>meta</runtime_info>";

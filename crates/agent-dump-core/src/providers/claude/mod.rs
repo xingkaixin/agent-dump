@@ -215,85 +215,6 @@ pub(super) fn has_positive_usage_value(value: &Value) -> bool {
     }
 }
 
-struct PositiveUsageSeed;
-
-impl<'de> serde::de::DeserializeSeed<'de> for PositiveUsageSeed {
-    type Value = bool;
-
-    fn deserialize<D: serde::Deserializer<'de>>(
-        self,
-        deserializer: D,
-    ) -> Result<Self::Value, D::Error> {
-        struct V;
-        impl<'de> serde::de::Visitor<'de> for V {
-            type Value = bool;
-
-            fn expecting(
-                &self,
-                formatter: &mut std::fmt::Formatter<'_>,
-            ) -> std::fmt::Result {
-                formatter.write_str("any JSON value")
-            }
-
-            fn visit_i64<E>(self, v: i64) -> Result<bool, E> {
-                Ok(v > 0)
-            }
-
-            fn visit_u64<E>(self, v: u64) -> Result<bool, E> {
-                Ok(v > 0)
-            }
-
-            fn visit_f64<E>(self, v: f64) -> Result<bool, E> {
-                Ok(v > 0.0)
-            }
-
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<bool, A::Error> {
-                let mut positive = false;
-                while let Some(key) = map.next_key_seed(KeySeed)? {
-                    if key.as_ref() == "$serde_json::private::Number" {
-                        if let Some(raw) = map.next_value_seed(OptStrSeed)? {
-                            positive |= raw
-                                .parse::<f64>()
-                                .is_ok_and(|n| n.is_finite() && n > 0.0);
-                        }
-                    } else {
-                        positive |= map.next_value_seed(PositiveUsageSeed)?;
-                    }
-                }
-                Ok(positive)
-            }
-
-            fn visit_bool<E>(self, _: bool) -> Result<bool, E> {
-                Ok(false)
-            }
-
-            fn visit_str<E>(self, _: &str) -> Result<bool, E> {
-                Ok(false)
-            }
-
-            fn visit_unit<E>(self) -> Result<bool, E> {
-                Ok(false)
-            }
-
-            fn visit_none<E>(self) -> Result<bool, E> {
-                Ok(false)
-            }
-
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> Result<bool, A::Error> {
-                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-                Ok(false)
-            }
-        }
-        deserializer.deserialize_any(V)
-    }
-}
-
 struct ContentItemSeed;
 
 impl<'de> serde::de::DeserializeSeed<'de> for ContentItemSeed {
@@ -462,8 +383,9 @@ impl<'de> serde::de::DeserializeSeed<'de> for FastMessageSeed {
                                     .as_deref()
                                     .is_none_or(is_synthetic_model) =>
                         {
+                            let usage: Value = map.next_value()?;
                             out.has_positive_usage =
-                                map.next_value_seed(PositiveUsageSeed)?;
+                                has_positive_usage_value(&usage);
                         }
                         "content"
                             if out
