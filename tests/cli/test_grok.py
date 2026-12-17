@@ -163,3 +163,210 @@ def test_list_head_and_export(cli):
         "Replaced",
         {"input": 3, "output": 1, "cache": {"read": 0, "write": 2}},
     )
+
+
+def test_parallel_subagents_and_reverse_parent_link(cli):
+    parent_id = "grok-parent-001"
+    child_a = "grok-child-a"
+    child_b = "grok-child-b"
+    orphan_child = "grok-child-orphan"
+
+    parent_stream = [
+        user("Investigate repository", 1),
+        update(
+            "tool_call",
+            2,
+            toolCallId="spawn-1",
+            title="spawn_subagent",
+            rawInput={"description": "Inspect backend", "background": True},
+            _meta={"x.ai/tool": {"name": "spawn_subagent", "kind": "task"}},
+        ),
+        update(
+            "tool_call",
+            3,
+            toolCallId="spawn-2",
+            title="spawn_subagent",
+            rawInput={"description": "Inspect frontend", "background": True},
+            _meta={"x.ai/tool": {"name": "spawn_subagent", "kind": "task"}},
+        ),
+        xai(
+            "subagent_spawned",
+            4,
+            parent_session_id=parent_id,
+            child_session_id=child_b,
+            subagent_type="general-purpose",
+            description="Inspect frontend",
+        ),
+        xai(
+            "subagent_spawned",
+            5,
+            parent_session_id=parent_id,
+            child_session_id=child_a,
+            subagent_type="explore",
+            description="Inspect backend",
+        ),
+        update(
+            "tool_call_update",
+            6,
+            toolCallId="spawn-1",
+            status="completed",
+            rawOutput={
+                "type": "Text",
+                "text": f"Subagent started in background.\nsubagent_id: {child_a}\ndescription: Inspect backend",
+            },
+        ),
+        update(
+            "tool_call_update",
+            7,
+            toolCallId="spawn-2",
+            status="completed",
+            rawOutput={
+                "type": "Text",
+                "text": f"Subagent started in background.\nsubagent_id: {child_b}\ndescription: Inspect frontend",
+            },
+        ),
+    ]
+    create(cli, parent_stream, summary=summary(parent_id), directory=parent_id)
+    for cid in (child_a, child_b, orphan_child):
+        create(
+            cli,
+            [user(f"Run {cid}", 10)],
+            summary=summary(cid, session_kind="subagent"),
+            directory=cid,
+        )
+    # Orphan updates.jsonl without summary.json must be ignored.
+    create(
+        cli,
+        [xai("subagent_spawned", 20, parent_session_id="ghost-parent", child_session_id=orphan_child)],
+        summary=None,
+        directory="ghost-parent",
+    )
+
+    items = listed(cli)
+    assert set(items) == {parent_id, child_a, child_b, orphan_child}
+
+    head = run_json(cli, f"grok://{parent_id}", "--head")
+    assert head["subtargets"] == [child_b, child_a]
+
+    with_subagent = run_json(cli, "--list", "-d", "36500", "-q", "provider:grok has:subagent")
+    assert [item["id"] for item in with_subagent] == [parent_id]
+
+    for sid in (parent_id, child_a, child_b, orphan_child):
+        result = cli.run(f"grok://{sid}", "--format", "json", "--output", "exports")
+        assert result.returncode == 0, result.stderr
+    exports = cli.root / "exports/grok"
+
+    parent_payload = json.loads((exports / f"{parent_id}.json").read_text())
+    assistant = parent_payload["messages"][1]
+    assert "subagent_id" not in assistant
+    assert [(part["callID"], part["subagent_id"], part["subagent_type"]) for part in assistant["parts"]] == [
+        ("spawn-1", child_a, "explore"),
+        ("spawn-2", child_b, "general-purpose"),
+    ]
+    assert json.loads((exports / f"{child_a}.json").read_text())["parent_session_id"] == parent_id
+    assert json.loads((exports / f"{child_b}.json").read_text())["parent_session_id"] == parent_id
+    assert "parent_session_id" not in json.loads((exports / f"{orphan_child}.json").read_text())
+
+
+def test_backend_search_tools_and_timestamp_us_fallback(cli):
+    sid = "grok-search-ts-001"
+    stream = [
+        {
+            "timestamp": 1795862669,
+            "timestamp_us": 1795862669416517,
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "user_message_chunk",
+                    "content": {"type": "text", "text": "Search Grok docs"},
+                    "_meta": {"promptIndex": 0},
+                }
+            },
+        },
+        {
+            "timestamp": 1795862669.75,
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "ws-1",
+                    "title": "Web search:",
+                    "kind": "search",
+                    "status": "in_progress",
+                    "rawInput": {"variant": "WebSearch", "backend": True},
+                    "_meta": {"backend": True},
+                },
+                "_meta": {"promptId": "p-search"},
+            },
+        },
+        {
+            "timestamp": 1795862670,
+            "timestamp_us": 1795862670125900,
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "ws-1",
+                    "title": "Web search:",
+                    "status": "completed",
+                    "rawOutput": {"action": {"type": "search", "query": "grok cli"}},
+                },
+                "_meta": {"promptId": "p-search"},
+            },
+        },
+        {
+            "timestamp": 1795862670,
+            "timestamp_us": 1795862670250400,
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "xs-1",
+                    "title": "X search:",
+                    "kind": "search",
+                    "status": "in_progress",
+                    "rawInput": {"variant": "XSearch", "backend": True},
+                    "_meta": {"backend": True},
+                },
+                "_meta": {"promptId": "p-search"},
+            },
+        },
+        {
+            "timestamp": 1795862670,
+            "timestamp_us": 1795862670500900,
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "xs-1",
+                    "title": "X search:",
+                    "status": "completed",
+                    "rawOutput": {"name": "x_keyword_search", "input": '{"query":"@grok cli","limit":"10"}'},
+                },
+                "_meta": {"promptId": "p-search"},
+            },
+        },
+    ]
+    create(cli, stream, summary=summary(sid), directory=sid)
+
+    result = cli.run(f"grok://{sid}", "--format", "json", "--output", "exports")
+    assert result.returncode == 0, result.stderr
+    payload = json.loads((cli.root / "exports/grok" / f"{sid}.json").read_text())
+
+    user_msg, assistant_msg = payload["messages"]
+    assert user_msg["time_created"] == 1795862669416
+    assert not user_msg.get("inferred_time", False)
+    assert assistant_msg["time_created"] == 1795862669750
+    assert not assistant_msg.get("inferred_time", False)
+
+    ws_tool, xs_tool = assistant_msg["parts"]
+    assert (ws_tool["tool"], ws_tool["title"], ws_tool["time_created"]) == (
+        "web_search",
+        "Web search: grok cli",
+        1795862669750,
+    )
+    assert (xs_tool["tool"], xs_tool["title"], xs_tool["time_created"]) == (
+        "x_search",
+        "X search: @grok cli",
+        1795862670250,
+    )
