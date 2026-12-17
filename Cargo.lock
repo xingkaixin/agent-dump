@@ -17,6 +17,7 @@ dependencies = [
  "clap",
  "crossterm",
  "jiff",
+ "nix",
  "ratatui",
  "regex",
  "serde",
