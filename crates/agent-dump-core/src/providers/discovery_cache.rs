@@ -893,7 +893,7 @@ impl Fingerprinter {
                     return None;
                 }
             }
-            "pi" => {
+            "pi" | "codex" => {
                 fp.push_str("|v2");
             }
             _ => {}
