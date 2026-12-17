@@ -784,24 +784,41 @@ fn assign_view_images(
     if images.is_empty() && (status == "error" || status == "running") {
         return;
     }
-    for (idx, &(msg_idx, part_idx)) in positions.iter().enumerate() {
+    let eligible: Vec<Position> = positions
+        .iter()
+        .copied()
+        .filter(|&(msg_idx, part_idx)| {
+            messages
+                .get(msg_idx)
+                .and_then(|m| m.parts.get(part_idx))
+                .is_some_and(|part| match part {
+                    Part::Tool(tool) => {
+                        tool.tool == "view_image"
+                            && tool_status(tool) != "running"
+                            && output_is_replaceable(tool.state.get("output"))
+                    }
+                    _ => false,
+                })
+        })
+        .collect();
+    if eligible.is_empty() {
+        return;
+    }
+    for (idx, (msg_idx, part_idx)) in eligible.iter().copied().enumerate() {
         let Some(Part::Tool(tool)) = messages
             .get_mut(msg_idx)
             .and_then(|m| m.parts.get_mut(part_idx))
         else {
             continue;
         };
-        if tool.tool != "view_image"
-            || !output_is_replaceable(tool.state.get("output"))
-        {
-            continue;
-        }
-        let assigned = if images.len() == positions.len() {
-            Value::Array(vec![images[idx].clone()])
-        } else if !images.is_empty() {
-            Value::Array(images.clone())
-        } else {
+        let assigned = if images.is_empty() {
             output.clone()
+        } else if eligible.len() == 1 {
+            Value::Array(images.clone())
+        } else if let Some(image) = images.get(idx) {
+            Value::Array(vec![image.clone()])
+        } else {
+            continue;
         };
         tool.state.insert("output".into(), assigned);
     }

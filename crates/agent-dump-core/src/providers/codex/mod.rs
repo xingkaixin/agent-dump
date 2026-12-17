@@ -2176,6 +2176,65 @@ mod tests {
                         "output": "Script failed\nWall time 0.2 seconds\nOutput:\nReferenceError: bad is not defined"
                     }),
                 ),
+                // Decoded async exec with two view_image calls returning images across initial yield and wait.
+                item(
+                    "2026-01-15T00:00:10Z",
+                    serde_json::json!({
+                        "type": "custom_tool_call",
+                        "name": "exec",
+                        "call_id": "exec-two-views",
+                        "input": "await tools.view_image({path: '/tmp/step1.png'}); await tools.view_image({path: '/tmp/step2.png'});"
+                    }),
+                ),
+                event(
+                    "event_msg",
+                    "2026-01-15T00:00:10.100Z",
+                    serde_json::json!({"type": "item_completed", "item": {
+                        "type": "ImageView",
+                        "id": "img-step-1",
+                        "path": "/tmp/step1.png"
+                    }}),
+                ),
+                item(
+                    "2026-01-15T00:00:10.200Z",
+                    serde_json::json!({
+                        "type": "custom_tool_call_output",
+                        "call_id": "exec-two-views",
+                        "output": [
+                            {"type": "input_text", "text": "Script running with cell ID cell-4\nWall time 1.0 seconds\nOutput:\n"},
+                            {"type": "input_image", "image_url": "data:image/png;base64,STEP1IMG="}
+                        ]
+                    }),
+                ),
+                event(
+                    "event_msg",
+                    "2026-01-15T00:00:10.300Z",
+                    serde_json::json!({"type": "item_completed", "item": {
+                        "type": "ImageView",
+                        "id": "img-step-2",
+                        "path": "/tmp/step2.png"
+                    }}),
+                ),
+                item(
+                    "2026-01-15T00:00:10.400Z",
+                    serde_json::json!({
+                        "type": "function_call",
+                        "name": "wait",
+                        "call_id": "wait-4",
+                        "arguments": "{\"cell_id\":\"cell-4\"}"
+                    }),
+                ),
+                item(
+                    "2026-01-15T00:00:10.500Z",
+                    serde_json::json!({
+                        "type": "function_call_output",
+                        "call_id": "wait-4",
+                        "output": [
+                            {"type": "input_text", "text": "Script completed\nWall time 0.2 seconds\nOutput:\n"},
+                            {"type": "input_image", "image_url": "data:image/png;base64,STEP2IMG="}
+                        ]
+                    }),
+                ),
             ],
         );
 
@@ -2209,53 +2268,28 @@ mod tests {
         assert_eq!(other.state["status"], "completed");
         assert_eq!(other.state["output"][0]["text"], "other");
 
-        let view = tools
-            .iter()
-            .find(|t| {
-                t.tool == "view_image"
-                    && t.state["arguments"]["path"] == "/tmp/screen.png"
-            })
-            .unwrap();
-        assert_eq!(view.state["status"], "completed");
-        assert_eq!(view.state["output"][0]["type"], "image");
-        assert_eq!(view.state["output"][0]["mime_type"], "image/png");
-
-        let dual_view = tools
-            .iter()
-            .find(|t| {
-                t.tool == "view_image"
-                    && t.state["arguments"]["path"] == "/tmp/dual.png"
-            })
-            .unwrap();
-        assert_eq!(dual_view.state["status"], "completed");
-        assert_eq!(dual_view.state["output"][0]["type"], "image");
-        assert_eq!(dual_view.state["output"][0]["data"], "DUALIMG=");
+        for (path, expected_data) in [
+            ("/tmp/screen.png", "iVBORw0KGgo="),
+            ("/tmp/dual.png", "DUALIMG="),
+            ("/tmp/yield.png", "YIELDIMG="),
+            ("/tmp/step1.png", "STEP1IMG="),
+            ("/tmp/step2.png", "STEP2IMG="),
+        ] {
+            let view = tools
+                .iter()
+                .find(|t| {
+                    t.tool == "view_image"
+                        && t.state["arguments"]["path"] == path
+                })
+                .unwrap();
+            assert_eq!(view.state["status"], "completed");
+            assert_eq!(view.state["output"][0]["type"], "image");
+            assert_eq!(view.state["output"][0]["mime_type"], "image/png");
+            assert_eq!(view.state["output"][0]["data"], expected_data);
+        }
 
         let web = tools.iter().find(|t| t.tool == "web_search").unwrap();
         assert_eq!(web.state["status"], "completed");
-        let script_err = tools
-            .iter()
-            .find(|t| t.call_id == "exec-web-throw#script_error")
-            .unwrap();
-        assert_eq!(script_err.tool, "exec");
-        assert_eq!(script_err.state["status"], "error");
-        assert!(
-            script_err.state["error"]
-                .to_string()
-                .contains("TypeError: r.bad is not a function")
-        );
-
-        let yield_view = tools
-            .iter()
-            .find(|t| {
-                t.tool == "view_image"
-                    && t.state["arguments"]["path"] == "/tmp/yield.png"
-            })
-            .unwrap();
-        assert_eq!(yield_view.state["status"], "completed");
-        assert_eq!(yield_view.state["output"][0]["type"], "image");
-        assert_eq!(yield_view.state["output"][0]["data"], "YIELDIMG=");
-
         let before_throw_view = tools
             .iter()
             .find(|t| {
@@ -2264,16 +2298,22 @@ mod tests {
             })
             .unwrap();
         assert_eq!(before_throw_view.state["status"], "completed");
-        let view_script_err = tools
-            .iter()
-            .find(|t| t.call_id == "exec-view-throw#script_error")
-            .unwrap();
-        assert_eq!(view_script_err.state["status"], "error");
-        assert!(
-            view_script_err.state["error"]
-                .to_string()
-                .contains("ReferenceError: bad is not defined")
-        );
+
+        for (call_id, expected_err) in [
+            (
+                "exec-web-throw#script_error",
+                "TypeError: r.bad is not a function",
+            ),
+            (
+                "exec-view-throw#script_error",
+                "ReferenceError: bad is not defined",
+            ),
+        ] {
+            let err = tools.iter().find(|t| t.call_id == call_id).unwrap();
+            assert_eq!(err.tool, "exec");
+            assert_eq!(err.state["status"], "error");
+            assert!(err.state["error"].to_string().contains(expected_err));
+        }
     }
 
     #[test]

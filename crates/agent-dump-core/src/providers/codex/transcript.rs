@@ -738,7 +738,9 @@ impl Decoder {
             if tool.state.get("status").and_then(Value::as_str)
                 == Some("running")
             {
-                if !parts.is_empty() {
+                let defer_yield_output =
+                    custom && status == "running" && tool.tool != "exec";
+                if !parts.is_empty() && !defer_yield_output {
                     tool.state.insert("output".into(), output.clone());
                 }
                 tool.state.insert("status".into(), status.into());
