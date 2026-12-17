@@ -828,7 +828,7 @@ impl Fingerprinter {
 
         match self.provider {
             "antigravity-cli" => {
-                fp.push_str("|v2");
+                fp.push_str("|v3");
                 let mut wal = path.as_os_str().to_owned();
                 wal.push("-wal");
                 fp.push_str("|wal:");
@@ -844,7 +844,7 @@ impl Fingerprinter {
                 ) {
                     return None;
                 }
-                fp.push_str("|v2");
+                fp.push_str("|v3");
             }
             "kimi" | "kimi-code" => {
                 fp.push_str("|ctx:");
@@ -872,6 +872,7 @@ impl Fingerprinter {
                 }
             }
             "claude" | "claudecode" | "qoder" | "qoder-cn" => {
+                fp.push_str("|v2");
                 if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                     fp.push_str("|meta:");
                     if !append_stat(

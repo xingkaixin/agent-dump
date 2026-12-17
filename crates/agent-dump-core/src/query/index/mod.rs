@@ -62,6 +62,16 @@ pub struct SearchResult {
     pub rank: f64,
 }
 
+fn parser_signature_version(provider: &str) -> Option<&'static str> {
+    match provider {
+        "antigravity-cli" | "opencode" => Some("|v3"),
+        "claudecode" | "qoder" | "qoder-cn" | "grok" | "deepchat" => {
+            Some("|v2")
+        }
+        _ => None,
+    }
+}
+
 fn now() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1043,11 +1053,9 @@ impl SearchIndex {
                     &mut stat_cache,
                 )
                 .signature();
-                if matches!(
-                    group.info.name,
-                    "antigravity-cli" | "opencode" | "grok" | "pi" | "codex"
-                ) {
-                    signature.push_str("|v2");
+                if let Some(version) = parser_signature_version(group.info.name)
+                {
+                    signature.push_str(version);
                 }
                 if indexed
                     .get(&session.id)
