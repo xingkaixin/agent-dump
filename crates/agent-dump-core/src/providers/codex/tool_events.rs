@@ -29,8 +29,15 @@ struct ExecScope {
     message: usize,
     placeholder: Option<usize>,
     decoded: Vec<Position>,
+    view_images: Vec<Position>,
+    structured_events: bool,
     yielded_session_ids: Vec<String>,
     yielded_mentions_session: bool,
+}
+
+pub struct ExecFinish {
+    pub message: usize,
+    pub had_structured_events: bool,
 }
 
 impl ExecScope {
@@ -90,6 +97,8 @@ impl ToolEvents {
             message,
             placeholder,
             decoded,
+            view_images: Vec::new(),
+            structured_events: false,
             yielded_session_ids: Vec::new(),
             yielded_mentions_session: false,
         });
@@ -215,8 +224,8 @@ impl ToolEvents {
         output: &Value,
         status: &str,
         cell_id: Option<String>,
-        messages: &[Message],
-    ) {
+        messages: &mut [Message],
+    ) -> Option<ExecFinish> {
         let scope = if self
             .active_exec
             .as_ref()
@@ -226,22 +235,25 @@ impl ToolEvents {
         } else {
             None
         };
-        let Some(mut scope) = scope else {
-            return;
-        };
+        let mut scope = scope?;
         if status == "running" {
             if let Some(cell_id) = cell_id {
                 scope.note_yield_output(output);
                 self.sync_background_bash(&scope, None, messages, false);
                 self.running_cells.insert(cell_id, scope);
             }
-            return;
+            return None;
         }
         if status == "completed" {
             self.sync_background_bash(&scope, Some(output), messages, true);
         }
+        assign_view_images(&scope.view_images, status, output, messages);
         self.pending
             .retain(|entry| !scope.decoded.contains(&entry.position));
+        Some(ExecFinish {
+            message: scope.message,
+            had_structured_events: scope.structured_events,
+        })
     }
 
     fn sync_background_bash(
@@ -370,6 +382,7 @@ impl ToolEvents {
                 tool.state.insert("error".into(), output.clone());
             }
         }
+        assign_view_images(&scope.view_images, status, output, messages);
         for (msg_idx, part_idx) in scope.decoded {
             if let Some(Part::Tool(tool)) = messages
                 .get_mut(msg_idx)
@@ -618,27 +631,44 @@ impl ToolEvents {
 
         // 6. Replace active_exec's opaque `exec` placeholder in-place, or append into its message.
         if let Some(exec) = self.active_exec.as_mut() {
+            exec.structured_events = true;
             if let Some(placeholder) = exec.placeholder.take() {
                 messages[exec.message].parts[placeholder] = part;
-                if *kind != PendingKind::ViewImage {
+                if *kind == PendingKind::ViewImage {
+                    exec.view_images.push((exec.message, placeholder));
+                } else {
                     pending_calls.remove(&exec.call_id);
                 }
                 return None;
             }
-            attach_to_exec(exec, messages, part);
+            let pos = attach_to_exec(exec, messages, part);
+            if *kind == PendingKind::ViewImage {
+                exec.view_images.push(pos);
+            }
             return None;
         }
 
-        // 7. Single unambiguous async cell still holding an unreplaced `exec` placeholder.
+        // 7. Single unambiguous async cell still holding an unreplaced `exec` placeholder
+        // (or receiving an opaque ImageView after another structured event).
         if self.running_cells.len() == 1
             && let Some(cell) = self.running_cells.values_mut().next()
-            && let Some(placeholder) = cell.placeholder.take()
         {
-            messages[cell.message].parts[placeholder] = part;
-            if *kind != PendingKind::ViewImage {
-                pending_calls.remove(&cell.call_id);
+            if let Some(placeholder) = cell.placeholder.take() {
+                cell.structured_events = true;
+                messages[cell.message].parts[placeholder] = part;
+                if *kind == PendingKind::ViewImage {
+                    cell.view_images.push((cell.message, placeholder));
+                } else {
+                    pending_calls.remove(&cell.call_id);
+                }
+                return None;
             }
-            return None;
+            if *kind == PendingKind::ViewImage {
+                cell.structured_events = true;
+                let pos = attach_to_exec(cell, messages, part);
+                cell.view_images.push(pos);
+                return None;
+            }
         }
 
         Some(part)
@@ -658,6 +688,11 @@ impl ToolEvents {
             for entry in &mut self.pending_background_bash {
                 entry.process_ids.retain(|p| p != pid);
             }
+        }
+        if let Some(exec) = self.active_exec.as_mut()
+            && exec.decoded.contains(&pos)
+        {
+            exec.structured_events = true;
         }
         if let Some(Part::Tool(prev)) =
             messages.get_mut(pos.0).and_then(|m| m.parts.get_mut(pos.1))
@@ -733,15 +768,62 @@ fn complete_collab(
     })))
 }
 
-fn attach_to_exec(exec: &mut ExecScope, messages: &mut [Message], part: Part) {
+fn attach_to_exec(
+    exec: &mut ExecScope,
+    messages: &mut [Message],
+    part: Part,
+) -> Position {
     if let Some(placeholder) = exec.placeholder.take() {
         messages[exec.message].parts[placeholder] = part;
-        return;
+        return (exec.message, placeholder);
     }
     let message = &mut messages[exec.message];
     message.parts.push(part);
+    let idx = message.parts.len() - 1;
     if message.parts.iter().all(|p| matches!(p, Part::Tool(_))) {
         message.mode = Some("tool".into());
+    }
+    (exec.message, idx)
+}
+
+fn assign_view_images(
+    positions: &[Position],
+    status: &str,
+    output: &Value,
+    messages: &mut [Message],
+) {
+    let Some(items) = output.as_array().filter(|items| !items.is_empty())
+    else {
+        return;
+    };
+    let images: Vec<Value> = items
+        .iter()
+        .filter(|item| item["type"].as_str() == Some("image"))
+        .cloned()
+        .collect();
+    if images.is_empty() && status == "error" {
+        return;
+    }
+    for (idx, &(msg_idx, part_idx)) in positions.iter().enumerate() {
+        let Some(Part::Tool(tool)) = messages
+            .get_mut(msg_idx)
+            .and_then(|m| m.parts.get_mut(part_idx))
+        else {
+            continue;
+        };
+        if tool.tool != "view_image"
+            || !output_is_replaceable(tool.state.get("output"))
+        {
+            continue;
+        }
+        let assigned = if images.len() == positions.len() {
+            Value::Array(vec![images[idx].clone()])
+        } else if !images.is_empty() {
+            Value::Array(images.clone())
+        } else {
+            output.clone()
+        };
+        tool.state.insert("output".into(), assigned);
     }
 }
 

@@ -468,15 +468,12 @@ fn output_text_is_error(raw: &Value, parts: &[Part]) -> bool {
     // zero exit code prevents false positives from stdout lines starting with
     // `error:`.
     let mut header_exit: Option<i64> = None;
-    let mut saw_header = false;
-    let mut saw_output_marker = false;
     for line in raw_trimmed.lines().take(12) {
         let trimmed = line.trim();
         if trimmed == "Output:"
             || trimmed.starts_with("Output:")
             || trimmed == "Final output:"
         {
-            saw_output_marker = true;
             break;
         }
         if trimmed.is_empty() {
@@ -484,7 +481,6 @@ fn output_text_is_error(raw: &Value, parts: &[Part]) -> bool {
         }
         if let Some(code) = parse_header_exit_code(trimmed) {
             header_exit = Some(code);
-            saw_header = true;
             continue;
         }
         if trimmed.starts_with("Chunk ID:")
@@ -495,14 +491,11 @@ fn output_text_is_error(raw: &Value, parts: &[Part]) -> bool {
             || trimmed.starts_with("Total output lines:")
             || trimmed.starts_with("Script completed")
         {
-            saw_header = true;
             continue;
         }
         break;
     }
-    if let Some(code) = header_exit
-        && (saw_output_marker || saw_header)
-    {
+    if let Some(code) = header_exit {
         return code != 0;
     }
     let first_line = raw_trimmed.lines().next().unwrap_or("");

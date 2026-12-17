@@ -348,6 +348,15 @@ impl Decoder {
                 } else {
                     self.finish_plan("fail", Some(user_text));
                 }
+                let images: Vec<Part> = parts
+                    .into_iter()
+                    .filter(|part| matches!(part, Part::Image(_)))
+                    .collect();
+                if !images.is_empty() {
+                    self.tool_events.clear_turn();
+                    self.messages
+                        .push(Message::new(id, &role, timestamp, images));
+                }
                 self.current_assistant = None;
                 self.latest_assistant_text = None;
                 return Ok(());
@@ -709,15 +718,18 @@ impl Decoder {
         }
         let (parts, status, cell_id) = output_parts(raw, timestamp, custom);
         let output = serde_json::to_value(&parts)?;
-        if custom {
+        let exec_finish = if custom {
             self.tool_events.finish_exec(
                 call_id,
                 &output,
                 status,
                 cell_id,
-                &self.messages,
-            );
-        }
+                &mut self.messages,
+            )
+        } else {
+            None
+        };
+        let mut recorded_error = false;
         if let Some(&(msg_idx, part_idx)) = self.pending_calls.get(call_id)
             && let Some(Part::Tool(tool)) = self
                 .messages
@@ -738,6 +750,7 @@ impl Decoder {
                         output.clone()
                     };
                     tool.state.insert("error".into(), error);
+                    recorded_error = true;
                 }
                 if !custom {
                     record_subagent_output(
@@ -754,8 +767,40 @@ impl Decoder {
                 tool.state.insert("output".into(), output.clone());
                 if status == "error" {
                     tool.state.insert("status".into(), "error".into());
-                    tool.state.insert("error".into(), output);
+                    tool.state.insert("error".into(), output.clone());
+                    recorded_error = true;
                 }
+            }
+        }
+        if custom
+            && status == "error"
+            && !recorded_error
+            && let Some(finish) = exec_finish
+            && finish.had_structured_events
+        {
+            let mut state = serde_json::Map::new();
+            state.insert("status".into(), "error".into());
+            let error = if parts.is_empty() {
+                Value::String("Tool call failed".into())
+            } else {
+                state.insert("output".into(), output.clone());
+                output
+            };
+            state.insert("error".into(), error);
+            let error_part = Part::Tool(Box::new(ToolPart {
+                subagent_type: None,
+                tool: "exec".into(),
+                call_id: format!("{call_id}#script_error"),
+                title: "exec".into(),
+                state,
+                time_created: timestamp,
+                nickname: None,
+                subagent_id: None,
+            }));
+            if let Some(message) = self.messages.get_mut(finish.message) {
+                message.parts.push(error_part);
+            } else {
+                self.push_completed_tool(error_part, timestamp);
             }
         }
         if custom && status != "running" {

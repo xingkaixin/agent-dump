@@ -707,6 +707,8 @@ struct TitleTracker {
     forked: bool,
     replaying: Option<u128>,
     subagent_history_start: Option<usize>,
+    has_own_turn: bool,
+    agent_nickname: Option<String>,
     title: Option<String>,
     replayed_title: Option<String>,
 }
@@ -723,10 +725,14 @@ impl TitleTracker {
         let subagent_history_start = payload["subagent_history_start_ordinal"]
             .as_u64()
             .and_then(|ordinal| usize::try_from(ordinal).ok());
+        let agent_nickname =
+            payload["agent_nickname"].as_str().and_then(title_line);
         Self {
             forked,
             replaying,
             subagent_history_start,
+            has_own_turn: false,
+            agent_nickname,
             title: None,
             replayed_title: None,
         }
@@ -748,6 +754,21 @@ impl TitleTracker {
                 .is_none_or(|turn| turn >= session)
         {
             self.replaying = None;
+        }
+    }
+
+    fn note_fast(&mut self, line_index: usize, fast: &FastRecord<'_>) {
+        let ordinal = fast.ordinal.unwrap_or(line_index);
+        if fast.kind.as_deref() == Some("turn_context") {
+            self.turn_str(fast.payload.turn_id.as_deref());
+            if self.forked && !self.is_replaying(ordinal) {
+                self.has_own_turn = true;
+            }
+        } else if self.forked
+            && fast.kind.as_deref() == Some("response_item")
+            && !self.is_replaying(ordinal)
+        {
+            self.has_own_turn = true;
         }
     }
 
@@ -786,19 +807,25 @@ impl TitleTracker {
         parsed_count: usize,
         record: &Value,
     ) {
+        let ordinal = record["ordinal"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(line_index);
         if record["type"] == "turn_context" {
             self.turn_str(record["payload"]["turn_id"].as_str());
+            if self.forked && !self.is_replaying(ordinal) {
+                self.has_own_turn = true;
+            }
             return;
         }
         if record["type"] != "response_item" || self.done(parsed_count) {
             return;
         }
         let payload = &record["payload"];
-        let ordinal = record["ordinal"]
-            .as_u64()
-            .and_then(|n| usize::try_from(n).ok())
-            .unwrap_or(line_index);
         let replaying = self.is_replaying(ordinal);
+        if self.forked && !replaying {
+            self.has_own_turn = true;
+        }
         if payload["type"] == "message" && payload["role"] == "user" {
             if replaying {
                 if parsed_count < TITLE_RECORDS && self.replayed_title.is_none()
@@ -821,7 +848,13 @@ impl TitleTracker {
     }
 
     fn finish(self) -> Option<String> {
-        self.title.or(self.replayed_title)
+        if self.title.is_some() {
+            return self.title;
+        }
+        if self.forked && self.has_own_turn {
+            return self.agent_nickname;
+        }
+        self.replayed_title
     }
 }
 
@@ -851,13 +884,9 @@ fn scan_fork_title(
         let current_line = line_index;
         line_index += 1;
         if let Some(fast) = parse_fast_record(&line) {
-            if fast.kind.as_deref() == Some("turn_context") {
-                titles.turn_str(fast.payload.turn_id.as_deref());
-            } else if titles.wants_fast_candidate(
-                current_line,
-                parsed_count,
-                &fast,
-            ) && let Some(record) = rollout::object(&line)
+            titles.note_fast(current_line, &fast);
+            if titles.wants_fast_candidate(current_line, parsed_count, &fast)
+                && let Some(record) = rollout::object(&line)
             {
                 titles.visit(current_line, parsed_count, &record);
             }
@@ -1111,9 +1140,8 @@ impl Codex {
                     && let Some(fast) = parse_fast_record(line)
                 {
                     activity.visit_fast(&fast)?;
-                    if fast.kind.as_deref() == Some("turn_context") {
-                        titles.turn_str(fast.payload.turn_id.as_deref());
-                    } else if titles.wants_fast_candidate(
+                    titles.note_fast(current_line, &fast);
+                    if titles.wants_fast_candidate(
                         current_line,
                         parsed_count,
                         &fast,
@@ -1176,9 +1204,8 @@ impl Codex {
                     && let Some(fast) = parse_fast_record(line)
                 {
                     activity.visit_fast(&fast)?;
-                    if fast.kind.as_deref() == Some("turn_context") {
-                        titles.turn_str(fast.payload.turn_id.as_deref());
-                    } else if titles.wants_fast_candidate(
+                    titles.note_fast(line_index, &fast);
+                    if titles.wants_fast_candidate(
                         line_index,
                         parsed_count,
                         &fast,
@@ -1222,7 +1249,6 @@ impl Codex {
         }
         let title = if titles.forked && titles.title.is_none() {
             scan_fork_title(path, &mut file, metadata.header.as_ref())?
-                .or_else(|| titles.finish())
         } else {
             titles.finish()
         };
@@ -1993,6 +2019,77 @@ mod tests {
                         ]
                     }),
                 ),
+                // Opaque exec completing a command and then ImageView must still populate image output.
+                item(
+                    "2026-01-15T00:00:06Z",
+                    serde_json::json!({
+                        "type": "custom_tool_call",
+                        "name": "exec",
+                        "call_id": "exec-cmd-and-img",
+                        "input": "await load('capture')();"
+                    }),
+                ),
+                event(
+                    "event_msg",
+                    "2026-01-15T00:00:06.100Z",
+                    serde_json::json!({"type": "item_completed", "item": {
+                        "type": "CommandExecution",
+                        "id": "cmd-before-img",
+                        "command": ["/bin/zsh", "-lc", "screencapture /tmp/dual.png"],
+                        "status": "completed",
+                        "exit_code": 0,
+                        "aggregated_output": "captured"
+                    }}),
+                ),
+                event(
+                    "event_msg",
+                    "2026-01-15T00:00:06.200Z",
+                    serde_json::json!({"type": "item_completed", "item": {
+                        "type": "ImageView",
+                        "id": "img-after-cmd",
+                        "path": "/tmp/dual.png"
+                    }}),
+                ),
+                item(
+                    "2026-01-15T00:00:06.300Z",
+                    serde_json::json!({
+                        "type": "custom_tool_call_output",
+                        "call_id": "exec-cmd-and-img",
+                        "output": [
+                            {"type": "input_text", "text": "Script completed\nWall time 0.3 seconds\nOutput:\n"},
+                            {"type": "input_image", "image_url": "data:image/png;base64,DUALIMG="}
+                        ]
+                    }),
+                ),
+                // Structured web_search succeeds, then outer V8 script throws TypeError.
+                item(
+                    "2026-01-15T00:00:07Z",
+                    serde_json::json!({
+                        "type": "custom_tool_call",
+                        "name": "exec",
+                        "call_id": "exec-web-throw",
+                        "input": "const r = await tools.web__run({search_query: [{q: 'rust'}]}); r.bad();"
+                    }),
+                ),
+                event(
+                    "event_msg",
+                    "2026-01-15T00:00:07.100Z",
+                    serde_json::json!({"type": "item_completed", "item": {
+                        "type": "Extension",
+                        "kind": "web.search",
+                        "id": "ext-web-ok",
+                        "query": "rust",
+                        "action": {"type": "search", "query": "rust"}
+                    }}),
+                ),
+                item(
+                    "2026-01-15T00:00:07.200Z",
+                    serde_json::json!({
+                        "type": "custom_tool_call_output",
+                        "call_id": "exec-web-throw",
+                        "output": "Script failed\nWall time 0.2 seconds\nOutput:\nTypeError: r.bad is not a function"
+                    }),
+                ),
             ],
         );
 
@@ -2026,11 +2123,41 @@ mod tests {
         assert_eq!(other.state["status"], "completed");
         assert_eq!(other.state["output"][0]["text"], "other");
 
-        let view = tools.iter().find(|t| t.tool == "view_image").unwrap();
+        let view = tools
+            .iter()
+            .find(|t| {
+                t.tool == "view_image"
+                    && t.state["arguments"]["path"] == "/tmp/screen.png"
+            })
+            .unwrap();
         assert_eq!(view.state["status"], "completed");
-        assert_eq!(view.state["arguments"]["path"], "/tmp/screen.png");
         assert_eq!(view.state["output"][0]["type"], "image");
         assert_eq!(view.state["output"][0]["mime_type"], "image/png");
+
+        let dual_view = tools
+            .iter()
+            .find(|t| {
+                t.tool == "view_image"
+                    && t.state["arguments"]["path"] == "/tmp/dual.png"
+            })
+            .unwrap();
+        assert_eq!(dual_view.state["status"], "completed");
+        assert_eq!(dual_view.state["output"][0]["type"], "image");
+        assert_eq!(dual_view.state["output"][0]["data"], "DUALIMG=");
+
+        let web = tools.iter().find(|t| t.tool == "web_search").unwrap();
+        assert_eq!(web.state["status"], "completed");
+        let script_err = tools
+            .iter()
+            .find(|t| t.call_id == "exec-web-throw#script_error")
+            .unwrap();
+        assert_eq!(script_err.tool, "exec");
+        assert_eq!(script_err.state["status"], "error");
+        assert!(
+            script_err.state["error"]
+                .to_string()
+                .contains("TypeError: r.bad is not a function")
+        );
     }
 
     #[test]
@@ -2159,6 +2286,23 @@ mod tests {
                         ]
                     }),
                 ),
+                // Plan feedback with both text and an image preserves the image.
+                said(
+                    "2026-01-15T00:00:07Z",
+                    "assistant",
+                    "<proposed_plan>Step 1</proposed_plan>",
+                ),
+                item(
+                    "2026-01-15T00:00:08Z",
+                    serde_json::json!({
+                        "type": "message",
+                        "role": "user",
+                        "content": [
+                            {"type": "input_text", "text": "Adjust step 1"},
+                            {"type": "input_image", "image_url": "data:image/png;base64,BBBB"}
+                        ]
+                    }),
+                ),
             ],
         );
         write(
@@ -2227,6 +2371,13 @@ mod tests {
                 ("Child final answer", Some(child_id), Some("worker")),
             ]
         );
+        let plan_feedback_image = data.messages.iter().any(|m| {
+            m.role == "user"
+                && m.parts.iter().any(|p| {
+                    matches!(p, crate::session::Part::Image(img) if img.data == "BBBB")
+                })
+        });
+        assert!(plan_feedback_image);
     }
 
     #[test]
@@ -2237,6 +2388,8 @@ mod tests {
         let fork_with_prompt = "019f0000-0000-7000-8000-000000000021";
         let fork_replay_only = "019f0000-0000-7000-8000-000000000022";
         let fork_large = "019f0000-0000-7000-8000-000000000023";
+        let fork_encrypted_nick = "019f0000-0000-7000-8000-000000000024";
+        let fork_encrypted_dir = "019f0000-0000-7000-8000-000000000025";
 
         let parent_turn = event(
             "turn_context",
@@ -2293,7 +2446,7 @@ mod tests {
         // Large (> 256 KiB) forked rollout with own plain-text agent_message prompt.
         let mut large = vec![
             meta(fork_large, serde_json::json!({"forked_from_id": parent})),
-            parent_turn,
+            parent_turn.clone(),
             said(
                 "2026-01-15T00:00:02Z",
                 "user",
@@ -2304,7 +2457,7 @@ mod tests {
         for _ in 0..40 {
             large.push(said("2026-01-15T00:00:03Z", "assistant", &padding));
         }
-        large.push(child_turn);
+        large.push(child_turn.clone());
         large.push(item(
             "2026-01-15T00:00:06Z",
             serde_json::json!({
@@ -2318,6 +2471,62 @@ mod tests {
                 "rollout-2026-01-15T00-00-00-{fork_large}.jsonl"
             )),
             &large,
+        );
+
+        // Started forked subagent with encrypted-only task prefers agent_nickname over parent title.
+        write(
+            &sessions.join(format!(
+                "rollout-2026-01-15T00-00-00-{fork_encrypted_nick}.jsonl"
+            )),
+            &[
+                meta(
+                    fork_encrypted_nick,
+                    serde_json::json!({
+                        "forked_from_id": parent,
+                        "subagent_history_start_ordinal": 3,
+                        "agent_nickname": "Scout"
+                    }),
+                ),
+                parent_turn.clone(),
+                said("2026-01-15T00:00:02Z", "user", "Parent secret title"),
+                child_turn.clone(),
+                item(
+                    "2026-01-15T00:00:06Z",
+                    serde_json::json!({
+                        "type": "agent_message",
+                        "author": "/root",
+                        "encrypted_content": "opaque-ciphertext"
+                    }),
+                ),
+            ],
+        );
+
+        // Started forked subagent without nickname falls back to cwd basename, not parent title.
+        write(
+            &sessions.join(format!(
+                "rollout-2026-01-15T00-00-00-{fork_encrypted_dir}.jsonl"
+            )),
+            &[
+                meta(
+                    fork_encrypted_dir,
+                    serde_json::json!({
+                        "forked_from_id": parent,
+                        "subagent_history_start_ordinal": 3,
+                        "cwd": "/work/custom-repo"
+                    }),
+                ),
+                parent_turn,
+                said("2026-01-15T00:00:02Z", "user", "Parent secret title"),
+                child_turn,
+                item(
+                    "2026-01-15T00:00:06Z",
+                    serde_json::json!({
+                        "type": "agent_message",
+                        "author": "/root",
+                        "encrypted_content": "opaque-ciphertext"
+                    }),
+                ),
+            ],
         );
 
         let mut provider = fixed(directory.path());
@@ -2341,5 +2550,19 @@ mod tests {
             .session
             .unwrap();
         assert_eq!(s3.title, "Large fork own task");
+
+        let s4 = provider
+            .find(fork_encrypted_nick, &mut |_| Ok(()))
+            .unwrap()
+            .session
+            .unwrap();
+        assert_eq!(s4.title, "Scout");
+
+        let s5 = provider
+            .find(fork_encrypted_dir, &mut |_| Ok(()))
+            .unwrap()
+            .session
+            .unwrap();
+        assert_eq!(s5.title, "custom-repo");
     }
 }
