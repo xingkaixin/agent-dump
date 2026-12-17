@@ -212,15 +212,16 @@ impl Pi {
             else {
                 return Ok(None);
             };
-            let title = if kind.is_pi() {
-                large_pi_title(path, &header)?
+            let (title, branch_model) = if kind.is_pi() {
+                large_pi_branch_summary(path, &header)?
             } else {
                 let mut titles = Titles::default();
                 for record in scan.records.iter().chain(scan.tail.iter()) {
                     titles.add(record);
                 }
-                titles.resolve(&header)
+                (titles.resolve(&header), model)
             };
+            model = branch_model;
             (header, title, None)
         };
         Ok(Some(Summary {
@@ -452,15 +453,31 @@ struct LargeBranchUserMessage {
     #[serde(default)]
     role: String,
     #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
     content: Value,
 }
 
 #[derive(serde::Deserialize)]
-struct LargeBranchWithMessage {
+struct LargeBranchModelMessage {
+    #[serde(default)]
+    model: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct LargeBranchWithUserMessage {
     #[serde(flatten)]
     base: LargeBranchHeaderOnly,
     #[serde(default)]
     message: Option<LargeBranchUserMessage>,
+}
+
+#[derive(serde::Deserialize)]
+struct LargeBranchWithModel {
+    #[serde(flatten)]
+    base: LargeBranchHeaderOnly,
+    #[serde(default)]
+    message: Option<LargeBranchModelMessage>,
 }
 
 struct LargeBranchEntry {
@@ -472,50 +489,74 @@ struct LargeBranchEntry {
     replacement: Option<Value>,
     is_user: bool,
     user_prompt: Option<String>,
+    model: Option<String>,
 }
 
-fn large_pi_title(
+fn large_pi_branch_summary(
     path: &Path,
     header: &Value,
-) -> crate::Result<Option<String>> {
+) -> crate::Result<(Option<String>, String)> {
     use std::collections::{HashMap, HashSet};
     use std::io::BufRead;
 
     let file = std::fs::File::open(path)?;
     let mut reader = std::io::BufReader::new(file);
-    let mut line = String::new();
+    let mut buf = Vec::new();
     let mut titles = Titles::default();
     let mut entries = Vec::new();
     loop {
-        line.clear();
-        if reader.read_line(&mut line)? == 0 {
+        buf.clear();
+        if reader.read_until(b'\n', &mut buf)? == 0 {
             break;
         }
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            continue;
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let (base, is_user, user_prompt) =
+        let (base, is_user, user_prompt, model) =
             if trimmed.contains("user") || trimmed.contains("\\u") {
                 let Ok(parsed) =
-                    serde_json::from_str::<LargeBranchWithMessage>(trimmed)
+                    serde_json::from_str::<LargeBranchWithUserMessage>(trimmed)
                 else {
                     continue;
                 };
-                match parsed.message.filter(|msg| msg.role == "user") {
+                match parsed.message {
                     Some(msg) => {
-                        let prompt = title(&prompt_text(&msg.content));
-                        (parsed.base, true, prompt)
+                        let model = msg
+                            .model
+                            .map(|m| m.trim().to_owned())
+                            .filter(|m| !m.is_empty());
+                        if msg.role == "user" {
+                            let prompt = title(&prompt_text(&msg.content));
+                            (parsed.base, true, prompt, model)
+                        } else {
+                            (parsed.base, false, None, model)
+                        }
                     }
-                    None => (parsed.base, false, None),
+                    None => (parsed.base, false, None, None),
                 }
+            } else if trimmed.contains("model") {
+                let Ok(parsed) =
+                    serde_json::from_str::<LargeBranchWithModel>(trimmed)
+                else {
+                    continue;
+                };
+                let model = parsed
+                    .message
+                    .and_then(|msg| msg.model)
+                    .map(|m| m.trim().to_owned())
+                    .filter(|m| !m.is_empty());
+                (parsed.base, false, None, model)
             } else {
                 let Ok(parsed) =
                     serde_json::from_str::<LargeBranchHeaderOnly>(trimmed)
                 else {
                     continue;
                 };
-                (parsed, false, None)
+                (parsed, false, None, None)
             };
         match base.kind.as_str() {
             "session" => {}
@@ -531,6 +572,7 @@ fn large_pi_title(
                 replacement: base.replacement,
                 is_user,
                 user_prompt,
+                model,
             }),
         }
     }
@@ -573,6 +615,7 @@ fn large_pi_title(
             edits.insert(target, replacement);
         }
     }
+    let mut model = String::new();
     for &pos in &active {
         let entry = &entries[pos];
         let replacement =
@@ -586,22 +629,29 @@ fn large_pi_title(
                     titles.named = Some(name);
                 }
             }
-            "message" if entry.is_user && titles.prompt.is_none() => {
-                titles.prompt = match replacement {
-                    Some(rep) => {
-                        let content = transcript::effective_content(
-                            &Value::Null,
-                            Some(rep),
-                        );
-                        title(&prompt_text(content))
-                    }
-                    None => entry.user_prompt.clone(),
-                };
+            "message" => {
+                if model.is_empty()
+                    && let Some(entry_model) = &entry.model
+                {
+                    entry_model.clone_into(&mut model);
+                }
+                if entry.is_user && titles.prompt.is_none() {
+                    titles.prompt = match replacement {
+                        Some(rep) => {
+                            let content = transcript::effective_content(
+                                &Value::Null,
+                                Some(rep),
+                            );
+                            title(&prompt_text(content))
+                        }
+                        None => entry.user_prompt.clone(),
+                    };
+                }
             }
             _ => {}
         }
     }
-    Ok(titles.resolve(header))
+    Ok((titles.resolve(header), model))
 }
 
 fn title(value: &str) -> Option<String> {
@@ -1016,7 +1066,7 @@ mod tests {
             }),
             json!({
                 "type":"message","id":"a1","parentId":"u1","timestamp":1002,
-                "message":{"role":"assistant","model":"gpt-5.4","content":[{"type":"text","text":filler}]}
+                "message":{"role":"assistant","model":"deleted-model","content":[{"type":"text","text":filler}]}
             }),
             json!({
                 "type":"message","id":"u2","parentId":"a1","timestamp":1003,
@@ -1031,17 +1081,27 @@ mod tests {
                 "targetId":"u1","replacement":null
             }),
             json!({
-                "type":"message","id":"a2","parentId":"active-delete","timestamp":1006,
-                "message":{"role":"assistant","model":"gpt-5.4","content":[{"type":"text","text":"Final answer"}]}
+                "type":"context_edit","id":"delete-model","parentId":"active-delete","timestamp":1006,
+                "targetId":"a1","replacement":null
+            }),
+            json!({
+                "type":"message","id":"a2","parentId":"delete-model","timestamp":1007,
+                "message":{"role":"assistant","content":[{"type":"text","text":"Final answer"}]}
             }),
         ];
         let (_dir, path) = write_session(&records);
         assert!(std::fs::metadata(&path).unwrap().len() > 256 * 1024);
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        std::io::Write::write_all(&mut file, b"\n\xff\xfe").unwrap();
 
         let summary = Pi::scan(&path, Kind::Pi).unwrap().unwrap();
         assert_eq!(summary.message_count, None);
         let session = Pi::parse(&path, Some(summary)).unwrap().unwrap();
         assert_eq!(session.title, "Surviving active prompt");
+        assert_eq!(session.model, "");
     }
 
     #[test]
