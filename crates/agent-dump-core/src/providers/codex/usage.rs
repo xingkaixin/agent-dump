@@ -25,12 +25,16 @@ pub struct Usage {
     latest_record: Option<(String, [i64; 4])>,
 }
 
-fn uuid_v7(value: &Value) -> Option<u128> {
-    let hex = value.as_str()?.replace('-', "");
+pub(super) fn uuid_v7_str(value: &str) -> Option<u128> {
+    let hex = value.replace('-', "");
     let id = (hex.len() == 32)
         .then(|| u128::from_str_radix(&hex, 16).ok())
         .flatten()?;
     (((id >> 76) & 0xf) == 7).then_some(id)
+}
+
+pub(super) fn uuid_v7(value: &Value) -> Option<u128> {
+    uuid_v7_str(value.as_str()?)
 }
 
 fn counts(value: &Value) -> [i64; 4] {

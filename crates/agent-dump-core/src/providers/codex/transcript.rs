@@ -1,8 +1,9 @@
 use crate::compat::value::{field, parsed_string, string, text, truthy};
 use crate::providers::codex::enrichment::{
-    context_from_content, output_parts, record_subagent_output,
-    subagent_notification,
+    agent_nickname, context_from_content, extract_agent_message_text,
+    output_parts, record_subagent_output, subagent_notification,
 };
+use crate::providers::codex::tool_events::{ToolEvents, output_is_replaceable};
 use crate::providers::codex::usage::Usage;
 use crate::providers::codex::{children, exec, rollout};
 use crate::providers::contract::RecoverableDiagnostic;
@@ -19,7 +20,9 @@ use std::path::PathBuf;
 #[derive(Default)]
 struct Decoder {
     messages: Vec<Message>,
+    peer_indices: HashSet<usize>,
     pending_calls: HashMap<String, (usize, usize)>,
+    tool_events: ToolEvents,
     nicknames: HashMap<String, String>,
     current_assistant: Option<usize>,
     assistant_fold: AssistantFold,
@@ -58,6 +61,15 @@ fn content_parts(
                 crate::compat::value::type_name(&item["type"])
             )
             .into());
+        }
+        if !assistant
+            && item["type"] == "input_image"
+            && let Some(url) = item["image_url"]
+                .as_str()
+                .filter(|url| !url.trim().is_empty())
+        {
+            parts.push(exec::image_part(url, timestamp));
+            continue;
         }
         if item["type"] != expected {
             continue;
@@ -111,7 +123,11 @@ fn tool_name(name: &str, namespace: &str) -> String {
     if namespace.is_empty() {
         return name.into();
     }
-    let suffix = namespace.rsplit("__").next().unwrap_or(namespace);
+    let trimmed = namespace
+        .strip_prefix("mcp__")
+        .unwrap_or(namespace)
+        .trim_end_matches("__");
+    let suffix = trimmed.rsplit("__").next().unwrap_or(trimmed);
     let normalized = match name.trim_start_matches(['_', '.']) {
         "" => name,
         normalized => normalized,
@@ -120,6 +136,16 @@ fn tool_name(name: &str, namespace: &str) -> String {
         normalized.into()
     } else {
         format!("{suffix}.{normalized}")
+    }
+}
+
+fn wait_cell_id(input: &Value) -> Option<String> {
+    match &input["cell_id"] {
+        Value::String(id) if !id.trim().is_empty() => {
+            Some(id.trim().to_owned())
+        }
+        Value::Number(id) => Some(id.to_string()),
+        _ => None,
     }
 }
 
@@ -151,9 +177,7 @@ impl Decoder {
     fn record(&mut self, record: &mut Value, zh: bool) -> crate::Result<()> {
         let kind = text(&record["type"]).to_owned();
         let id = field(record, "timestamp");
-        if matches!(kind.as_str(), "session_meta" | "turn_context")
-            && let Some(model) = super::meta_model(record)
-        {
+        if let Some(model) = super::meta_model(record) {
             self.model = Some(model);
         }
         let Some(payload) = record.get_mut("payload") else {
@@ -170,6 +194,24 @@ impl Decoder {
             }
             "event_msg" if payload["type"] == "token_count" => {
                 usage.consume(payload);
+                return Ok(());
+            }
+            "event_msg" if payload["type"] == "thread_settings_applied" => {
+                return Ok(());
+            }
+            "event_msg" if payload["type"] == "item_completed" => {
+                let timestamp = parse_timestamp(id.trim()).map_or(
+                    0,
+                    crate::session::timestamp::Timestamp::as_millisecond,
+                );
+                if let Some(part) = self.tool_events.complete(
+                    &payload["item"],
+                    &mut self.messages,
+                    &mut self.pending_calls,
+                    timestamp,
+                ) {
+                    self.push_completed_tool(part, timestamp);
+                }
                 return Ok(());
             }
             "token_usage_record" => {
@@ -194,6 +236,7 @@ impl Decoder {
             .map_or(0, crate::session::timestamp::Timestamp::as_millisecond);
         match text(&payload["type"]) {
             "message" => self.message(payload, id, timestamp)?,
+            "agent_message" => self.agent_message(payload, id, timestamp),
             "reasoning" => {
                 if let Some(part) = reasoning_part(payload, timestamp) {
                     self.assistant(id, timestamp, vec![part], true);
@@ -201,27 +244,36 @@ impl Decoder {
             }
             "function_call" => self.tool_call(payload, timestamp, false, zh),
             "custom_tool_call" => self.tool_call(payload, timestamp, true, zh),
-            "web_search_call" => self.push_tool(
-                "web_search".into(),
-                text(&payload["call_id"]).trim().into(),
-                payload["action"].take(),
-                "completed",
-                timestamp,
-            ),
-            "tool_search_call" => self.push_tool(
-                "tool_search".into(),
-                text(&payload["call_id"]).trim().into(),
-                payload["arguments"].take(),
-                "running",
-                timestamp,
-            ),
-            "image_generation_call" => self.push_tool(
-                "image_generation".into(),
-                text(&payload["call_id"]).trim().into(),
-                json!({"revised_prompt": payload["revised_prompt"].take()}),
-                "completed",
-                timestamp,
-            ),
+            "web_search_call" => {
+                let action = payload["action"].take();
+                let _ = self.push_tool(
+                    "web_search".into(),
+                    text(&payload["call_id"]).trim(),
+                    action,
+                    "completed",
+                    timestamp,
+                );
+            }
+            "tool_search_call" => {
+                let arguments = payload["arguments"].take();
+                let _ = self.push_tool(
+                    "tool_search".into(),
+                    text(&payload["call_id"]).trim(),
+                    arguments,
+                    "running",
+                    timestamp,
+                );
+            }
+            "image_generation_call" => {
+                let prompt = payload["revised_prompt"].take();
+                let _ = self.push_tool(
+                    "image_generation".into(),
+                    text(&payload["call_id"]).trim(),
+                    json!({"revised_prompt": prompt}),
+                    "completed",
+                    timestamp,
+                );
+            }
             "tool_search_output" => {
                 self.tool_search_output(payload, timestamp)?;
             }
@@ -296,6 +348,15 @@ impl Decoder {
                 } else {
                     self.finish_plan("fail", Some(user_text));
                 }
+                let images: Vec<Part> = parts
+                    .into_iter()
+                    .filter(|part| matches!(part, Part::Image(_)))
+                    .collect();
+                if !images.is_empty() {
+                    self.tool_events.clear_turn();
+                    self.messages
+                        .push(Message::new(id, &role, timestamp, images));
+                }
                 self.current_assistant = None;
                 self.latest_assistant_text = None;
                 return Ok(());
@@ -311,6 +372,9 @@ impl Decoder {
                 )
             })
             .flatten();
+        if role == "user" && notification.is_none() {
+            self.tool_events.clear_turn();
+        }
         self.messages.push(
             notification
                 .unwrap_or_else(|| Message::new(id, &role, timestamp, parts)),
@@ -318,6 +382,26 @@ impl Decoder {
         self.current_assistant = None;
         self.latest_assistant_text = None;
         Ok(())
+    }
+
+    fn agent_message(&mut self, payload: &Value, id: String, timestamp: i64) {
+        let Some(body) = extract_agent_message_text(payload) else {
+            return;
+        };
+        let author = text(&payload["author"]).trim();
+        let mut message = Message::new(
+            id,
+            "assistant",
+            timestamp,
+            vec![Part::text(body, timestamp)],
+        );
+        message.agent = Some("codex".into());
+        message.nickname = agent_nickname(author);
+        message.subagent_id = self.tool_events.subagent_id(author);
+        self.peer_indices.insert(self.messages.len());
+        self.messages.push(message);
+        self.current_assistant = None;
+        self.latest_assistant_text = None;
     }
 
     fn model(&self) -> Option<Value> {
@@ -380,7 +464,8 @@ impl Decoder {
             return;
         }
         let call_id = text(&payload["call_id"]).trim().to_owned();
-        let calls = if custom && name == "exec" {
+        let is_exec = custom && name == "exec";
+        let calls = if is_exec {
             exec::decode(&payload["input"])
         } else {
             Vec::new()
@@ -407,20 +492,43 @@ impl Decoder {
                     .unwrap_or_else(|| json!({}));
                 parsed_string(&arguments).unwrap_or(arguments)
             };
-            let namespace = text(&payload["namespace"]).trim();
-            self.push_tool(
-                tool_name(name, namespace),
-                call_id,
+            let raw_namespace = text(&payload["namespace"]).trim();
+            let (raw_name, raw_namespace) =
+                if raw_namespace.is_empty() && name.starts_with("mcp__") {
+                    exec::split_tool_name(name)
+                } else {
+                    (name, raw_namespace)
+                };
+            if !custom
+                && raw_name == "wait"
+                && raw_namespace.is_empty()
+                && let Some(cell_id) = wait_cell_id(&arguments)
+            {
+                self.tool_events.register_wait(&call_id, cell_id);
+            }
+            let pos = self.push_tool(
+                tool_name(raw_name, raw_namespace),
+                &call_id,
                 arguments,
                 "running",
                 timestamp,
             );
+            self.tool_events.register(raw_namespace, raw_name, pos);
+            if is_exec {
+                self.tool_events.start_exec(
+                    call_id,
+                    pos.0,
+                    Some(pos.1),
+                    Vec::new(),
+                );
+            }
             return;
         }
         let target = exec::output_target(&calls);
+        let mut positions = Vec::with_capacity(calls.len());
         for (index, call) in calls.into_iter().enumerate() {
-            let (name, namespace) = exec::split_tool_name(&call.name);
-            let arguments = if name == "apply_patch" {
+            let (raw_name, raw_namespace) = exec::split_tool_name(&call.name);
+            let arguments = if raw_name == "apply_patch" {
                 crate::providers::codex::patch::parse(
                     exec::patch_text(&call.args),
                     zh,
@@ -433,29 +541,35 @@ impl Decoder {
             } else {
                 format!("{call_id}#{index}")
             };
-            self.push_tool(
-                tool_name(name, namespace),
-                id,
+            let pos = self.push_tool(
+                tool_name(raw_name, raw_namespace),
+                &id,
                 arguments,
                 "running",
                 timestamp,
             );
+            self.tool_events.register(raw_namespace, raw_name, pos);
+            positions.push(pos);
+        }
+        if let Some(&first_pos) = positions.first() {
+            self.tool_events
+                .start_exec(call_id, first_pos.0, None, positions);
         }
     }
 
     fn push_tool(
         &mut self,
         tool: String,
-        call_id: String,
+        call_id: &str,
         arguments: Value,
         status: &str,
         timestamp: i64,
-    ) {
+    ) -> (usize, usize) {
         let part = Part::Tool(Box::new(ToolPart {
             subagent_type: None,
             title: tool.clone(),
             tool,
-            call_id: call_id.clone(),
+            call_id: call_id.to_owned(),
             state: serde_json::Map::from_iter([
                 ("status".into(), status.into()),
                 ("arguments".into(), arguments),
@@ -464,6 +578,18 @@ impl Decoder {
             nickname: None,
             subagent_id: None,
         }));
+        self.push_completed_tool(part, timestamp)
+    }
+
+    fn push_completed_tool(
+        &mut self,
+        part: Part,
+        timestamp: i64,
+    ) -> (usize, usize) {
+        let call_id = match &part {
+            Part::Tool(tool) => tool.call_id.clone(),
+            _ => String::new(),
+        };
         let location = if let Some(index) = self.latest_assistant_text {
             self.messages[index].parts.push(part);
             (index, self.messages[index].parts.len() - 1)
@@ -474,6 +600,7 @@ impl Decoder {
                 timestamp,
                 vec![part],
             );
+            message.agent = Some("codex".into());
             message.mode = Some("tool".into());
             message.model = self.model();
             self.messages.push(message);
@@ -483,6 +610,7 @@ impl Decoder {
         if !call_id.is_empty() {
             self.pending_calls.insert(call_id, location);
         }
+        location
     }
 
     fn running_tool(&mut self, call_id: &str) -> Option<&mut ToolPart> {
@@ -490,6 +618,35 @@ impl Decoder {
         match &mut self.messages[message].parts[part] {
             Part::Tool(tool) if tool.state["status"] == "running" => Some(tool),
             _ => None,
+        }
+    }
+
+    fn settle_exec_calls(&mut self, call_id: &str, status: &str) {
+        if call_id.is_empty() {
+            return;
+        }
+        let prefix = format!("{call_id}#");
+        let positions: Vec<(usize, usize)> = self
+            .pending_calls
+            .iter()
+            .filter(|(id, _)| id.starts_with(&prefix))
+            .map(|(_, &pos)| pos)
+            .collect();
+        let settled = if status == "completed" {
+            "completed"
+        } else {
+            "unknown"
+        };
+        for (msg_idx, part_idx) in positions {
+            if let Some(Part::Tool(tool)) = self
+                .messages
+                .get_mut(msg_idx)
+                .and_then(|m| m.parts.get_mut(part_idx))
+                && tool.state.get("status").and_then(Value::as_str)
+                    == Some("running")
+            {
+                tool.state.insert("status".into(), settled.into());
+            }
         }
     }
 
@@ -518,17 +675,138 @@ impl Decoder {
     ) -> crate::Result<()> {
         let call_id = text(&payload["call_id"]).trim();
         let raw = &payload["output"];
-        let (parts, status) = output_parts(raw, timestamp, custom);
-        let updates = json!({"status": status}).as_object().cloned();
-        if let Some(tool) = crate::session::assembly::backfill(
-            &mut self.messages,
-            &self.pending_calls,
-            call_id,
-            &parts,
-            updates,
-        )? {
+        if !custom
+            && let Some(cell_id) = self.tool_events.take_wait_cell(call_id)
+        {
+            let (parts, script_status, _) = output_parts(raw, timestamp, false);
             let output = serde_json::to_value(&parts)?;
-            record_subagent_output(tool, raw, &output, &mut self.nicknames);
+            let wait_status = if script_status == "error" {
+                "error"
+            } else {
+                "completed"
+            };
+            if let Some(tool) = self.running_tool(call_id) {
+                if !parts.is_empty() {
+                    tool.state.insert("output".into(), output.clone());
+                }
+                tool.state.insert("status".into(), wait_status.into());
+                if wait_status == "error" {
+                    let error = if parts.is_empty() {
+                        Value::String("Tool call failed".into())
+                    } else {
+                        output.clone()
+                    };
+                    tool.state.insert("error".into(), error);
+                }
+            }
+            if script_status == "running" {
+                self.tool_events.note_wait_yield(
+                    &cell_id,
+                    &output,
+                    &mut self.messages,
+                );
+            } else {
+                self.tool_events.settle_cell(
+                    &cell_id,
+                    script_status,
+                    &output,
+                    &mut self.messages,
+                );
+            }
+            return Ok(());
+        }
+        let (parts, status, cell_id) = output_parts(raw, timestamp, custom);
+        let output = serde_json::to_value(&parts)?;
+        let exec_finish = if custom {
+            self.tool_events.finish_exec(
+                call_id,
+                &output,
+                status,
+                cell_id,
+                &mut self.messages,
+            )
+        } else {
+            None
+        };
+        let mut recorded_error = false;
+        if let Some(&(msg_idx, part_idx)) = self.pending_calls.get(call_id)
+            && let Some(Part::Tool(tool)) = self
+                .messages
+                .get_mut(msg_idx)
+                .and_then(|m| m.parts.get_mut(part_idx))
+        {
+            if tool.state.get("status").and_then(Value::as_str)
+                == Some("running")
+            {
+                let defer_yield_output =
+                    custom && status == "running" && tool.tool != "exec";
+                if !parts.is_empty() && !defer_yield_output {
+                    tool.state.insert("output".into(), output.clone());
+                }
+                tool.state.insert("status".into(), status.into());
+                if status == "error" {
+                    let error = if parts.is_empty() {
+                        Value::String("Tool call failed".into())
+                    } else {
+                        output.clone()
+                    };
+                    tool.state.insert("error".into(), error);
+                    recorded_error = true;
+                }
+                if !custom {
+                    record_subagent_output(
+                        tool,
+                        raw,
+                        &output,
+                        &mut self.nicknames,
+                    );
+                }
+            } else if !custom
+                && !parts.is_empty()
+                && tool.tool == "view_image"
+                && output_is_replaceable(tool.state.get("output"))
+            {
+                tool.state.insert("output".into(), output.clone());
+                if status == "error" {
+                    tool.state.insert("status".into(), "error".into());
+                    tool.state.insert("error".into(), output.clone());
+                    recorded_error = true;
+                }
+            }
+        }
+        if custom
+            && status == "error"
+            && !recorded_error
+            && let Some(finish) = exec_finish
+            && finish.had_structured_events
+        {
+            let mut state = serde_json::Map::new();
+            state.insert("status".into(), "error".into());
+            let error = if parts.is_empty() {
+                Value::String("Tool call failed".into())
+            } else {
+                state.insert("output".into(), output.clone());
+                output
+            };
+            state.insert("error".into(), error);
+            let error_part = Part::Tool(Box::new(ToolPart {
+                subagent_type: None,
+                tool: "exec".into(),
+                call_id: format!("{call_id}#script_error"),
+                title: "exec".into(),
+                state,
+                time_created: timestamp,
+                nickname: None,
+                subagent_id: None,
+            }));
+            if let Some(message) = self.messages.get_mut(finish.message) {
+                message.parts.push(error_part);
+            } else {
+                self.push_completed_tool(error_part, timestamp);
+            }
+        }
+        if custom && status != "running" {
+            self.settle_exec_calls(call_id, status);
         }
         Ok(())
     }
@@ -774,12 +1052,12 @@ impl<'de> serde::de::DeserializeSeed<'de> for OptStrSeed<'_> {
 
 #[derive(Default)]
 struct PayloadPrecheck<'de> {
-    is_token_count: bool,
+    is_consumed_event: bool,
     timestamp: Option<Cow<'de, str>>,
 }
 
 struct PayloadPrecheckSeed<'a> {
-    abort_on_token_count: bool,
+    abort_on_consumed_event: bool,
     depth: u8,
     uuids: &'a mut HashSet<String>,
 }
@@ -792,7 +1070,7 @@ impl<'de> serde::de::DeserializeSeed<'de> for PayloadPrecheckSeed<'_> {
         deserializer: D,
     ) -> Result<Self::Value, D::Error> {
         struct V<'a> {
-            abort_on_token_count: bool,
+            abort_on_consumed_event: bool,
             depth: u8,
             uuids: &'a mut HashSet<String>,
         }
@@ -829,14 +1107,19 @@ impl<'de> serde::de::DeserializeSeed<'de> for PayloadPrecheckSeed<'_> {
                                     depth: next_depth,
                                     uuids: self.uuids,
                                 })?
-                                && kind.as_ref() == "token_count"
+                                && matches!(
+                                    kind.as_ref(),
+                                    "token_count"
+                                        | "thread_settings_applied"
+                                        | "item_completed"
+                                )
                             {
-                                if self.abort_on_token_count {
+                                if self.abort_on_consumed_event {
                                     return Err(serde::de::Error::custom(
                                         "consumed",
                                     ));
                                 }
-                                out.is_token_count = true;
+                                out.is_consumed_event = true;
                             }
                         }
                         "timestamp" => {
@@ -897,7 +1180,7 @@ impl<'de> serde::de::DeserializeSeed<'de> for PayloadPrecheckSeed<'_> {
             }
         }
         deserializer.deserialize_any(V {
-            abort_on_token_count: self.abort_on_token_count,
+            abort_on_consumed_event: self.abort_on_consumed_event,
             depth: self.depth,
             uuids: self.uuids,
         })
@@ -934,7 +1217,7 @@ fn skip_ignored_record(line: &[u8], refs: &mut SkippedRefs) -> bool {
             let mut seen_type = false;
             let mut seen_payload = false;
             let mut is_event_msg = false;
-            let mut payload_token_count = false;
+            let mut payload_consumed_event = false;
             let mut top_ts = None;
             let mut payload_ts = None;
             while let Some(key) = map.next_key_seed(KeySeed)? {
@@ -957,7 +1240,7 @@ fn skip_ignored_record(line: &[u8], refs: &mut SkippedRefs) -> bool {
                                     ));
                                 }
                                 "event_msg" => {
-                                    if payload_token_count {
+                                    if payload_consumed_event {
                                         return Err(serde::de::Error::custom(
                                             "consumed",
                                         ));
@@ -981,11 +1264,11 @@ fn skip_ignored_record(line: &[u8], refs: &mut SkippedRefs) -> bool {
                         seen_payload = true;
                         let payload =
                             map.next_value_seed(PayloadPrecheckSeed {
-                                abort_on_token_count: is_event_msg,
+                                abort_on_consumed_event: is_event_msg,
                                 depth: next_depth,
                                 uuids: self.uuids,
                             })?;
-                        payload_token_count = payload.is_token_count;
+                        payload_consumed_event = payload.is_consumed_event;
                         payload_ts = payload.timestamp;
                     }
                     _ => {
@@ -996,7 +1279,7 @@ fn skip_ignored_record(line: &[u8], refs: &mut SkippedRefs) -> bool {
                     }
                 }
             }
-            if is_event_msg && payload_token_count {
+            if is_event_msg && payload_consumed_event {
                 return Err(serde::de::Error::custom("consumed"));
             }
             Ok(ResultObj { top_ts, payload_ts })
@@ -1101,7 +1384,14 @@ pub fn read(
         references.visit(&Value::Object(summary));
     }
     decoder.finish_plan("fail", None);
-    crate::providers::text::clean_messages(&mut decoder.messages);
+    let retained =
+        crate::providers::text::clean_messages_retained(&mut decoder.messages);
+    let mut peer_flags: Vec<bool> = retained
+        .into_iter()
+        .enumerate()
+        .filter(|&(_, kept)| kept)
+        .map(|(index, _)| decoder.peer_indices.contains(&index))
+        .collect();
     let mut totals = decoder
         .usage
         .as_ref()
@@ -1110,6 +1400,7 @@ pub fn read(
     children::merge(
         &children::resolve(&session.id, references, rollouts),
         &mut decoder.messages,
+        &mut peer_flags,
         &mut totals,
         diagnostics,
     )?;

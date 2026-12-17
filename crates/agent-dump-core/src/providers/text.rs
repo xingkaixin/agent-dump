@@ -138,11 +138,20 @@ pub fn clean_in_place(value: &mut String) {
 }
 
 pub fn clean_messages(messages: &mut Vec<Message>) {
+    let _ = clean_messages_retained(messages);
+}
+
+pub fn clean_messages_retained(messages: &mut Vec<Message>) -> Vec<bool> {
+    let mut retained = Vec::with_capacity(messages.len());
     messages.retain_mut(|message| {
         let had_parts = !message.parts.is_empty();
         message.parts.retain_mut(clean_part);
-        !had_parts || !message.parts.is_empty() || has_usage(message)
+        let keep =
+            !had_parts || !message.parts.is_empty() || has_usage(message);
+        retained.push(keep);
+        keep
     });
+    retained
 }
 
 fn clean_part(part: &mut Part) -> bool {

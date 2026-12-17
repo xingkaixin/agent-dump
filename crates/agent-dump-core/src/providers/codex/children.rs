@@ -264,19 +264,33 @@ fn summary(path: &Path) -> crate::Result<Child> {
     })
 }
 
-fn reported(messages: &[Message], message: &Message) -> bool {
+fn reported(
+    messages: &[Message],
+    peer_flags: &[bool],
+    message: &Message,
+) -> bool {
     let reply = message.parts.iter().find_map(|part| match part {
         Part::Text(part) => Some(&part.text),
         _ => None,
     });
-    messages.iter().any(|visible| {
-        (message.subagent_id.is_some()
-            && message.subagent_id == visible.subagent_id)
-            || (message.nickname.is_some()
-                && message.nickname == visible.nickname
-                && visible.parts.iter().any(|part| {
-                    matches!(part, Part::Text(part) if Some(&part.text) == reply)
-                }))
+    messages.iter().enumerate().any(|(index, visible)| {
+        let is_peer = peer_flags.get(index).copied().unwrap_or(false);
+        let same_text = reply.is_some()
+            && visible.parts.iter().any(|part| {
+                matches!(part, Part::Text(part) if Some(&part.text) == reply)
+            });
+        let same_id = message.subagent_id.is_some()
+            && message.subagent_id == visible.subagent_id;
+        let different_id = message.subagent_id.is_some()
+            && visible.subagent_id.is_some()
+            && message.subagent_id != visible.subagent_id;
+        let same_nickname =
+            message.nickname.is_some() && message.nickname == visible.nickname;
+        if is_peer {
+            same_text && (same_id || (!different_id && same_nickname))
+        } else {
+            same_id || (!different_id && same_nickname && same_text)
+        }
     })
 }
 
@@ -285,6 +299,7 @@ fn reported(messages: &[Message], message: &Message) -> bool {
 pub fn merge(
     paths: &[PathBuf],
     messages: &mut Vec<Message>,
+    peer_flags: &mut Vec<bool>,
     totals: &mut Totals,
     diagnostics: &mut DiagnosticSink<'_>,
 ) -> crate::Result<()> {
@@ -308,7 +323,7 @@ pub fn merge(
         let Some(message) = child.message else {
             continue;
         };
-        if reported(messages, &message) {
+        if reported(messages, peer_flags, &message) {
             continue;
         }
         let index = messages
@@ -316,6 +331,7 @@ pub fn merge(
             .rposition(|visible| visible.time_created <= message.time_created)
             .map_or(0, |index| index + 1);
         messages.insert(index, message);
+        peer_flags.insert(index, false);
     }
     Ok(())
 }
