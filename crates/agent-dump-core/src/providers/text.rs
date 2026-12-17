@@ -192,7 +192,8 @@ fn strip_t3_wrappers_opt(value: &str) -> Option<String> {
                 let mut depth = 1usize;
                 let mut matched = None;
                 let mut fallback = None;
-                for (offset, &(_, _, close, k)) in
+                let mut saw_inner_wrapper_open = false;
+                for (offset, &(inner_start, _, close, k)) in
                     tags[index + 1..].iter().enumerate()
                 {
                     if k != T3TagKind::UserRequest {
@@ -206,10 +207,21 @@ fn strip_t3_wrappers_opt(value: &str) -> Option<String> {
                         }
                         fallback = Some(index + 1 + offset);
                     } else {
+                        if is_t3_wrapper_start(
+                            value,
+                            cursor,
+                            inner_start,
+                            false,
+                        ) {
+                            saw_inner_wrapper_open = true;
+                        }
                         depth += 1;
                     }
                 }
-                let Some(close_index) = matched.or(fallback) else {
+                let close_index = matched.or_else(|| {
+                    (!saw_inner_wrapper_open).then_some(fallback).flatten()
+                });
+                let Some(close_index) = close_index else {
                     index += 1;
                     continue;
                 };
@@ -462,6 +474,13 @@ mod tests {
         assert_eq!(
             strip_t3_wrappers(literal_user_request_before_wrapper),
             "Explain <user_request> syntax\nGo"
+        );
+
+        let line_start_literal_user_request_before_wrapper =
+            "<user_request> syntax\n<user_request>Go</user_request>";
+        assert_eq!(
+            strip_t3_wrappers(line_start_literal_user_request_before_wrapper),
+            "<user_request> syntax\nGo"
         );
 
         let nested = "<t3_code_instructions>inst</t3_code_instructions>\n\n<user_request>\nStrip `<t3_code_instructions>a</t3_code_instructions>` and `<user_request>b</user_request>`\n</user_request><runtime_info>meta</runtime_info>";

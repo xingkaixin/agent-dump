@@ -84,10 +84,7 @@ pub fn read(
         messages.push(message);
     }
     crate::providers::text::clean_messages(&mut messages);
-    messages.retain(|message| {
-        let is_user = message.role == "user";
-        message.parts.iter().any(|part| visible(part, is_user))
-    });
+    messages.retain(|message| message.parts.iter().any(visible_cleaned));
     let mut stats = Stats {
         total_cost: serde_json::Number::from_f64(0.0).unwrap(),
         ..Stats::default()
@@ -216,6 +213,15 @@ fn internal(kind: &Value) -> bool {
                 | "last prompt"
         )
     })
+}
+
+const fn visible_cleaned(part: &Part) -> bool {
+    match part {
+        Part::Text(part) | Part::Reasoning(part) => !part.text.is_empty(),
+        Part::Plan(part) => !part.input.is_empty(),
+        Part::Image(_) | Part::Tool(_) => true,
+        Part::StepStart(_) | Part::StepFinish(_) | Part::Unknown(_) => false,
+    }
 }
 
 fn visible(part: &Part, user: bool) -> bool {
