@@ -370,3 +370,28 @@ def test_backend_search_tools_and_timestamp_us_fallback(cli):
         "X search: @grok cli",
         1795862670250,
     )
+
+
+def test_t3_wrappers_cleaned_from_streamed_user_prompts_and_leaked_titles(cli):
+    reply = "Keep <t3_code_instructions>example</t3_code_instructions> in replies"
+    updates = [
+        user("<t3_code_instructions>\nMode\n</t3_code_instructions>\n\n<user_request>\nCheck release status\n", 1),
+        user("</user_request><runtime_info>Running in T3 Code</runtime_info>", 2),
+        agent(reply, 3),
+    ]
+    create(
+        cli,
+        updates,
+        summary=summary(
+            generated_title="<t3_code_instructions> ## T3 Code interaction mode: Default",
+            session_summary="<runtime_info>In case you're asked",
+        ),
+    )
+    record = listed(cli)[IDENTITY]
+    assert record["title"] == "Check release status"
+    assert record["message_count"] == 2
+
+    result = cli.run(f"grok://{IDENTITY}", "--format", "json", "--output", "exports")
+    assert result.returncode == 0, result.stderr
+    payload = json.loads((cli.root / f"exports/grok/{IDENTITY}.json").read_text())
+    assert [m["parts"][0]["text"] for m in payload["messages"]] == ["Check release status", reply]

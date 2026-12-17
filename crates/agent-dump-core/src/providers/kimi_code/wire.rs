@@ -1,7 +1,7 @@
 use crate::compat::value::{integer, pretty_json, text};
+use crate::providers::kimi::timestamp;
 use crate::providers::kimi::transcript::{arguments, content_text, tool_title};
 use crate::providers::kimi::wire::Usage;
-use crate::providers::kimi::{timestamp, title};
 use crate::session::assembly::backfill;
 use crate::session::timestamp::Timestamp;
 use crate::session::{ImagePart, Message, Part, PlanPart, TextPart, ToolPart};
@@ -316,7 +316,9 @@ impl Transcript {
     ) -> crate::Result<()> {
         let role = text(&message["role"]);
         if role == "user" && self.prompt.is_none() {
-            self.prompt = title(&content_text(&message["content"]));
+            self.prompt = crate::providers::kimi::user_title(&content_text(
+                &message["content"],
+            ));
         }
         if role == "tool" {
             let call = text(&message["toolCallId"]).trim();

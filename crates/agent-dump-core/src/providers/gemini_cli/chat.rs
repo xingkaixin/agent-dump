@@ -256,7 +256,7 @@ fn user(
         && !start.starts_with("<session_context>")
         && !start.starts_with("<hook_context>")
     {
-        *prompt = title(&value);
+        *prompt = crate::providers::kimi::user_title(&value);
     }
     (!value.trim().is_empty())
         .then(|| Message::new(id, "user", time, vec![Part::text(value, time)]))
@@ -427,7 +427,8 @@ fn parse(
         title: meta
             .get("summary")
             .and_then(Value::as_str)
-            .and_then(title)
+            .and_then(crate::providers::text::strip_t3_title)
+            .and_then(|summary| title(&summary))
             .or(prompt),
         created,
         updated,

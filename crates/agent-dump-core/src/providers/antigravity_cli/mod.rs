@@ -642,9 +642,16 @@ fn session(path: &Path, ctx: &StoreContext) -> crate::Result<Option<Session>> {
         .filter(|summary| !summary.parent.is_empty() && summary.parent != id)
         .map(|summary| summary.agent_name.as_str())
         .filter(|name| !name.is_empty());
+    let native_title = meta
+        .title
+        .as_deref()
+        .and_then(crate::providers::text::strip_t3_title);
+    let summary_title = summary
+        .and_then(|summary| summary.title.as_deref())
+        .and_then(crate::providers::text::strip_t3_title);
     let title = [
-        meta.title.as_deref(),
-        summary.and_then(|summary| summary.title.as_deref()),
+        native_title.as_deref(),
+        summary_title.as_deref(),
         agent_name,
         meta.prompt.as_deref(),
         meta.notification_prompt.as_deref(),

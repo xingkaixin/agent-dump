@@ -97,6 +97,13 @@ pub(super) fn title(text: &str) -> Option<String> {
         .and_then(normalize_title)
 }
 
+pub(super) fn user_title(text: &str) -> Option<String> {
+    crate::providers::text::clean_user(text)
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .and_then(normalize_title)
+}
+
 fn first_user_title(context: &Path, wire: &Path) -> Option<String> {
     for (path, is_wire) in [(context, false), (wire, true)] {
         let Ok(file) = crate::storage::source_io::open(path) else {
@@ -120,7 +127,8 @@ fn first_user_title(context: &Path, wire: &Path) -> Option<String> {
             } else {
                 continue;
             };
-            if let Some(title) = title(&transcript::content_text(content)) {
+            if let Some(title) = user_title(&transcript::content_text(content))
+            {
                 return Some(title);
             }
         }

@@ -656,7 +656,7 @@ pub fn scan(
                     }
                     if let Some(text) = user_prompt_text(user) {
                         has_raw_messages = true;
-                        let cleaned = crate::providers::text::clean(&text);
+                        let cleaned = crate::providers::text::clean_user(&text);
                         if !cleaned.is_empty() {
                             meta.record_message(time);
                             if meta.prompt.is_none() {

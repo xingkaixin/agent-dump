@@ -1010,3 +1010,59 @@ fn zero_summary_timestamp_falls_back_to_positive_time() {
     );
     assert!(with_step_time.updated_at.as_millisecond() >= 1_790_000_010_000);
 }
+
+#[test]
+fn strips_t3_wrappers_from_user_prompts_and_polluted_summary_title() {
+    let root = tempfile::tempdir().unwrap();
+    let path = fixture(&root.path().join("conversations"), "session");
+    let summaries =
+        Connection::open(root.path().join("conversation_summaries.db"))
+            .unwrap();
+    summaries
+        .execute_batch(
+            "CREATE TABLE conversation_summaries (\
+             conversation_id TEXT PRIMARY KEY, title TEXT, \
+             workspace_uris TEXT, last_modified_time TEXT); \
+             INSERT INTO conversation_summaries VALUES \
+             ('session','<t3_code_instructions> ## T3 Code interaction mode: Default',\
+             '[]','2026-09-02 16:57:28.971105+00:00');",
+        )
+        .unwrap();
+    let db = Connection::open(&path).unwrap();
+    db.execute("DELETE FROM steps", []).unwrap();
+    let assistant_reply = "Preserve <t3_code_instructions>example</t3_code_instructions> in reply";
+    let wrapped_prompt = "<t3_code_instructions>\nMode\n</t3_code_instructions>\n\n\
+         <user_request>\nInvestigate parser hygiene\n</user_request>\
+         <runtime_info>Running in T3 Code</runtime_info>";
+    db.execute(
+        "INSERT INTO steps VALUES (0, 14, 3, ?1)",
+        [bytes(19, bytes(2, wrapped_prompt))],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO steps VALUES (1, 15, 3, ?1)",
+        [bytes(20, bytes(1, assistant_reply))],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO steps VALUES (2, 14, 3, ?1)",
+        [bytes(
+            19,
+            bytes(2, "<t3_code_instructions>only inst</t3_code_instructions>"),
+        )],
+    )
+    .unwrap();
+
+    let mut prov = provider(root.path());
+    let session = discover(&mut prov).sessions.remove(0);
+    assert_eq!(session.title, "Investigate parser hygiene");
+    assert_eq!(session.message_count, Some(2));
+    let data = read(&prov, &session);
+    let messages = data["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(
+        messages[0]["parts"][0]["text"],
+        "Investigate parser hygiene"
+    );
+    assert_eq!(messages[1]["parts"][0]["text"], assistant_reply);
+}

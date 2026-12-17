@@ -145,7 +145,9 @@ impl SqliteProvider {
             };
             let needs_title: HashSet<String> = v2_rows
                 .iter()
-                .filter(|row| row.title.as_deref().and_then(title).is_none())
+                .filter(|row| {
+                    row.title.as_deref().and_then(session_title).is_none()
+                })
                 .map(|row| row.id.clone())
                 .collect();
             let facts = if has_table(connection, "session_message")? {
@@ -419,7 +421,7 @@ fn build_v2_session(row: V2Row, path: &Path, facts: Option<&Facts>) -> Session {
     let display = row
         .title
         .as_deref()
-        .and_then(title)
+        .and_then(session_title)
         .or_else(|| facts.and_then(|f| f.title.clone()))
         .unwrap_or_else(|| "Untitled Session".into());
     let project = row
@@ -528,6 +530,18 @@ pub fn title(text: &str) -> Option<String> {
     )
 }
 
+pub fn session_title(text: &str) -> Option<String> {
+    let stripped = crate::providers::text::strip_t3_title(text)?;
+    title(&stripped)
+}
+
+pub fn user_prompt_title(text: &str) -> Option<String> {
+    let text = crate::providers::text::clean_user(text);
+    crate::providers::title::normalize_title(
+        text.lines().find(|line| !line.trim().is_empty())?,
+    )
+}
+
 pub fn user_title(messages: &[Message]) -> Option<String> {
     messages
         .iter()
@@ -542,7 +556,7 @@ pub fn user_title(messages: &[Message]) -> Option<String> {
 pub fn display_title(row: &Value, fallback: Option<String>) -> String {
     row["title"]
         .as_str()
-        .and_then(title)
+        .and_then(session_title)
         .or(fallback)
         .unwrap_or_else(|| "Untitled Session".into())
 }

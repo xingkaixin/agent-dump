@@ -689,3 +689,31 @@ def test_reasoning_notifications_error_notices_and_zero_timestamp(cli):
     assert "Fixed the parser." in bundle_text
     assert "Investigate worker task" not in bundle_text
     assert "Thinking about the bug." not in bundle_text
+
+
+def test_t3_wrappers_cleaned_on_user_prompts_and_polluted_summary_title(cli):
+    reply = "Keep <t3_code_instructions>literal</t3_code_instructions> in assistant output"
+    create(
+        cli,
+        [
+            user(
+                "<t3_code_instructions>\nMode\n</t3_code_instructions>\n\n"
+                "<user_request>\nInspect Antigravity prompt\n</user_request>"
+                "<runtime_info>Running in T3 Code</runtime_info>"
+            ),
+            assistant(reply, STAMP + 1),
+        ],
+        summary={
+            "title": "<t3_code_instructions> ## T3 Code interaction mode: Default",
+            "workspaces": [],
+            "modified": "2026-01-15 12:01:40.000000+00:00",
+        },
+    )
+    record = listed(cli)[IDENTITY]
+    assert record["title"] == "Inspect Antigravity prompt"
+    assert record["message_count"] == 2
+
+    result = cli.run(f"antigravity-cli://{IDENTITY}", "--format", "json", "--output", "exports")
+    assert result.returncode == 0, result.stderr
+    payload = json.loads((cli.root / f"exports/antigravity-cli/{IDENTITY}.json").read_text())
+    assert [m["parts"][0]["text"] for m in payload["messages"]] == ["Inspect Antigravity prompt", reply]

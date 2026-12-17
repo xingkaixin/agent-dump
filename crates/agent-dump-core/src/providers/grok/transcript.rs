@@ -510,7 +510,6 @@ struct SpawnEvent {
 struct Builder {
     session_id: String,
     messages: Vec<Message>,
-    prompt: Option<String>,
     model: Option<String>,
     mode: Option<String>,
     active: Option<usize>,
@@ -813,11 +812,6 @@ impl Builder {
         let Some(part) = part(&update["content"], event.time) else {
             return;
         };
-        if self.prompt.is_none()
-            && let Part::Text(part) = &part
-        {
-            self.prompt = title(&part.text);
-        }
         let prompt = prompt_index(&update["_meta"]["promptIndex"]);
         let index = self
             .active("user")
@@ -991,8 +985,9 @@ fn is_visible(value: &str) -> bool {
 }
 
 /// Returns `true` if `value` contains a `<` that could form or split one of
-/// `providers::text::clean`'s stripped tags across adjacent streamed chunks.
-fn has_clean_tag_risk(value: &str) -> bool {
+/// `providers::text::clean`'s stripped tags (or user-side T3 wrapper tags)
+/// across adjacent streamed chunks.
+fn has_clean_tag_risk(value: &str, is_user: bool) -> bool {
     const TAGS: &[&[u8]] = &[
         b"command-message",
         b"command-name",
@@ -1001,6 +996,8 @@ fn has_clean_tag_risk(value: &str) -> bool {
         b"system-reminder",
         b"command-args",
     ];
+    const USER_TAGS: &[&[u8]] =
+        &[b"t3_code_instructions", b"runtime_info", b"user_request"];
     let bytes = value.as_bytes();
     for (idx, &byte) in bytes.iter().enumerate() {
         if byte != b'<' {
@@ -1013,7 +1010,10 @@ fn has_clean_tag_risk(value: &str) -> bool {
         if rest.is_empty() {
             return true;
         }
-        for &tag in TAGS {
+        for &tag in TAGS
+            .iter()
+            .chain(if is_user { USER_TAGS } else { &[] }.iter())
+        {
             let prefix_len = rest.len().min(tag.len());
             if rest[..prefix_len].eq_ignore_ascii_case(&tag[..prefix_len]) {
                 return true;
@@ -1928,7 +1928,7 @@ fn push_scan_event(
                 });
             } else {
                 let body = update.content.block_text();
-                if has_clean_tag_risk(body) {
+                if has_clean_tag_risk(body, true) {
                     return false;
                 }
                 if is_visible(body) {
@@ -1950,7 +1950,7 @@ fn push_scan_event(
         }
         "agent_message_chunk" | "agent_thought_chunk" => {
             let body = update.content.block_text();
-            if has_clean_tag_risk(body) {
+            if has_clean_tag_risk(body, false) {
                 return false;
             }
             if is_visible(body) {
@@ -2188,10 +2188,18 @@ pub fn read(
     builder.attach_subagents();
     let mut messages = builder.messages;
     crate::providers::text::clean_messages(&mut messages);
+    let prompt = messages
+        .iter()
+        .filter(|message| message.role == "user")
+        .flat_map(|message| &message.parts)
+        .find_map(|part| match part {
+            Part::Text(part) => title(&part.text),
+            _ => None,
+        });
     Ok(Transcript {
         stats: stats(&records, fallback, &messages),
         messages,
-        prompt: builder.prompt,
+        prompt,
         model: builder.model,
         subtargets: builder.subtargets,
     })

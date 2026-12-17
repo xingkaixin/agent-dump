@@ -166,3 +166,89 @@ def test_streamed_request_usage_is_counted_once(cli):
 def test_created_at_uses_first_timestamped_record(cli):
     create(cli, [{"type": "mode", "mode": "default"}, event("user", "Prompt", timestamp="2026-01-10T08:00:00+00:00")])
     assert listed(cli)[IDENTITY]["created_at"].startswith("2026-01-10T08:00:00")
+
+
+def test_t3_wrappers_synthetic_model_and_parallel_subagents(cli):
+    assistant_reply = "Keep <t3_code_instructions>example</t3_code_instructions> and <runtime_info> in reply"
+    unpaired_prompt = "Explain <t3_code_instructions> tag handling"
+
+    def assistant(identity, content, *, model, usage, request=None):
+        rec = event("assistant", content, identity=identity)
+        if request is not None:
+            rec["requestId"] = request
+        rec["message"].update(model=model, usage=usage)
+        return rec
+
+    create(
+        cli,
+        [
+            event(
+                "user",
+                "<t3_code_instructions>\nMode\n</t3_code_instructions>\n\n"
+                "<user_request>\nCheck Claude hygiene\n</user_request>"
+                "<runtime_info>Running in T3 Code</runtime_info>",
+                identity="u1",
+            ),
+            # Empty 0-token <synthetic> record should be skipped completely.
+            assistant("syn-empty", [], model="<synthetic>", usage={"input_tokens": 0, "output_tokens": 0}),
+            # Visible <synthetic> record keeps text without locking session/message model.
+            assistant(
+                "syn-visible",
+                [{"type": "text", "text": "No response requested."}],
+                model="<synthetic>",
+                usage={"input_tokens": 0, "output_tokens": 0},
+            ),
+            # Parallel subagent spawns on one assistant message must not clobber each other.
+            assistant(
+                "parallel",
+                [tool("call-1", "Agent"), tool("call-2", "Agent")],
+                model="claude-sonnet-4-5",
+                usage={"input_tokens": 100, "output_tokens": 20},
+                request="req-1",
+            ),
+            event("user", unpaired_prompt, identity="u2"),
+            assistant(
+                "reply",
+                [{"type": "text", "text": assistant_reply}],
+                model="claude-sonnet-4-5",
+                usage={"input_tokens": 50, "output_tokens": 10},
+                request="req-2",
+            ),
+        ],
+    )
+    subagents = cli.root / "sources/claude/projects/-workspace-claude" / IDENTITY / "subagents"
+    for name, meta in [
+        ("agent-w1.jsonl", {"agentId": "worker-1", "toolUseId": "call-1"}),
+        ("agent-w2.jsonl", {"agentId": "worker-2", "toolUseId": "call-2"}),
+    ]:
+        path = subagents / name
+        write_jsonl(path, [event("user", "Child work")])
+        path.with_suffix(".meta.json").write_text(json.dumps(meta))
+
+    records = listed(cli)
+    parent = records[IDENTITY]
+    assert parent["title"] == "Check Claude hygiene"
+    assert parent["model"] == "claude-sonnet-4-5"
+    assert parent["message_count"] == 5
+
+    # Facet filtering must not see <synthetic>, and must see subagent + real model.
+    synth_hits = json.loads(
+        rust_json(cli, "--list", "--json", "-d", "36500", "-q", "provider:claude model:synthetic").stdout
+    )["data"]
+    assert synth_hits == []
+    sub_hits = json.loads(
+        rust_json(cli, "--list", "--json", "-d", "36500", "-q", "provider:claude has:subagent").stdout
+    )["data"]
+    assert [item["id"] for item in sub_hits] == [IDENTITY]
+
+    exported = rust_export(cli)
+    messages = exported["messages"]
+    assert len(messages) == 5
+    assert messages[0]["parts"][0]["text"] == "Check Claude hygiene"
+    assert messages[1]["parts"][0]["text"] == "No response requested."
+    assert messages[1]["model"] is None
+    parallel = messages[2]
+    assert "subagent_id" not in parallel
+    assert [part["subagent_id"] for part in parallel["parts"]] == ["worker-1", "worker-2"]
+    assert messages[3]["parts"][0]["text"] == unpaired_prompt
+    assert messages[4]["parts"][0]["text"] == assistant_reply
