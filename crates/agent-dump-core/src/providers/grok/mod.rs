@@ -226,8 +226,15 @@ impl Grok {
             return Ok(None);
         }
         let summary_title = string(&summary["generated_title"])
-            .or_else(|| string(&summary["session_summary"]))
-            .and_then(|text| title(&text));
+            .and_then(|text| crate::providers::text::strip_t3_title(&text))
+            .and_then(|text| title(&text))
+            .or_else(|| {
+                string(&summary["session_summary"])
+                    .and_then(|text| {
+                        crate::providers::text::strip_t3_title(&text)
+                    })
+                    .and_then(|text| title(&text))
+            });
         let meta = if let Some(meta) = transcript::scan(
             &updates,
             &id,

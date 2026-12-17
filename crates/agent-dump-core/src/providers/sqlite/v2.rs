@@ -206,6 +206,29 @@ fn is_non_empty_clean(s: &str) -> bool {
     !crate::providers::text::clean(s).is_empty()
 }
 
+fn is_non_empty_clean_user(s: &str) -> bool {
+    if !s.contains('<') {
+        return s.bytes().any(|b| !b.is_ascii_whitespace())
+            && !s.trim().is_empty();
+    }
+    !crate::providers::text::clean_user(s).is_empty()
+}
+
+fn is_t3_instruction_notice(obj: &Map<String, Value>) -> bool {
+    let Some(metadata) = obj.get("metadata") else {
+        return false;
+    };
+    metadata["notice"].as_str() == Some("instructions")
+        && metadata["instructionSources"]
+            .as_array()
+            .is_some_and(|sources| {
+                !sources.is_empty()
+                    && sources
+                        .iter()
+                        .all(|source| source.as_str() == Some("api/t3-code"))
+            })
+}
+
 struct PositiveNumberVisitor;
 impl<'de> serde::de::Visitor<'de> for PositiveNumberVisitor {
     type Value = bool;
@@ -795,11 +818,12 @@ impl<'de> serde::de::Visitor<'de> for RowFactVisitor<'_> {
                 ("user", "text") => {
                     if let Some(s) = map.next_value_seed(OptStrSeed)? {
                         if self.want_title {
-                            user_title = crate::providers::sqlite::title(&s);
-                            has_visible_part |=
-                                user_title.is_some() || is_non_empty_clean(&s);
+                            user_title =
+                                crate::providers::sqlite::user_prompt_title(&s);
+                            has_visible_part |= user_title.is_some()
+                                || is_non_empty_clean_user(&s);
                         } else {
-                            has_visible_part |= is_non_empty_clean(&s);
+                            has_visible_part |= is_non_empty_clean_user(&s);
                         }
                     }
                 }
@@ -807,6 +831,10 @@ impl<'de> serde::de::Visitor<'de> for RowFactVisitor<'_> {
                     if map.next_value_seed(NonEmptyArraySeed)? {
                         need_fallback = true;
                     }
+                }
+                ("system", "metadata") => {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                    need_fallback = true;
                 }
                 ("assistant", "content") => {
                     content_seen = map.next_value_seed(AssistantContentSeed)?;
@@ -1122,7 +1150,7 @@ fn message_from_parts(
         return Err("message data must be an object".into());
     };
     let kind = text(&kind_val);
-    if kind == "idle" {
+    if kind == "idle" || (kind == "system" && is_t3_instruction_notice(&obj)) {
         return Ok(None);
     }
     let role = match kind {
@@ -1863,6 +1891,103 @@ mod tests {
         assert_eq!(result.get("s_visible").map(|f| f.count), Some(1));
         assert!(!result.contains_key("s_hidden"));
         assert_eq!(result.get("s_mixed").map(|f| f.count), Some(2));
+    }
+
+    #[test]
+    fn skips_t3_instruction_notices_and_strips_user_t3_wrappers() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT);
+             CREATE TABLE session_message (id TEXT, session_id TEXT, \
+                 type TEXT, seq INTEGER, time_created INTEGER, data TEXT);
+             INSERT INTO session_v2 VALUES ('s1');",
+        )
+        .unwrap();
+        let reply =
+            "Keep <t3_code_instructions>a</t3_code_instructions> in reply";
+        let rows = [
+            (
+                "m1",
+                "system",
+                1_i64,
+                json!({
+                    "metadata": {
+                        "notice": "instructions",
+                        "instructionSources": ["api/t3-code"]
+                    },
+                    "text": "<runtime_info>T3</runtime_info>"
+                }),
+            ),
+            (
+                "m2",
+                "user",
+                2,
+                json!({
+                    "text": "<t3_code_instructions>mode</t3_code_instructions>\n\n\
+                             <user_request>\nCheck OpenCode V2\n</user_request>\
+                             <runtime_info>meta</runtime_info>"
+                }),
+            ),
+            (
+                "m3",
+                "assistant",
+                3,
+                json!({"content": [{"type": "text", "text": reply}]}),
+            ),
+            (
+                "m4",
+                "user",
+                4,
+                json!({"text": "<t3_code_instructions>only</t3_code_instructions>"}),
+            ),
+            (
+                "m5",
+                "system",
+                5,
+                json!({
+                    "metadata": {
+                        "notice": "instructions",
+                        "instructionSources": ["workspace/AGENTS.md"]
+                    },
+                    "description": "project rules",
+                    "text": "Follow rules"
+                }),
+            ),
+        ];
+        for (id, kind, seq, data) in rows {
+            conn.execute(
+                "INSERT INTO session_message VALUES (?1, 's1', ?2, ?3, 1000, ?4)",
+                rusqlite::params![id, kind, seq, data.to_string()],
+            )
+            .unwrap();
+        }
+        let fact_map =
+            facts(&conn, "SELECT id FROM session_v2", &[], None).unwrap();
+        let f = &fact_map["s1"];
+        assert_eq!(f.count, 3);
+        assert_eq!(f.title.as_deref(), Some("Check OpenCode V2"));
+
+        let mut row = v2_session_row("s1");
+        row["title"] =
+            json!("<t3_code_instructions> ## T3 Code interaction mode");
+        let session = crate::providers::sqlite::build_session(
+            &row,
+            std::path::Path::new("opencode.db"),
+            true,
+            Some(f),
+        );
+        assert_eq!(session.title, "Check OpenCode V2");
+
+        let data = read(&conn, &session, &row).unwrap();
+        assert_eq!(data.messages.len(), 3);
+        assert_eq!(data.messages[0].id, "m2");
+        assert_eq!(
+            data.messages[0].parts[0].content(),
+            Some("Check OpenCode V2")
+        );
+        assert_eq!(data.messages[1].id, "m3");
+        assert_eq!(data.messages[1].parts[0].content(), Some(reply));
+        assert_eq!(data.messages[2].id, "m5");
     }
 
     #[test]

@@ -209,3 +209,42 @@ def test_v2_reads_session_part_rows_for_listing_and_export(cli, database):
     assert inline.returncode == 0, inline.stderr
     inline_data = json.loads((cli.root / "exports/opencode/ses_v2.json").read_text())
     assert [part["type"] for part in inline_data["messages"][1]["parts"]] == ["reasoning", "text", "tool"]
+
+
+def test_v2_strips_user_t3_wrappers_and_skips_t3_instruction_notices(cli, database):
+    reply = "Keep <t3_code_instructions>example</t3_code_instructions> in reply"
+    with sqlite3.connect(database) as connection:
+        connection.execute("UPDATE session_v2 SET title = '<t3_code_instructions> ## T3 Code'")
+        connection.execute("DELETE FROM session_message")
+        insert_message(
+            connection,
+            "system",
+            {
+                "metadata": {"notice": "instructions", "instructionSources": ["api/t3-code"]},
+                "text": "<runtime_info>T3 Code</runtime_info>",
+            },
+            seq=1,
+        )
+        insert_message(
+            connection,
+            "user",
+            {
+                "text": "<t3_code_instructions>mode</t3_code_instructions>\n\n"
+                "<user_request>\nInspect OpenCode hygiene\n</user_request>"
+                "<runtime_info>meta</runtime_info>"
+            },
+            seq=2,
+        )
+        insert_message(connection, "assistant", {"content": [{"type": "text", "text": reply}]}, seq=3)
+
+    listing = cli.run("--list", "--json", "-d", "36500", "-q", "provider:opencode", "--lang", "en")
+    assert listing.returncode == 0, listing.stderr
+    item = json.loads(listing.stdout)["data"][0]
+    assert item["title"] == "Inspect OpenCode hygiene"
+    assert item["message_count"] == 2
+
+    exported = cli.run("opencode://ses_v2", "--format", "json", "--output", "exports", "--lang", "en")
+    assert exported.returncode == 0, exported.stderr
+    data = json.loads((cli.root / "exports/opencode/ses_v2.json").read_text())
+    assert data["title"] == "Inspect OpenCode hygiene"
+    assert [m["parts"][0]["text"] for m in data["messages"]] == ["Inspect OpenCode hygiene", reply]
