@@ -1,7 +1,7 @@
 use super::WorkspaceHits;
 use super::proto::{self, Message as _};
 use crate::providers::sqlite::connection::has_column;
-use crate::session::{Message, Part};
+use crate::session::{Message, Part, TextPart};
 use rusqlite::Connection;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
@@ -194,6 +194,54 @@ fn user_prompt_text(user: proto::UserPrompt) -> Option<String> {
     })
 }
 
+fn has_tool_call(call: Option<&proto::ToolCall>) -> bool {
+    call.is_some_and(|call| {
+        call.name.as_deref().is_some_and(|name| !name.is_empty())
+            || call
+                .secondary_name
+                .as_deref()
+                .is_some_and(|name| !name.is_empty())
+    })
+}
+
+fn planner_parts(
+    response: Option<proto::PlannerResponse>,
+    time: i64,
+) -> Vec<Part> {
+    let Some(response) = response else {
+        return Vec::new();
+    };
+    let mut parts = Vec::new();
+    if let Some(text) =
+        response.reasoning.filter(|text| !text.trim().is_empty())
+    {
+        parts.push(Part::Reasoning(TextPart {
+            text,
+            time_created: time,
+        }));
+    }
+    if let Some(text) = response.text.filter(|text| !text.trim().is_empty()) {
+        parts.push(Part::text(text, time));
+    }
+    parts
+}
+
+fn error_notice_text(notice: proto::ErrorNotice) -> Option<String> {
+    let error = notice.error?;
+    error
+        .message
+        .filter(|text| !text.trim().is_empty())
+        .or_else(|| error.summary.filter(|text| !text.trim().is_empty()))
+}
+
+fn notification_text(notification: proto::Notification) -> Option<String> {
+    notification
+        .detail
+        .and_then(|detail| detail.content)
+        .filter(|text| !text.trim().is_empty())
+        .or_else(|| notification.text.filter(|text| !text.trim().is_empty()))
+}
+
 impl Transcript {
     fn push(
         &mut self,
@@ -338,7 +386,7 @@ pub fn read(
                 tokens,
             });
         }
-        let part = match kind {
+        let emitted = match kind {
             14 => step.user.and_then(|user| {
                 if !candidates.is_empty() {
                     super::record_user_context(
@@ -348,13 +396,21 @@ pub fn read(
                     );
                 }
                 user_prompt_text(user)
-                    .map(|text| ("user", Part::text(text, time), None))
+                    .map(|text| ("user", vec![Part::text(text, time)], None))
             }),
-            15 => step
-                .assistant
-                .and_then(|text| text.text)
-                .filter(|text| !text.is_empty())
-                .map(|text| ("assistant", Part::text(text, time), None)),
+            15 => {
+                let parts = planner_parts(step.assistant, time);
+                if parts.is_empty() {
+                    continue;
+                }
+                Some(("assistant", parts, None))
+            }
+            17 if !has_tool_call(metadata.call.as_ref()) => {
+                let Some(text) = step.notice.and_then(error_notice_text) else {
+                    continue;
+                };
+                Some(("assistant", vec![Part::text(text, time)], None))
+            }
             23 => {
                 if let Some(title) = step
                     .title
@@ -365,14 +421,21 @@ pub fn read(
                 }
                 continue;
             }
+            101 => {
+                let Some(text) = step.notification.and_then(notification_text)
+                else {
+                    continue;
+                };
+                Some(("system", vec![Part::text(text, time)], None))
+            }
             _ => None,
         };
-        let part = part.or_else(|| {
+        let emitted = emitted.or_else(|| {
             let call = metadata.call?;
-            let name = call
-                .name
-                .filter(|name| !name.is_empty())
-                .or(call.secondary_name)?;
+            let name =
+                call.name.filter(|name| !name.is_empty()).or_else(|| {
+                    call.secondary_name.filter(|name| !name.is_empty())
+                })?;
             let input = call.input.map(|input| {
                 serde_json::from_str(&input).unwrap_or(Value::String(input))
             });
@@ -403,14 +466,14 @@ pub fn read(
                     error,
                 },
             );
-            Some(("assistant", part, subagent_id))
+            Some(("assistant", vec![part], subagent_id))
         });
-        let Some((role, part, subagent_id)) = part else {
+        let Some((role, parts, subagent_id)) = emitted else {
             transcript.unsupported += 1;
             continue;
         };
         let mut message =
-            Message::new(format!("{id}:{index}"), role, time, vec![part]);
+            Message::new(format!("{id}:{index}"), role, time, parts);
         message.subagent_id = subagent_id;
         transcript.push(message, created.is_none(), &mut pending);
     }
@@ -432,6 +495,7 @@ pub struct Metadata {
     pub message_count: usize,
     pub title: Option<String>,
     pub prompt: Option<String>,
+    pub notification_prompt: Option<String>,
     pub model: Option<String>,
     pub min_time: i64,
     pub max_time: i64,
@@ -605,11 +669,24 @@ pub fn scan(
                 }
             }
             15 => {
-                if let Some(text) = step
-                    .assistant
-                    .and_then(|text| text.text)
-                    .filter(|text| !text.is_empty())
-                {
+                let parts = planner_parts(step.assistant, time);
+                if !parts.is_empty() {
+                    has_raw_messages = true;
+                    let had_usage =
+                        drain_pending_model(&mut pending, &mut meta.model);
+                    let has_visible = parts.iter().any(|part| {
+                        part.content().is_some_and(|text| {
+                            !crate::providers::text::clean(text).is_empty()
+                        })
+                    });
+                    if had_usage || has_visible {
+                        meta.record_message(time);
+                    }
+                }
+                continue;
+            }
+            17 if !has_tool_call(metadata.call.as_ref()) => {
+                if let Some(text) = step.notice.and_then(error_notice_text) {
                     has_raw_messages = true;
                     let had_usage =
                         drain_pending_model(&mut pending, &mut meta.model);
@@ -618,8 +695,23 @@ pub fn scan(
                     {
                         meta.record_message(time);
                     }
-                    continue;
                 }
+                continue;
+            }
+            101 => {
+                if let Some(text) =
+                    step.notification.and_then(notification_text)
+                {
+                    has_raw_messages = true;
+                    let cleaned = crate::providers::text::clean(&text);
+                    if !cleaned.is_empty() {
+                        meta.record_message(time);
+                        if meta.notification_prompt.is_none() {
+                            meta.notification_prompt = Some(cleaned);
+                        }
+                    }
+                }
+                continue;
             }
             _ => {}
         }
@@ -627,7 +719,7 @@ pub fn scan(
             && call
                 .name
                 .filter(|name| !name.is_empty())
-                .or(call.secondary_name)
+                .or_else(|| call.secondary_name.filter(|name| !name.is_empty()))
                 .is_some()
         {
             has_raw_messages = true;
@@ -674,34 +766,23 @@ pub fn workspace_hits(
         let step = proto::Step::decode(&payload).map_err(|error| {
             format!("invalid Antigravity CLI step {index}: {error}")
         })?;
-        if kind == 23 {
+        if matches!(kind, 15 | 23 | 101) {
             continue;
         }
-        let has_text = match kind {
-            14 => {
-                if let Some(user) = step.user {
-                    super::record_user_context(
-                        &user,
-                        candidates,
-                        &mut hits.direct,
-                    );
-                    user_prompt_text(user).is_some()
-                } else {
-                    false
-                }
-            }
-            15 => step
-                .assistant
-                .and_then(|text| text.text)
-                .is_some_and(|text| !text.is_empty()),
-            _ => false,
+        let has_text = if kind == 14
+            && let Some(user) = step.user
+        {
+            super::record_user_context(&user, candidates, &mut hits.direct);
+            user_prompt_text(user).is_some()
+        } else {
+            false
         };
         if !has_text
             && let Some(call) = step.metadata.and_then(|metadata| metadata.call)
             && call
                 .name
                 .filter(|name| !name.is_empty())
-                .or(call.secondary_name)
+                .or_else(|| call.secondary_name.filter(|name| !name.is_empty()))
                 .is_some()
             && let Some(raw_input) = call.input
         {

@@ -111,11 +111,13 @@ pub struct Step {
     pub metadata: Option<Metadata>,
     pub view_file: Option<FileView>,
     pub user: Option<UserPrompt>,
-    pub assistant: Option<Text>,
+    pub assistant: Option<PlannerResponse>,
+    pub notice: Option<ErrorNotice>,
     pub run_command: Option<CommandRun>,
     pub title: Option<Title>,
     pub error: Option<ErrorDetails>,
     pub mcp: Option<McpCall>,
+    pub notification: Option<Notification>,
     pub tool: Option<ToolExecution>,
 }
 
@@ -126,10 +128,12 @@ impl Message for Step {
             14 => merge(&mut self.view_file, field),
             19 => merge(&mut self.user, field),
             20 => merge(&mut self.assistant, field),
+            24 => merge(&mut self.notice, field),
             28 => merge(&mut self.run_command, field),
             30 => merge(&mut self.title, field),
             31 => merge(&mut self.error, field),
             47 => merge(&mut self.mcp, field),
+            114 => merge(&mut self.notification, field),
             140 => merge(&mut self.tool, field),
             _ => Ok(()),
         }
@@ -269,6 +273,85 @@ impl Message for ContextTarget {
     fn field(&mut self, number: u32, field: Field<'_>) -> crate::Result<()> {
         if number == 5 {
             self.uri = Some(field.string()?);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub struct PlannerResponse {
+    pub text: Option<String>,
+    pub reasoning: Option<String>,
+}
+
+impl Message for PlannerResponse {
+    fn field(&mut self, number: u32, field: Field<'_>) -> crate::Result<()> {
+        match number {
+            1 => self.text = Some(field.string()?),
+            3 => self.reasoning = Some(field.string()?),
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub struct ErrorNotice {
+    pub error: Option<ErrorMessage>,
+}
+
+impl Message for ErrorNotice {
+    fn field(&mut self, number: u32, field: Field<'_>) -> crate::Result<()> {
+        if number == 3 {
+            merge(&mut self.error, field)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub struct ErrorMessage {
+    pub summary: Option<String>,
+    pub message: Option<String>,
+}
+
+impl Message for ErrorMessage {
+    fn field(&mut self, number: u32, field: Field<'_>) -> crate::Result<()> {
+        match number {
+            1 => self.summary = Some(field.string()?),
+            2 => self.message = Some(field.string()?),
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub struct Notification {
+    pub text: Option<String>,
+    pub detail: Option<NotificationDetail>,
+}
+
+impl Message for Notification {
+    fn field(&mut self, number: u32, field: Field<'_>) -> crate::Result<()> {
+        match number {
+            1 => self.text = Some(field.string()?),
+            4 => merge(&mut self.detail, field)?,
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub struct NotificationDetail {
+    pub content: Option<String>,
+}
+
+impl Message for NotificationDetail {
+    fn field(&mut self, number: u32, field: Field<'_>) -> crate::Result<()> {
+        if number == 4 {
+            self.content = Some(field.string()?);
         }
         Ok(())
     }

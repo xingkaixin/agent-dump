@@ -573,3 +573,119 @@ def test_tool_outputs_errors_and_swarm_subagent_export(cli):
 
     hits = run_json(cli, "--search", "needle-view", "-d", "36500", "-q", "provider:antigravity-cli")
     assert [item["id"] for item in hits] == [IDENTITY]
+
+
+def test_reasoning_notifications_error_notices_and_zero_timestamp(cli):
+    usage_think = varint(1, 7) + varint(2, 100) + varint(3, 40) + varint(9, 40) + field(11, "r1")
+    usage_dispatch = varint(1, 7) + varint(2, 120) + varint(3, 10) + varint(10, 10) + field(11, "r2")
+    tool_call = field(1, "call-1") + field(2, "read_file") + field(3, '{"path":"a.rs"}')
+    err_call = field(1, "call-err") + field(2, "run_command")
+
+    create(
+        cli,
+        [
+            (
+                101,
+                metadata(STAMP)
+                + field(
+                    114,
+                    field(1, "[Message] sender=parent content=Investigate worker task")
+                    + field(4, field(4, "Investigate worker task")),
+                ),
+            ),
+            (15, metadata(STAMP + 1, usage=usage_think) + field(20, field(3, "Thinking about the bug."))),
+            (15, metadata(STAMP + 2, usage=usage_dispatch) + field(20, field(7, field(2, "read_file")))),
+            (132, metadata(STAMP + 3, call=tool_call)),
+            (17, metadata(STAMP + 4) + field(24, field(3, field(2, "API error (attempt 1): stream idle timeout")))),
+            (
+                17,
+                metadata(STAMP + 5, call=err_call)
+                + field(24, field(3, field(2, "command failed")))
+                + field(31, field(2, "command failed")),
+            ),
+            (
+                15,
+                metadata(STAMP + 6) + field(20, field(3, "Ready to answer.") + field(1, "Fixed the parser.")),
+            ),
+        ],
+        summary={
+            "title": "",
+            "workspaces": [],
+            "modified": "0001-01-01 00:00:00+00:00",
+        },
+        models=[(7, "gemini-3-pro")],
+    )
+
+    record = listed(cli)[IDENTITY]
+    assert {key: record[key] for key in ("title", "created_at", "model", "message_count")} == {
+        "title": "Investigate worker task",
+        "created_at": "2026-01-15T12:00:00.000000+00:00",
+        "model": "gemini-3-pro",
+        "message_count": 6,
+    }
+    head = run_json(cli, f"antigravity-cli://{IDENTITY}", "--head")
+    assert {key: head[key] for key in record} == record
+
+    result = cli.run(f"antigravity-cli://{IDENTITY}", "--format", "json,md", "--output", "exports")
+    assert result.returncode == 0, result.stderr
+    payload = json.loads((cli.root / f"exports/antigravity-cli/{IDENTITY}.json").read_text())
+    assert payload["stats"]["message_count"] == 6
+    messages = payload["messages"]
+
+    assert (messages[0]["role"], messages[0]["parts"][0]["text"]) == ("system", "Investigate worker task")
+    assert (messages[1]["role"], messages[1]["parts"][0]["type"], messages[1]["parts"][0]["text"]) == (
+        "assistant",
+        "reasoning",
+        "Thinking about the bug.",
+    )
+    assert (messages[1]["model"], messages[1]["tokens"]["reasoning"]) == ("gemini-3-pro", 40)
+    assert (
+        messages[2]["parts"][0]["tool"],
+        messages[2]["parts"][0]["state"]["status"],
+        messages[2]["tokens"]["input"],
+    ) == (
+        "read_file",
+        "unknown",
+        120,
+    )
+    assert (messages[3]["role"], messages[3]["parts"][0]["text"]) == (
+        "assistant",
+        "API error (attempt 1): stream idle timeout",
+    )
+    assert (
+        messages[4]["parts"][0]["tool"],
+        messages[4]["parts"][0]["state"]["status"],
+        messages[4]["parts"][0]["state"]["error"],
+    ) == ("run_command", "error", "command failed")
+    assert [(part["type"], part["text"]) for part in messages[5]["parts"]] == [
+        ("reasoning", "Ready to answer."),
+        ("text", "Fixed the parser."),
+    ]
+
+    md = (cli.root / f"exports/antigravity-cli/{IDENTITY}.md").read_text()
+    assert "Investigate worker task" in md
+    assert "Thinking about the bug." in md
+    assert "API error (attempt 1): stream idle timeout" in md
+
+    for needle in ("Thinking about the bug", "Investigate worker task", "stream idle timeout"):
+        hits = run_json(cli, "--search", needle, "-d", "36500", "-q", "provider:antigravity-cli")
+        assert [item["id"] for item in hits] == [IDENTITY]
+
+    bundle_dir = cli.root / "collect-bundle"
+    collect_res = cli.run(
+        "collect",
+        "--since",
+        "2026-01-15",
+        "--until",
+        "2026-01-15",
+        "-q",
+        "provider:antigravity-cli",
+        "--emit-bundle",
+        "--output",
+        str(bundle_dir),
+    )
+    assert collect_res.returncode == 0, collect_res.stderr
+    bundle_text = "\n".join(path.read_text() for path in bundle_dir.rglob("*") if path.is_file())
+    assert "Fixed the parser." in bundle_text
+    assert "Investigate worker task" not in bundle_text
+    assert "Thinking about the bug." not in bundle_text

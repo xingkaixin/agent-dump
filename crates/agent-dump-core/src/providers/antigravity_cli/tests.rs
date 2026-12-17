@@ -667,3 +667,346 @@ fn tool_outputs_explicit_errors_child_titles_and_swarm_subagent() {
     assert_eq!(result.sessions.len(), 1);
     assert_eq!(result.failures.len(), 1);
 }
+
+#[test]
+fn planner_response_extracts_reasoning_text_and_skips_pure_tool_dispatch() {
+    let root = tempfile::tempdir().unwrap();
+    let path = fixture(&root.path().join("conversations"), "session");
+    let db = Connection::open(&path).unwrap();
+    db.execute("DELETE FROM steps", []).unwrap();
+    db.execute(
+        "INSERT INTO gen_metadata VALUES (0, ?1)",
+        [bytes(
+            1,
+            [varint(3, 7), bytes(19, "gemini-2.5-flash")].concat(),
+        )],
+    )
+    .unwrap();
+    let usage = |response: &str, input, visible, reasoning| {
+        bytes(
+            5,
+            bytes(
+                9,
+                [
+                    varint(1, 7),
+                    varint(2, input),
+                    varint(3, visible + reasoning),
+                    varint(9, reasoning),
+                    varint(10, visible),
+                    bytes(11, response),
+                ]
+                .concat(),
+            ),
+        )
+    };
+    let tool = |id: &str, name: &str| {
+        bytes(5, bytes(4, [bytes(1, id), bytes(2, name)].concat()))
+    };
+    let steps = [
+        (0_i64, 14_i64, bytes(19, bytes(2, "Inspect code"))),
+        (
+            1,
+            15,
+            [
+                usage("r1", 100, 0, 40),
+                bytes(
+                    20,
+                    [
+                        bytes(3, "Need to read Cargo.toml first."),
+                        bytes(7, bytes(2, "read_file")),
+                    ]
+                    .concat(),
+                ),
+            ]
+            .concat(),
+        ),
+        (2, 132, tool("call-1", "read_file")),
+        (
+            3,
+            15,
+            [
+                usage("r2", 120, 0, 0),
+                bytes(20, bytes(7, bytes(2, "edit_file"))),
+            ]
+            .concat(),
+        ),
+        (4, 132, tool("call-2", "edit_file")),
+        (
+            5,
+            15,
+            [
+                usage("r3", 150, 30, 20),
+                bytes(
+                    20,
+                    [
+                        bytes(1, "All done."),
+                        bytes(3, "Everything looks clean."),
+                    ]
+                    .concat(),
+                ),
+            ]
+            .concat(),
+        ),
+        (6, 15, bytes(20, bytes(3, "\n\n"))),
+    ];
+    for (idx, kind, payload) in steps {
+        db.execute(
+            "INSERT INTO steps VALUES (?1, ?2, 3, ?3)",
+            rusqlite::params![idx, kind, payload],
+        )
+        .unwrap();
+    }
+
+    let raw = transcript::read(&db, "session", 1_790_000_000_000, &[]).unwrap();
+    assert_eq!(raw.unsupported, 0);
+
+    let mut prov = provider(root.path());
+    let session = discover(&mut prov).sessions.remove(0);
+    assert_eq!(session.model, "gemini-2.5-flash");
+    assert_eq!(session.message_count, Some(5));
+
+    let data = read(&prov, &session);
+    let messages = data["messages"].as_array().unwrap();
+    assert_eq!(
+        messages
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "session:0",
+            "session:1",
+            "session:2",
+            "session:4",
+            "session:5"
+        ]
+    );
+    assert_eq!(messages[1]["parts"].as_array().unwrap().len(), 1);
+    assert_eq!(messages[1]["parts"][0]["type"], "reasoning");
+    assert_eq!(
+        messages[1]["parts"][0]["text"],
+        "Need to read Cargo.toml first."
+    );
+    assert_eq!(messages[1]["model"], "gemini-2.5-flash");
+    assert_eq!(messages[1]["tokens"]["input"], 100);
+    assert_eq!(messages[1]["tokens"]["reasoning"], 40);
+
+    assert_eq!(messages[2]["tokens"], json!({}));
+
+    assert_eq!(messages[3]["model"], "gemini-2.5-flash");
+    assert_eq!(messages[3]["tokens"]["input"], 120);
+
+    assert_eq!(messages[4]["parts"].as_array().unwrap().len(), 2);
+    assert_eq!(messages[4]["parts"][0]["type"], "reasoning");
+    assert_eq!(messages[4]["parts"][0]["text"], "Everything looks clean.");
+    assert_eq!(messages[4]["parts"][1]["type"], "text");
+    assert_eq!(messages[4]["parts"][1]["text"], "All done.");
+    assert_eq!(messages[4]["tokens"]["input"], 150);
+    assert_eq!(messages[4]["tokens"]["output"], 30);
+    assert_eq!(messages[4]["tokens"]["reasoning"], 20);
+
+    assert_eq!(
+        data["stats"],
+        json!({
+            "total_cost": 0,
+            "total_input_tokens": 370,
+            "total_output_tokens": 90,
+            "message_count": 5,
+            "total_tokens": 460,
+        })
+    );
+}
+
+#[test]
+fn notifications_and_error_notices_preserve_tool_calls_and_title_priority() {
+    let root = tempfile::tempdir().unwrap();
+    let path = fixture(&root.path().join("conversations"), "session");
+    let db = Connection::open(&path).unwrap();
+    db.execute("DELETE FROM steps", []).unwrap();
+    let steps = [
+        (
+            0_i64,
+            101_i64,
+            3_i64,
+            bytes(
+                114,
+                [
+                    bytes(
+                        1,
+                        "[Message] timestamp=2026-11-19T11:38:25Z sender=parent content=Investigate flaky test",
+                    ),
+                    bytes(3, "agent_message"),
+                    bytes(4, bytes(4, "Investigate flaky test")),
+                ]
+                .concat(),
+            ),
+        ),
+        (
+            1,
+            101,
+            3,
+            bytes(114, bytes(1, "[board] the latest message is #5")),
+        ),
+        (2, 101, 5, Vec::new()),
+        (
+            3,
+            17,
+            3,
+            bytes(
+                24,
+                bytes(
+                    3,
+                    bytes(2, "API error (attempt 1): stream idle timeout"),
+                ),
+            ),
+        ),
+        (
+            4,
+            17,
+            3,
+            bytes(24, bytes(3, bytes(1, "Individual quota reached."))),
+        ),
+        (5, 17, 3, bytes(24, Vec::new())),
+        (
+            6,
+            17,
+            4,
+            [
+                bytes(
+                    5,
+                    bytes(
+                        4,
+                        [bytes(1, "cmd-err"), bytes(2, "run_command")].concat(),
+                    ),
+                ),
+                bytes(24, bytes(3, bytes(2, "command failed"))),
+                bytes(31, bytes(2, "command failed")),
+            ]
+            .concat(),
+        ),
+    ];
+    for (idx, kind, status, payload) in steps {
+        db.execute(
+            "INSERT INTO steps VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![idx, kind, status, payload],
+        )
+        .unwrap();
+    }
+
+    let raw = transcript::read(&db, "session", 1_790_000_000_000, &[]).unwrap();
+    assert_eq!(raw.unsupported, 0);
+
+    let mut prov = provider(root.path());
+    let session = discover(&mut prov).sessions.remove(0);
+    assert_eq!(session.title, "Investigate flaky test");
+    assert_eq!(session.message_count, Some(5));
+
+    let data = read(&prov, &session);
+    let messages = data["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 5);
+    assert_eq!(messages[0]["role"], "system");
+    assert_eq!(messages[0]["parts"][0]["text"], "Investigate flaky test");
+    assert_eq!(messages[1]["role"], "system");
+    assert_eq!(
+        messages[1]["parts"][0]["text"],
+        "[board] the latest message is #5"
+    );
+    assert_eq!(messages[2]["role"], "assistant");
+    assert_eq!(
+        messages[2]["parts"][0]["text"],
+        "API error (attempt 1): stream idle timeout"
+    );
+    assert_eq!(messages[3]["role"], "assistant");
+    assert_eq!(messages[3]["parts"][0]["text"], "Individual quota reached.");
+    assert_eq!(messages[4]["role"], "assistant");
+    assert_eq!(messages[4]["parts"][0]["tool"], "run_command");
+    assert_eq!(messages[4]["parts"][0]["callID"], "cmd-err");
+    assert_eq!(messages[4]["parts"][0]["state"]["status"], "error");
+    assert_eq!(messages[4]["parts"][0]["state"]["error"], "command failed");
+
+    let summaries =
+        Connection::open(root.path().join("conversation_summaries.db"))
+            .unwrap();
+    summaries
+        .execute_batch(
+            "CREATE TABLE conversation_summaries (\
+             conversation_id TEXT PRIMARY KEY, title TEXT, \
+             workspace_uris TEXT, last_modified_time TEXT, \
+             parent_conversation_id TEXT, agent_name TEXT); \
+             INSERT INTO conversation_summaries VALUES \
+             ('session','','[]','2026-09-02 16:57:28.971105+00:00',\
+             'parent-id','monitor');",
+        )
+        .unwrap();
+    assert_eq!(discover(&mut prov).sessions[0].title, "monitor");
+
+    summaries
+        .execute(
+            "UPDATE conversation_summaries \
+             SET parent_conversation_id='', agent_name=''",
+            [],
+        )
+        .unwrap();
+    db.execute(
+        "INSERT INTO steps VALUES (7, 14, 3, ?1)",
+        [bytes(19, bytes(2, "Manual follow-up prompt"))],
+    )
+    .unwrap();
+    let updated = discover(&mut prov).sessions.remove(0);
+    assert_eq!(updated.title, "Manual follow-up prompt");
+    assert_eq!(updated.message_count, Some(6));
+}
+
+#[test]
+fn zero_summary_timestamp_falls_back_to_positive_time() {
+    let root = tempfile::tempdir().unwrap();
+    let path = fixture(&root.path().join("conversations"), "session");
+    let summaries =
+        Connection::open(root.path().join("conversation_summaries.db"))
+            .unwrap();
+    summaries
+        .execute_batch(
+            "CREATE TABLE conversation_summaries (\
+             conversation_id TEXT PRIMARY KEY, title TEXT, \
+             workspace_uris TEXT, last_modified_time TEXT); \
+             INSERT INTO conversation_summaries VALUES \
+             ('session','','[]','0001-01-01 00:00:00+00:00');",
+        )
+        .unwrap();
+    let db = Connection::open(&path).unwrap();
+    db.execute("DELETE FROM steps", []).unwrap();
+    db.execute(
+        "INSERT INTO steps VALUES (0, 14, 3, ?1)",
+        [bytes(19, bytes(2, "Hello"))],
+    )
+    .unwrap();
+
+    let mut prov = provider(root.path());
+    let without_step_time = discover(&mut prov).sessions.remove(0);
+    assert!(without_step_time.created_at.as_millisecond() > 0);
+    assert!(without_step_time.updated_at.as_millisecond() > 0);
+    let data = read(&prov, &without_step_time);
+    assert!(data["messages"][0]["time_created"].as_i64().unwrap() > 0);
+    assert_eq!(data["messages"][0]["inferred_time"], true);
+
+    let created = |seconds: u64| {
+        bytes(5, bytes(1, [varint(1, seconds), varint(2, 0)].concat()))
+    };
+    db.execute("DELETE FROM steps", []).unwrap();
+    db.execute(
+        "INSERT INTO steps VALUES (0, 14, 3, ?1)",
+        [[created(1_790_000_000), bytes(19, bytes(2, "First"))].concat()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO steps VALUES (1, 15, 3, ?1)",
+        [[created(1_790_000_010), bytes(20, bytes(1, "Reply"))].concat()],
+    )
+    .unwrap();
+
+    let with_step_time = discover(&mut prov).sessions.remove(0);
+    assert_eq!(
+        with_step_time.created_at.as_millisecond(),
+        1_790_000_000_000
+    );
+    assert!(with_step_time.updated_at.as_millisecond() >= 1_790_000_010_000);
+}
