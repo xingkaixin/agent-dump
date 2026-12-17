@@ -39,7 +39,11 @@ pub fn sessions(
     }
     let has_blocks = has_table(connection, "deepchat_assistant_blocks")?;
     let has_usage = has_table(connection, "deepchat_usage_stats")?;
-    let parents = load_parents(connection)?;
+    let mut parents = load_parents(connection)?;
+    let (_, delegation_parents) = load_live_delegations(connection)?;
+    for (child, parent) in delegation_parents {
+        parents.entry(child).or_insert(parent);
+    }
 
     let mut ctes = Vec::new();
     let (msg_filter, blk_filter, use_filter) = if id.is_some() {
@@ -158,6 +162,37 @@ fn load_parents(
     Ok(parents)
 }
 
+fn load_live_delegations(
+    connection: &Connection,
+) -> crate::Result<(HashMap<String, String>, HashMap<String, String>)> {
+    let mut delegations = HashMap::new();
+    let mut parents = HashMap::new();
+    if !has_table(connection, "live_delegations")? {
+        return Ok((delegations, parents));
+    }
+    each_row(
+        connection,
+        "SELECT d.delegation_id, d.parent_session_id, d.child_session_id \
+         FROM live_delegations d JOIN new_sessions s ON s.id = \
+         d.parent_session_id WHERE s.is_draft = 0 AND d.child_session_id IS \
+         NOT NULL AND d.child_session_id <> '' ORDER BY d.parent_session_id, \
+         d.delegation_id",
+        &[],
+        |row| {
+            if let (Some(did), Some(pid), Some(cid)) = (
+                name(&row["delegation_id"]),
+                name(&row["parent_session_id"]),
+                name(&row["child_session_id"]),
+            ) {
+                delegations.insert(did, cid.clone());
+                parents.entry(cid).or_insert(pid);
+            }
+            Ok(())
+        },
+    )?;
+    Ok((delegations, parents))
+}
+
 fn rooted(parents: &HashMap<String, String>, id: &str) -> bool {
     let mut seen = HashSet::new();
     let mut node = id;
@@ -231,6 +266,7 @@ pub fn read(
             ledger.add(&row);
         }
     }
+    let (delegations, delegation_parents) = load_live_delegations(connection)?;
     let header = &session.source_metadata;
     let mut messages = Vec::new();
     for row in rows(
@@ -247,6 +283,7 @@ pub fn read(
             blocks.get(id).map_or(&[], Vec::as_slice),
             files.get(id).map_or(&[], Vec::as_slice),
             links.get(id).map_or(&[], Vec::as_slice),
+            &delegations,
         );
         if row["role"] == "assistant" && !ledger.messages.contains_key(id) {
             metadata["message_id"] = row["id"].clone();
@@ -291,10 +328,15 @@ pub fn read(
     data.directory = header["project_dir"].clone();
     data.extra
         .insert("model".into(), header["model_id"].clone());
-    data.extra.insert(
-        "parent_session_id".into(),
-        header["parent_session_id"].clone(),
-    );
+    let parent_session_id = if name(&header["parent_session_id"]).is_some() {
+        header["parent_session_id"].clone()
+    } else if let Some(parent) = delegation_parents.get(&session.id) {
+        Value::String(parent.clone())
+    } else {
+        header["parent_session_id"].clone()
+    };
+    data.extra
+        .insert("parent_session_id".into(), parent_session_id);
     Ok(data)
 }
 
@@ -409,6 +451,7 @@ fn decode(
     blocks: &[Value],
     files: &[Value],
     links: &[Value],
+    delegations: &HashMap<String, String>,
 ) -> Message {
     let time = integer(&row["created_at"]);
     let role = text(&row["role"]);
@@ -497,16 +540,53 @@ fn decode(
     } else {
         blocks.iter().map(structured_block).collect()
     };
-    message.parts = match &content {
-        Value::Array(blocks) => blocks
-            .iter()
-            .filter_map(|block| decode_block(block, time))
-            .collect(),
-        Value::String(body) if !body.is_empty() => {
-            vec![Part::text(body.clone(), time)]
+    let mut block_errors = Vec::new();
+    let mut parts = Vec::new();
+    match &content {
+        Value::Array(blocks) => {
+            for block in blocks {
+                decode_block(
+                    block,
+                    time,
+                    delegations,
+                    &mut parts,
+                    &mut block_errors,
+                );
+            }
         }
-        _ => Vec::new(),
-    };
+        Value::String(body) if !body.is_empty() => {
+            parts.push(Part::text(body.clone(), time));
+        }
+        _ => {}
+    }
+    if !block_errors.is_empty() {
+        let meta = message.metadata.get_or_insert_with(serde_json::Map::new);
+        let has_existing_error = meta.get("error").is_some_and(|v| match v {
+            Value::Null => false,
+            Value::Bool(flag) => *flag,
+            Value::String(s) => !s.trim().is_empty(),
+            Value::Array(items) => !items.is_empty(),
+            Value::Object(map) => !map.is_empty(),
+            Value::Number(_) => true,
+        });
+        if !has_existing_error {
+            meta.insert("error".into(), Value::String(block_errors.join("\n")));
+        }
+    }
+    if message.role == "assistant" {
+        let children: HashSet<&str> = parts
+            .iter()
+            .filter_map(|part| match part {
+                Part::Tool(tool) => tool.subagent_id.as_deref(),
+                _ => None,
+            })
+            .collect();
+        if children.len() == 1 {
+            message.subagent_id =
+                children.into_iter().next().map(str::to_owned);
+        }
+    }
+    message.parts = parts;
     message
 }
 
@@ -534,7 +614,8 @@ fn structured_block(row: &Value) -> Value {
             "mimeType": row["image_mime_type"]
         },
         "action_type": row["action_type"],
-        "extra": extra["extra"]
+        "extra": extra["extra"],
+        "raw_extra": extra
     })
 }
 
@@ -545,7 +626,106 @@ fn decode_json(value: &Value) -> Value {
         .unwrap_or_else(|| value.clone())
 }
 
-fn decode_block(block: &Value, fallback: i64) -> Option<Part> {
+fn delegation_child_id(
+    output: &Value,
+    delegations: &HashMap<String, String>,
+) -> Option<String> {
+    let delegation = &output["payload"]["value"]["delegation"];
+    if let Some(child_id) = delegation["childSessionId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(child_id.to_owned());
+    }
+    let delegation_id = delegation["id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    delegations.get(delegation_id).cloned()
+}
+
+fn is_non_inline_uri(raw: &str) -> bool {
+    let Some((scheme, _)) = raw.split_once(':') else {
+        return false;
+    };
+    !scheme.is_empty()
+        && !scheme.eq_ignore_ascii_case("data")
+        && scheme.as_bytes()[0].is_ascii_alphabetic()
+        && scheme.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')
+        })
+}
+
+fn inline_data_uri(raw: &str) -> Option<(Option<&str>, &str)> {
+    let rest = raw
+        .get(..5)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("data:"))
+        .map(|_| &raw[5..])?;
+    let (header, b64) = rest.split_once(";base64,")?;
+    let b64 = b64.trim();
+    if b64.is_empty() {
+        return None;
+    }
+    let mime = header
+        .split(';')
+        .next()
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
+    Some((mime, b64))
+}
+
+fn value_error_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Value::Object(map) => {
+            for key in ["error", "message", "detail", "reason", "code"] {
+                if let Some(val) = map.get(key)
+                    && let Some(text) = value_error_text(val)
+                {
+                    return Some(text);
+                }
+            }
+            let remaining: serde_json::Map<String, Value> = map
+                .iter()
+                .filter(|(k, v)| k.as_str() != "timestamp" && !v.is_null())
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            (!remaining.is_empty())
+                .then(|| serde_json::to_string(&remaining).unwrap_or_default())
+                .filter(|s| !s.is_empty())
+        }
+        Value::Array(items) if !items.is_empty() => {
+            serde_json::to_string(items).ok()
+        }
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn error_detail(block: &Value, body: &str) -> String {
+    let trimmed = body.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_owned();
+    }
+    for candidate in [&block["error"], &block["extra"], &block["raw_extra"]] {
+        if let Some(detail) = value_error_text(candidate) {
+            return detail;
+        }
+    }
+    "Unknown error".into()
+}
+
+fn decode_block(
+    block: &Value,
+    fallback: i64,
+    delegations: &HashMap<String, String>,
+    parts: &mut Vec<Part>,
+    block_errors: &mut Vec<String>,
+) {
     let time = crate::compat::value::integer_or(&block["timestamp"], fallback);
     let body = text(&block["content"]);
     match text(&block["type"]) {
@@ -558,10 +738,16 @@ fn decode_block(block: &Value, fallback: i64) -> Option<Part> {
                 "loading" => "running",
                 _ => "unknown",
             };
+            let tool_name = text(&tool["name"]);
+            let input = parse_json(&tool["params"]);
             let output = decode_json(&tool["response"]);
+            let subagent_id = (tool_name == "deepchat_subagents"
+                && input["operation"].as_str() == Some("spawn"))
+            .then(|| delegation_child_id(&output, delegations))
+            .flatten();
             let mut state = json!({
                 "status": status,
-                "input": parse_json(&tool["params"]),
+                "input": input,
                 "output": output
             });
             if status == "error" {
@@ -574,44 +760,81 @@ fn decode_block(block: &Value, fallback: i64) -> Option<Part> {
             if !tool["mcpResult"].is_null() {
                 state["mcp_result"] = tool["mcpResult"].clone();
             }
-            return Some(Part::tool(
-                text(&tool["name"]),
-                text(&tool["id"]),
-                state,
-                time,
-            ));
+            let mut part =
+                Part::tool(tool_name, text(&tool["id"]), state, time);
+            if let Part::Tool(ref mut tool_part) = part {
+                tool_part.subagent_id = subagent_id;
+            }
+            parts.push(part);
+            return;
         }
         "plan" => {
-            return Some(Part::Plan(PlanPart {
+            parts.push(Part::Plan(PlanPart {
                 input: body.into(),
                 output: block["extra"].clone(),
                 approval_status: text(&block["status"]).into(),
                 time_created: time,
             }));
+            return;
         }
         "image" => {
             let image = object(&block["image_data"]);
-            if let Some((data, mime)) =
-                name(&image["data"]).zip(name(&image["mimeType"]))
-            {
-                return Some(Part::Image(ImagePart {
-                    mime_type: Some(mime),
-                    data: data.into(),
-                    time_created: time,
-                }));
+            let raw = name(&image["data"])
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty());
+            let mime = name(&image["mimeType"]);
+            if let Some(raw) = raw {
+                if let Some((data_mime, b64)) = inline_data_uri(&raw) {
+                    if let Some(mime) =
+                        mime.or_else(|| data_mime.map(str::to_owned))
+                    {
+                        parts.push(Part::Image(ImagePart {
+                            mime_type: Some(mime),
+                            data: b64.into(),
+                            time_created: time,
+                        }));
+                    }
+                } else if is_non_inline_uri(&raw) {
+                    parts.push(Part::text(format!("Attachment: {raw}"), time));
+                } else if !raw
+                    .get(..5)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+                    && let Some(mime) = mime
+                {
+                    parts.push(Part::Image(ImagePart {
+                        mime_type: Some(mime),
+                        data: raw.into(),
+                        time_created: time,
+                    }));
+                }
             }
+            if !body.is_empty() {
+                parts.push(Part::text(body.into(), time));
+            }
+            return;
+        }
+        "error" => {
+            let detail = error_detail(block, body);
+            let rendered = if detail.starts_with("[Error]") {
+                detail.clone()
+            } else {
+                format!("[Error] {detail}")
+            };
+            block_errors.push(detail);
+            parts.push(Part::text(rendered, time));
+            return;
         }
         _ => {}
     }
     if body.is_empty() {
-        return None;
+        return;
     }
-    Some(if block["type"] == "reasoning_content" {
+    parts.push(if block["type"] == "reasoning_content" {
         Part::Reasoning(TextPart {
             text: body.into(),
             time_created: time,
         })
     } else {
         Part::text(body.into(), time)
-    })
+    });
 }

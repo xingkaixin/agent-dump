@@ -288,3 +288,280 @@ fn deepchat_tool_response_decodes_json_with_plain_text_fallback() {
     assert_eq!(parts[2]["state"]["error"], "Fallback error");
     assert_eq!(parts[3]["state"]["output"], "plain output");
 }
+
+#[test]
+fn deepchat_handles_imgcache_attachments_subagent_spawns_and_error_blocks() {
+    let (_directory, mut provider, _, _) = fixture(Kind::DeepChat);
+    let spawn_direct = serde_json::json!({
+        "schemaVersion": 1,
+        "kind": "child_agent_result",
+        "payload": {
+            "format": "json",
+            "value": {"delegation": {"id": "del-1", "childSessionId": "child-1"}}
+        }
+    });
+    let spawn_from_table = serde_json::json!({
+        "schemaVersion": 1,
+        "kind": "child_agent_result",
+        "payload": {
+            "format": "json",
+            "value": {"delegation": {"id": "del-2"}}
+        }
+    });
+    let wait_resp = serde_json::json!({
+        "schemaVersion": 1,
+        "kind": "child_agent_result",
+        "payload": {
+            "format": "json",
+            "value": {"delegation": {"id": "del-1", "childSessionId": "child-1"}}
+        }
+    });
+    let connection = Connection::open(&provider.database).unwrap();
+    connection
+        .execute_batch(
+            r#"CREATE TABLE deepchat_assistant_blocks (message_id TEXT,
+              block_index INTEGER, block_type TEXT, status TEXT,
+              text_content TEXT, tool_call_id TEXT, tool_name TEXT,
+              tool_params TEXT, tool_response TEXT, action_type TEXT,
+              image_mime_type TEXT, extra_json TEXT, updated_at INTEGER);
+            CREATE TABLE live_delegations (delegation_id TEXT PRIMARY KEY,
+              parent_session_id TEXT, child_session_id TEXT);
+            INSERT INTO new_sessions VALUES
+              ('hygiene', 'Hygiene', 1, 1, '/p', NULL, NULL, NULL, 0),
+              ('child-1', 'Child 1', 2, 2, '/p', NULL, 'hygiene', NULL, 0),
+              ('child-2', 'Child 2', 3, 3, '/p', NULL, NULL, NULL, 0);
+            INSERT INTO live_delegations VALUES
+              ('del-1', 'hygiene', 'child-1'),
+              ('del-2', 'hygiene', 'child-2');
+            INSERT INTO deepchat_messages VALUES
+              ('u1', 'hygiene', 1, 'user', '"Go"', 'sent', '{}', 1, 1),
+              ('a-single', 'hygiene', 2, 'assistant', '[]', 'sent', '{}', 2, 2),
+              ('a-parallel', 'hygiene', 3, 'assistant', '[]', 'sent', '{}', 3, 3),
+              ('a-img', 'hygiene', 4, 'assistant', '[]', 'sent', '{}', 4, 4),
+              ('a-err-text', 'hygiene', 5, 'assistant', '[]', 'sent', '{}', 5, 5),
+              ('a-err-extra', 'hygiene', 6, 'assistant', '[]', 'sent', '{}', 6, 6),
+              ('a-err-empty', 'hygiene', 7, 'assistant', '[]', 'sent', '{}', 7, 7),
+              ('c2-u', 'child-2', 1, 'user', '"Sub"', 'sent', '{}', 3, 3);"#,
+        )
+        .unwrap();
+
+    let insert_block = |msg: &str,
+                        idx: i64,
+                        kind: &str,
+                        status: &str,
+                        text: Option<&str>,
+                        call_id: Option<&str>,
+                        tool_name: Option<&str>,
+                        params: Option<&str>,
+                        response: Option<&str>,
+                        mime: Option<&str>,
+                        extra: Option<&str>| {
+        connection
+            .execute(
+                "INSERT INTO deepchat_assistant_blocks VALUES \
+                 (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, ?11, 10)",
+                rusqlite::params![
+                    msg, idx, kind, status, text, call_id, tool_name, params,
+                    response, mime, extra
+                ],
+            )
+            .unwrap();
+    };
+
+    // Single spawn + wait (non-spawn wait must not link).
+    insert_block(
+        "a-single",
+        0,
+        "tool_call",
+        "success",
+        None,
+        Some("c-spawn-1"),
+        Some("deepchat_subagents"),
+        Some(r#"{"operation":"spawn"}"#),
+        Some(&spawn_direct.to_string()),
+        None,
+        None,
+    );
+    insert_block(
+        "a-single",
+        1,
+        "tool_call",
+        "success",
+        None,
+        Some("c-wait"),
+        Some("deepchat_subagents"),
+        Some(r#"{"operation":"wait"}"#),
+        Some(&wait_resp.to_string()),
+        None,
+        None,
+    );
+
+    // Parallel spawns: both tool parts get subagent_id, message.subagent_id stays None.
+    insert_block(
+        "a-parallel",
+        0,
+        "tool_call",
+        "success",
+        None,
+        Some("c-p1"),
+        Some("deepchat_subagents"),
+        Some(r#"{"operation":"spawn"}"#),
+        Some(&spawn_direct.to_string()),
+        None,
+        None,
+    );
+    insert_block(
+        "a-parallel",
+        1,
+        "tool_call",
+        "success",
+        None,
+        Some("c-p2"),
+        Some("deepchat_subagents"),
+        Some(r#"{"operation":"spawn"}"#),
+        Some(&spawn_from_table.to_string()),
+        None,
+        None,
+    );
+
+    // Image blocks: imgcache -> Attachment text (+ caption), inline base64 & data URI -> ImagePart.
+    insert_block(
+        "a-img",
+        0,
+        "image",
+        "success",
+        Some("Preview caption"),
+        None,
+        None,
+        None,
+        None,
+        Some("image/png"),
+        Some(r#"{"imageData":"imgcache://img_123.png"}"#),
+    );
+    insert_block(
+        "a-img",
+        1,
+        "image",
+        "success",
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some("image/png"),
+        Some(r#"{"imageData":"iVBORw0KGgo="}"#),
+    );
+    insert_block(
+        "a-img",
+        2,
+        "image",
+        "success",
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some("image/jpeg"),
+        Some(r#"{"imageData":"data:image/jpeg;base64,/9j/4AAQ"}"#),
+    );
+
+    // Error blocks: text_content, empty text with extra_json, and completely empty.
+    insert_block(
+        "a-err-text",
+        0,
+        "error",
+        "error",
+        Some("No permission to access model"),
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(r#"{"timestamp":100}"#),
+    );
+    insert_block(
+        "a-err-extra",
+        0,
+        "error",
+        "error",
+        Some(""),
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(r#"{"timestamp":101,"message":"Rate limit exceeded"}"#),
+    );
+    insert_block(
+        "a-err-empty",
+        0,
+        "error",
+        "error",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(r#"{"timestamp":102}"#),
+    );
+    drop(connection);
+
+    let session = provider
+        .find("hygiene", &mut |_| Ok(()))
+        .unwrap()
+        .session
+        .unwrap();
+    let raw_data = provider.read(&session, false, &mut |_| Ok(())).unwrap();
+    let facets = crate::query::transcript::SessionFacets::extract(
+        "deepchat", &session, &raw_data,
+    );
+    assert!(facets.has_subagent);
+    assert!(facets.has_error);
+
+    let data = serde_json::to_value(&raw_data).unwrap();
+    let messages = data["messages"].as_array().unwrap();
+
+    // Single spawn message
+    assert_eq!(messages[1]["subagent_id"], "child-1");
+    assert_eq!(messages[1]["parts"][0]["subagent_id"], "child-1");
+    assert!(messages[1]["parts"][1].get("subagent_id").is_none());
+
+    // Parallel spawn message
+    assert!(messages[2].get("subagent_id").is_none());
+    assert_eq!(messages[2]["parts"][0]["subagent_id"], "child-1");
+    assert_eq!(messages[2]["parts"][1]["subagent_id"], "child-2");
+
+    // Image blocks
+    let img_parts = messages[3]["parts"].as_array().unwrap();
+    assert_eq!(img_parts.len(), 4);
+    assert_eq!(img_parts[0]["type"], "text");
+    assert_eq!(img_parts[0]["text"], "Attachment: imgcache://img_123.png");
+    assert_eq!(img_parts[1]["type"], "text");
+    assert_eq!(img_parts[1]["text"], "Preview caption");
+    assert_eq!(img_parts[2]["type"], "image");
+    assert_eq!(img_parts[2]["data"], "iVBORw0KGgo=");
+    assert_eq!(img_parts[3]["type"], "image");
+    assert_eq!(img_parts[3]["data"], "/9j/4AAQ");
+
+    // Error blocks
+    assert_eq!(
+        messages[4]["parts"][0]["text"],
+        "[Error] No permission to access model"
+    );
+    assert_eq!(
+        messages[4]["metadata"]["error"],
+        "No permission to access model"
+    );
+    assert_eq!(
+        messages[5]["parts"][0]["text"],
+        "[Error] Rate limit exceeded"
+    );
+    assert_eq!(messages[5]["metadata"]["error"], "Rate limit exceeded");
+    assert_eq!(messages[6]["parts"][0]["text"], "[Error] Unknown error");
+    assert_eq!(messages[6]["metadata"]["error"], "Unknown error");
+
+    // Child session inherits parent_session_id from live_delegations when absent in new_sessions
+    let child2 = read_json(&mut provider, "child-2");
+    assert_eq!(child2["parent_session_id"], "hygiene");
+}
