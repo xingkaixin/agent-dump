@@ -118,12 +118,14 @@ impl ToolEvents {
         &mut self,
         cell_id: &str,
         output: &Value,
-        messages: &[Message],
+        messages: &mut [Message],
     ) {
         let Some(mut scope) = self.running_cells.remove(cell_id) else {
             return;
         };
         scope.note_yield_output(output);
+        assign_view_images(&scope.view_images, "running", output, messages);
+        assign_view_images(&scope.decoded, "running", output, messages);
         self.sync_background_bash(&scope, None, messages, false);
         self.running_cells.insert(cell_id.to_owned(), scope);
     }
@@ -237,6 +239,8 @@ impl ToolEvents {
         };
         let mut scope = scope?;
         if status == "running" {
+            assign_view_images(&scope.view_images, status, output, messages);
+            assign_view_images(&scope.decoded, status, output, messages);
             if let Some(cell_id) = cell_id {
                 scope.note_yield_output(output);
                 self.sync_background_bash(&scope, None, messages, false);
@@ -248,6 +252,7 @@ impl ToolEvents {
             self.sync_background_bash(&scope, Some(output), messages, true);
         }
         assign_view_images(&scope.view_images, status, output, messages);
+        assign_view_images(&scope.decoded, status, output, messages);
         self.pending
             .retain(|entry| !scope.decoded.contains(&entry.position));
         Some(ExecFinish {
@@ -347,7 +352,6 @@ impl ToolEvents {
         status: &str,
         output: &Value,
         messages: &mut [Message],
-        pending_calls: &HashMap<String, Position>,
     ) {
         let Some(scope) = self.running_cells.remove(cell_id) else {
             return;
@@ -366,40 +370,16 @@ impl ToolEvents {
             && tool_status(tool) == "running"
         {
             settle_tool_part(tool, status, output, has_output);
-        } else if scope.placeholder.is_none()
-            && has_output
-            && let Some(&(msg_idx, part_idx)) =
-                pending_calls.get(&scope.call_id)
-            && let Some(Part::Tool(tool)) = messages
-                .get_mut(msg_idx)
-                .and_then(|m| m.parts.get_mut(part_idx))
-            && tool.tool == "view_image"
-            && output_is_replaceable(tool.state.get("output"))
-        {
-            tool.state.insert("output".into(), output.clone());
-            if status == "error" {
-                tool.state.insert("status".into(), "error".into());
-                tool.state.insert("error".into(), output.clone());
-            }
         }
         assign_view_images(&scope.view_images, status, output, messages);
+        assign_view_images(&scope.decoded, status, output, messages);
         for (msg_idx, part_idx) in scope.decoded {
             if let Some(Part::Tool(tool)) = messages
                 .get_mut(msg_idx)
                 .and_then(|m| m.parts.get_mut(part_idx))
+                && tool_status(tool) == "running"
             {
-                if tool_status(tool) == "running" {
-                    settle_tool_part(tool, status, output, has_output);
-                } else if tool.tool == "view_image"
-                    && has_output
-                    && output_is_replaceable(tool.state.get("output"))
-                {
-                    tool.state.insert("output".into(), output.clone());
-                    if status == "error" {
-                        tool.state.insert("status".into(), "error".into());
-                        tool.state.insert("error".into(), output.clone());
-                    }
-                }
+                settle_tool_part(tool, status, output, has_output);
             }
         }
     }
@@ -801,7 +781,7 @@ fn assign_view_images(
         .filter(|item| item["type"].as_str() == Some("image"))
         .cloned()
         .collect();
-    if images.is_empty() && status == "error" {
+    if images.is_empty() && (status == "error" || status == "running") {
         return;
     }
     for (idx, &(msg_idx, part_idx)) in positions.iter().enumerate() {

@@ -2090,6 +2090,92 @@ mod tests {
                         "output": "Script failed\nWall time 0.2 seconds\nOutput:\nTypeError: r.bad is not a function"
                     }),
                 ),
+                // Opaque exec returning ImageView image on initial `Script running` yield.
+                item(
+                    "2026-01-15T00:00:08Z",
+                    serde_json::json!({
+                        "type": "custom_tool_call",
+                        "name": "exec",
+                        "call_id": "exec-yield-img",
+                        "input": "await load('yield_capture')();"
+                    }),
+                ),
+                event(
+                    "event_msg",
+                    "2026-01-15T00:00:08.100Z",
+                    serde_json::json!({"type": "item_completed", "item": {
+                        "type": "CommandExecution",
+                        "id": "cmd-yield-img",
+                        "command": ["/bin/zsh", "-lc", "screencapture /tmp/yield.png"],
+                        "status": "completed",
+                        "exit_code": 0,
+                        "aggregated_output": "ok"
+                    }}),
+                ),
+                event(
+                    "event_msg",
+                    "2026-01-15T00:00:08.200Z",
+                    serde_json::json!({"type": "item_completed", "item": {
+                        "type": "ImageView",
+                        "id": "img-yield",
+                        "path": "/tmp/yield.png"
+                    }}),
+                ),
+                item(
+                    "2026-01-15T00:00:08.300Z",
+                    serde_json::json!({
+                        "type": "custom_tool_call_output",
+                        "call_id": "exec-yield-img",
+                        "output": [
+                            {"type": "input_text", "text": "Script running with cell ID cell-3\nWall time 1.0 seconds\nOutput:\n"},
+                            {"type": "input_image", "image_url": "data:image/png;base64,YIELDIMG="}
+                        ]
+                    }),
+                ),
+                item(
+                    "2026-01-15T00:00:08.400Z",
+                    serde_json::json!({
+                        "type": "function_call",
+                        "name": "wait",
+                        "call_id": "wait-3",
+                        "arguments": "{\"cell_id\":\"cell-3\"}"
+                    }),
+                ),
+                item(
+                    "2026-01-15T00:00:08.500Z",
+                    serde_json::json!({
+                        "type": "function_call_output",
+                        "call_id": "wait-3",
+                        "output": "Script completed\nWall time 0.1 seconds\nOutput:\ndone"
+                    }),
+                ),
+                // Opaque exec with completed ImageView followed by outer Script failed must keep view_image completed and emit #script_error.
+                item(
+                    "2026-01-15T00:00:09Z",
+                    serde_json::json!({
+                        "type": "custom_tool_call",
+                        "name": "exec",
+                        "call_id": "exec-view-throw",
+                        "input": "await load('view_then_throw')();"
+                    }),
+                ),
+                event(
+                    "event_msg",
+                    "2026-01-15T00:00:09.100Z",
+                    serde_json::json!({"type": "item_completed", "item": {
+                        "type": "ImageView",
+                        "id": "img-before-throw",
+                        "path": "/tmp/before-throw.png"
+                    }}),
+                ),
+                item(
+                    "2026-01-15T00:00:09.200Z",
+                    serde_json::json!({
+                        "type": "custom_tool_call_output",
+                        "call_id": "exec-view-throw",
+                        "output": "Script failed\nWall time 0.2 seconds\nOutput:\nReferenceError: bad is not defined"
+                    }),
+                ),
             ],
         );
 
@@ -2157,6 +2243,36 @@ mod tests {
             script_err.state["error"]
                 .to_string()
                 .contains("TypeError: r.bad is not a function")
+        );
+
+        let yield_view = tools
+            .iter()
+            .find(|t| {
+                t.tool == "view_image"
+                    && t.state["arguments"]["path"] == "/tmp/yield.png"
+            })
+            .unwrap();
+        assert_eq!(yield_view.state["status"], "completed");
+        assert_eq!(yield_view.state["output"][0]["type"], "image");
+        assert_eq!(yield_view.state["output"][0]["data"], "YIELDIMG=");
+
+        let before_throw_view = tools
+            .iter()
+            .find(|t| {
+                t.tool == "view_image"
+                    && t.state["arguments"]["path"] == "/tmp/before-throw.png"
+            })
+            .unwrap();
+        assert_eq!(before_throw_view.state["status"], "completed");
+        let view_script_err = tools
+            .iter()
+            .find(|t| t.call_id == "exec-view-throw#script_error")
+            .unwrap();
+        assert_eq!(view_script_err.state["status"], "error");
+        assert!(
+            view_script_err.state["error"]
+                .to_string()
+                .contains("ReferenceError: bad is not defined")
         );
     }
 

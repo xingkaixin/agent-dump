@@ -703,7 +703,7 @@ impl Decoder {
                 self.tool_events.note_wait_yield(
                     &cell_id,
                     &output,
-                    &self.messages,
+                    &mut self.messages,
                 );
             } else {
                 self.tool_events.settle_cell(
@@ -711,7 +711,6 @@ impl Decoder {
                     script_status,
                     &output,
                     &mut self.messages,
-                    &self.pending_calls,
                 );
             }
             return Ok(());
@@ -760,7 +759,8 @@ impl Decoder {
                         &mut self.nicknames,
                     );
                 }
-            } else if !parts.is_empty()
+            } else if !custom
+                && !parts.is_empty()
                 && tool.tool == "view_image"
                 && output_is_replaceable(tool.state.get("output"))
             {
