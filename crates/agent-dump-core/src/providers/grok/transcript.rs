@@ -326,19 +326,20 @@ fn tool_title(name: &str) -> &str {
     }
 }
 
-fn normalize_tool_name(raw: &str) -> Option<String> {
+fn search_title_tool_name(raw: &str) -> Option<&'static str> {
     let head = raw.split_once(": ").map_or(raw, |(prefix, _)| prefix);
-    let stripped = head.trim().trim_end_matches(':').trim();
-    if stripped.is_empty() {
-        return None;
+    let normalized = head
+        .trim()
+        .trim_end_matches(':')
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("_")
+        .to_lowercase();
+    match normalized.as_str() {
+        "x_search" => Some("x_search"),
+        "web_search" => Some("web_search"),
+        _ => None,
     }
-    Some(
-        stripped
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join("_")
-            .to_lowercase(),
-    )
 }
 
 fn variant_tool_name(value: &Value) -> Option<&'static str> {
@@ -356,9 +357,27 @@ fn tool_name(update: &Value) -> String {
     if let Some(name) = variant_tool_name(&update["rawInput"]["variant"]) {
         return name.into();
     }
-    string(&update["title"])
-        .and_then(|raw| normalize_tool_name(&raw))
-        .unwrap_or_else(|| "tool".into())
+    match string(&update["title"]) {
+        Some(raw) => search_title_tool_name(&raw).map_or(raw, str::to_owned),
+        None => "tool".into(),
+    }
+}
+
+fn backend_search_query(raw_output: &Value) -> Option<String> {
+    if let Some(query) = string(&raw_output["action"]["query"]) {
+        return Some(query);
+    }
+    let raw_input = raw_output["input"].as_str()?;
+    let parsed: Value = serde_json::from_str(raw_input).ok()?;
+    string(&parsed["query"])
+}
+
+fn search_title_prefix(tool: &str) -> Option<&'static str> {
+    match tool {
+        "web_search" => Some("Web search"),
+        "x_search" => Some("X search"),
+        _ => None,
+    }
 }
 
 fn informative_tool_title(raw: &str, tool: &str) -> Option<String> {
@@ -633,12 +652,19 @@ impl Builder {
                 .state
                 .get("input")
                 .is_some_and(|v| v["backend"] == true);
-        if is_backend
-            && let Some(raw_title) = string(&update["title"])
-            && let Some(updated_title) =
-                informative_tool_title(&raw_title, &tool.tool)
-        {
-            tool.title = updated_title;
+        if is_backend {
+            let updated_title = string(&update["title"])
+                .and_then(|raw_title| {
+                    informative_tool_title(&raw_title, &tool.tool)
+                })
+                .or_else(|| {
+                    let prefix = search_title_prefix(&tool.tool)?;
+                    let query = backend_search_query(&update["rawOutput"])?;
+                    Some(format!("{prefix}: {query}"))
+                });
+            if let Some(updated_title) = updated_title {
+                tool.title = updated_title;
+            }
         }
         let status = status(&update["status"]);
         if let Some(status) = status {
@@ -2169,4 +2195,81 @@ pub fn read(
         model: builder.model,
         subtargets: builder.subtargets,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn unpack_prefers_agent_ms_then_timestamp_us_then_seconds() {
+        let cases = [
+            (
+                json!({
+                    "method": "session/update",
+                    "timestamp": 1_795_862_669_i64,
+                    "timestamp_us": 1_795_862_669_999_999_i64,
+                    "params": {
+                        "update": {"sessionUpdate": "user_message_chunk"},
+                        "_meta": {"agentTimestampMs": 1_795_862_669_123_i64}
+                    }
+                }),
+                1_795_862_669_123_i64,
+                false,
+            ),
+            (
+                json!({
+                    "method": "session/update",
+                    "timestamp": 1_795_862_669_i64,
+                    "timestamp_us": 1_795_862_669_416_517_i64,
+                    "params": {"update": {"sessionUpdate": "user_message_chunk"}}
+                }),
+                1_795_862_669_416_i64,
+                false,
+            ),
+            (
+                json!({
+                    "method": "session/update",
+                    "timestamp": 1_768_478_400.123_f64,
+                    "params": {"update": {"sessionUpdate": "user_message_chunk"}}
+                }),
+                1_768_478_400_123_i64,
+                false,
+            ),
+            (
+                json!({
+                    "method": "session/update",
+                    "timestamp": 1_795_862_669_i64,
+                    "params": {"update": {"sessionUpdate": "user_message_chunk"}}
+                }),
+                1_795_862_669_000_i64,
+                false,
+            ),
+            (
+                json!({
+                    "method": "session/update",
+                    "params": {"update": {"sessionUpdate": "user_message_chunk"}}
+                }),
+                42_i64,
+                true,
+            ),
+        ];
+        for (record, expected_time, expected_inferred) in cases {
+            let event = unpack(&record, 42).expect("valid event");
+            assert_eq!(
+                (event.time, event.inferred),
+                (expected_time, expected_inferred)
+            );
+        }
+    }
+
+    #[test]
+    fn non_search_tool_title_fallback_is_preserved_verbatim() {
+        let update = json!({
+            "title": "Run: npm test",
+            "rawInput": {"command": "npm test"}
+        });
+        assert_eq!(tool_name(&update), "Run: npm test");
+    }
 }

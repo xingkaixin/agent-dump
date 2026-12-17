@@ -307,7 +307,7 @@ def test_backend_search_tools_and_timestamp_us_fallback(cli):
                 "update": {
                     "sessionUpdate": "tool_call_update",
                     "toolCallId": "ws-1",
-                    "title": "Web search: grok cli",
+                    "title": "Web search:",
                     "status": "completed",
                     "rawOutput": {"action": {"type": "search", "query": "grok cli"}},
                 },
@@ -341,7 +341,7 @@ def test_backend_search_tools_and_timestamp_us_fallback(cli):
                     "toolCallId": "xs-1",
                     "title": "X search:",
                     "status": "completed",
-                    "rawOutput": {"name": "x_keyword_search"},
+                    "rawOutput": {"name": "x_keyword_search", "input": '{"query":"@grok cli","limit":"10"}'},
                 },
                 "_meta": {"promptId": "p-search"},
             },
@@ -367,6 +367,6 @@ def test_backend_search_tools_and_timestamp_us_fallback(cli):
     )
     assert (xs_tool["tool"], xs_tool["title"], xs_tool["time_created"]) == (
         "x_search",
-        "x search",
+        "X search: @grok cli",
         1795862670250,
     )

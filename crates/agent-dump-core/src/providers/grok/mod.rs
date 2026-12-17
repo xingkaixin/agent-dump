@@ -323,14 +323,40 @@ impl Provider for Grok {
         window: Window,
         _diagnostics: &mut crate::providers::contract::DiagnosticSink<'_>,
     ) -> crate::Result<crate::providers::contract::Discovery> {
-        file_sessions::discover(
+        let mut discovery = file_sessions::discover(
             "grok",
             self.files()?,
             window,
             true,
             Self::session,
             |_, session, _| Ok(session),
-        )
+        )?;
+        let mut parents: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for session in &discovery.sessions {
+            for child in &session.subtargets {
+                if child != &session.id {
+                    parents
+                        .entry(child.clone())
+                        .or_insert_with(|| session.id.clone());
+                }
+            }
+        }
+        if !parents.is_empty() {
+            for session in &mut discovery.sessions {
+                if string(&session.source_metadata["parent_session_id"])
+                    .is_none()
+                    && let Some(parent) = parents.get(&session.id)
+                    && let Some(meta) = session.source_metadata.as_object_mut()
+                {
+                    meta.insert(
+                        "parent_session_id".into(),
+                        Value::String(parent.clone()),
+                    );
+                }
+            }
+        }
+        Ok(discovery)
     }
 
     fn find(
@@ -479,85 +505,6 @@ mod tests {
     }
 
     #[test]
-    fn unpack_prefers_agent_ms_then_timestamp_us_then_float_seconds() {
-        let with_agent_ms = json!({
-            "method": "session/update",
-            "timestamp": 1_795_862_669_i64,
-            "timestamp_us": 1_795_862_669_999_999_i64,
-            "params": {
-                "update": {"sessionUpdate": "user_message_chunk"},
-                "_meta": {"agentTimestampMs": 1_795_862_669_123_i64}
-            }
-        });
-        let with_us = json!({
-            "method": "session/update",
-            "timestamp": 1_795_862_669_i64,
-            "timestamp_us": 1_795_862_669_416_517_i64,
-            "params": {"update": {"sessionUpdate": "user_message_chunk"}}
-        });
-        let with_float_sec = json!({
-            "method": "session/update",
-            "timestamp": 1_768_478_400.123_f64,
-            "params": {"update": {"sessionUpdate": "user_message_chunk"}}
-        });
-        let with_int_sec = json!({
-            "method": "session/update",
-            "timestamp": 1_795_862_669_i64,
-            "params": {"update": {"sessionUpdate": "user_message_chunk"}}
-        });
-        let without_time = json!({
-            "method": "session/update",
-            "params": {"update": {"sessionUpdate": "user_message_chunk"}}
-        });
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(UPDATES);
-        let records = [
-            with_agent_ms,
-            with_us,
-            with_float_sec,
-            with_int_sec,
-            without_time,
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(i, mut r)| {
-            r["params"]["update"]["content"] =
-                json!({"type": "text", "text": format!("msg-{i}")});
-            r["params"]["update"]["_meta"] = json!({"promptIndex": i});
-            r
-        })
-        .collect::<Vec<_>>();
-        std::fs::write(
-            &path,
-            records
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("\n"),
-        )
-        .unwrap();
-
-        let transcript =
-            transcript::read(&path, "s", 42, None, &mut |_| Ok(())).unwrap();
-        let times: Vec<(i64, bool)> = transcript
-            .messages
-            .iter()
-            .map(|m| (m.time_created, m.inferred_time))
-            .collect();
-        assert_eq!(
-            times,
-            vec![
-                (1_795_862_669_123, false),
-                (1_795_862_669_416, false),
-                (1_768_478_400_123, false),
-                (1_795_862_669_000, false),
-                (42, true),
-            ]
-        );
-    }
-
-    #[test]
     fn normalizes_backend_search_tools_and_updates_titles() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(UPDATES);
@@ -691,7 +638,7 @@ mod tests {
                 ("x_search", "x search"),
                 ("web_search", "Web search: rust async"),
                 ("web_search", "Web search: late variant"),
-                ("code_search", "code_search"),
+                ("Code search:", "Code search"),
                 ("read_file", "read"),
             ]
         );
