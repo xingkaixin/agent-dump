@@ -828,6 +828,7 @@ impl Fingerprinter {
 
         match self.provider {
             "antigravity-cli" => {
+                fp.push_str("|v2");
                 let mut wal = path.as_os_str().to_owned();
                 wal.push("-wal");
                 fp.push_str("|wal:");

@@ -194,14 +194,16 @@ fn user_prompt_text(user: proto::UserPrompt) -> Option<String> {
     })
 }
 
-fn has_tool_call(call: Option<&proto::ToolCall>) -> bool {
-    call.is_some_and(|call| {
-        call.name.as_deref().is_some_and(|name| !name.is_empty())
-            || call
-                .secondary_name
+fn tool_name(call: Option<&proto::ToolCall>) -> Option<&str> {
+    let call = call?;
+    call.name
+        .as_deref()
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            call.secondary_name
                 .as_deref()
-                .is_some_and(|name| !name.is_empty())
-    })
+                .filter(|name| !name.is_empty())
+        })
 }
 
 fn planner_parts(
@@ -405,7 +407,7 @@ pub fn read(
                 }
                 Some(("assistant", parts, None))
             }
-            17 if !has_tool_call(metadata.call.as_ref()) => {
+            17 if tool_name(metadata.call.as_ref()).is_none() => {
                 let Some(text) = step.notice.and_then(error_notice_text) else {
                     continue;
                 };
@@ -432,10 +434,7 @@ pub fn read(
         };
         let emitted = emitted.or_else(|| {
             let call = metadata.call?;
-            let name =
-                call.name.filter(|name| !name.is_empty()).or_else(|| {
-                    call.secondary_name.filter(|name| !name.is_empty())
-                })?;
+            let name = tool_name(Some(&call))?.to_owned();
             let input = call.input.map(|input| {
                 serde_json::from_str(&input).unwrap_or(Value::String(input))
             });
@@ -685,7 +684,7 @@ pub fn scan(
                 }
                 continue;
             }
-            17 if !has_tool_call(metadata.call.as_ref()) => {
+            17 if tool_name(metadata.call.as_ref()).is_none() => {
                 if let Some(text) = step.notice.and_then(error_notice_text) {
                     has_raw_messages = true;
                     let had_usage =
@@ -716,11 +715,7 @@ pub fn scan(
             _ => {}
         }
         if let Some(call) = metadata.call
-            && call
-                .name
-                .filter(|name| !name.is_empty())
-                .or_else(|| call.secondary_name.filter(|name| !name.is_empty()))
-                .is_some()
+            && tool_name(Some(&call)).is_some()
         {
             has_raw_messages = true;
             if !candidates.is_empty()
@@ -779,11 +774,7 @@ pub fn workspace_hits(
         };
         if !has_text
             && let Some(call) = step.metadata.and_then(|metadata| metadata.call)
-            && call
-                .name
-                .filter(|name| !name.is_empty())
-                .or_else(|| call.secondary_name.filter(|name| !name.is_empty()))
-                .is_some()
+            && tool_name(Some(&call)).is_some()
             && let Some(raw_input) = call.input
         {
             let input = serde_json::from_str(&raw_input)
