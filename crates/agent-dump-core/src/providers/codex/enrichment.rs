@@ -179,9 +179,57 @@ pub fn subagent_notification(
         timestamp,
         vec![Part::text(completed, timestamp)],
     );
+    message.agent = Some("codex".into());
     message.subagent_id = Some(agent_id);
     message.nickname = (!nickname.is_empty()).then_some(nickname);
     Some(message)
+}
+
+pub fn extract_agent_message_text(payload: &Value) -> Option<String> {
+    let raw = match &payload["content"] {
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|item| {
+                if let Some(text) = item.as_str() {
+                    return Some(text);
+                }
+                if matches!(
+                    item["type"].as_str(),
+                    Some("input_text" | "output_text" | "text")
+                ) {
+                    return item["text"].as_str();
+                }
+                None
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Value::String(text) => text.clone(),
+        _ => return None,
+    };
+    let trimmed = raw.trim_start();
+    let body = if trimmed.starts_with("Message Type:") {
+        if let Some((_, after)) = trimmed.split_once("\nPayload:") {
+            after
+        } else if let Some((_, after)) = trimmed.split_once("\r\nPayload:") {
+            after
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    let cleaned = crate::providers::text::clean(body);
+    let cleaned = cleaned.trim();
+    (!cleaned.is_empty()).then(|| cleaned.to_owned())
+}
+
+pub fn agent_nickname(author: &str) -> Option<String> {
+    author
+        .split('/')
+        .rev()
+        .map(str::trim)
+        .find(|segment| !segment.is_empty())
+        .map(str::to_owned)
 }
 
 pub fn record_subagent_output(
@@ -297,6 +345,7 @@ pub fn json_payload(data: &SessionData) -> std::borrow::Cow<'_, SessionData> {
             message.time_created,
             vec![part],
         );
+        converted.agent = Some("codex".into());
         converted.mode = Some("tool".into());
         *message = converted;
         skill_index += 1;
@@ -327,14 +376,168 @@ pub fn output_parts(
     raw: &Value,
     timestamp: i64,
     custom: bool,
-) -> (Vec<Part>, &'static str) {
-    let parsed = custom.then(|| parsed_string(raw)).flatten();
+) -> (Vec<Part>, &'static str, Option<String>) {
+    let parsed = parsed_string(raw).filter(Value::is_object);
+    let object_error = raw
+        .is_object()
+        .then_some(raw)
+        .or(parsed.as_ref())
+        .is_some_and(json_object_is_error);
     let value = match parsed.as_ref() {
-        Some(value) if value.is_object() && value.get("output").is_some() => {
+        Some(value) if custom && value.get("output").is_some() => {
             &value["output"]
         }
-        Some(value) => value,
-        None => raw,
+        Some(value) if custom => value,
+        _ => raw,
     };
-    crate::providers::codex::exec::output(value, timestamp)
+    let cell_id = crate::providers::codex::exec::running_cell_id(value);
+    let (parts, mut status) =
+        crate::providers::codex::exec::output(value, timestamp);
+    if status == "completed"
+        && (object_error || output_text_is_error(value, &parts))
+    {
+        status = "error";
+    }
+    (parts, status, cell_id)
+}
+
+fn json_object_is_error(value: &Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    if obj
+        .get("metadata")
+        .and_then(|meta| meta.get("exit_code"))
+        .and_then(Value::as_i64)
+        .is_some_and(|code| code != 0)
+    {
+        return true;
+    }
+    if obj
+        .get("exit_code")
+        .and_then(Value::as_i64)
+        .is_some_and(|code| code != 0)
+    {
+        return true;
+    }
+    if obj.get("isError") == Some(&Value::Bool(true))
+        || obj.get("is_error") == Some(&Value::Bool(true))
+        || obj.get("success") == Some(&Value::Bool(false))
+    {
+        return true;
+    }
+    obj.get("error").is_some_and(|value| {
+        !value.is_null()
+            && value != &Value::Bool(false)
+            && value.as_str() != Some("")
+    })
+}
+
+fn raw_output_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|item| item.as_str().or_else(|| item["text"].as_str()))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn parse_header_exit_code(line: &str) -> Option<i64> {
+    let rest = line
+        .strip_prefix("Process exited with code ")
+        .or_else(|| line.strip_prefix("Exit code:"))?;
+    rest.split_whitespace().next()?.parse::<i64>().ok()
+}
+
+fn output_text_is_error(raw: &Value, parts: &[Part]) -> bool {
+    static WALL_TIME: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\AWall time:[^\n]*\nOutput:\n?").unwrap()
+    });
+    let raw_text = raw_output_text(raw);
+    let raw_trimmed = raw_text.trim_start();
+    if raw_trimmed.starts_with("Script failed\n")
+        || raw_trimmed == "Script failed"
+    {
+        return true;
+    }
+
+    // Check exec/shell headers before `Output:` / `Final output:` first so a
+    // zero exit code prevents false positives from stdout lines starting with
+    // `error:`.
+    let mut header_exit: Option<i64> = None;
+    let mut saw_header = false;
+    let mut saw_output_marker = false;
+    for line in raw_trimmed.lines().take(12) {
+        let trimmed = line.trim();
+        if trimmed == "Output:"
+            || trimmed.starts_with("Output:")
+            || trimmed == "Final output:"
+        {
+            saw_output_marker = true;
+            break;
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(code) = parse_header_exit_code(trimmed) {
+            header_exit = Some(code);
+            saw_header = true;
+            continue;
+        }
+        if trimmed.starts_with("Chunk ID:")
+            || trimmed.starts_with("Command:")
+            || trimmed.starts_with("Wall time:")
+            || trimmed.starts_with("Wall time ")
+            || trimmed.starts_with("Original token count:")
+            || trimmed.starts_with("Total output lines:")
+            || trimmed.starts_with("Script completed")
+        {
+            saw_header = true;
+            continue;
+        }
+        break;
+    }
+    if let Some(code) = header_exit
+        && (saw_output_marker || saw_header)
+    {
+        return code != 0;
+    }
+    let first_line = raw_trimmed.lines().next().unwrap_or("");
+    let is_exec_header = first_line.starts_with("Chunk ID:")
+        || (first_line.starts_with("Command:")
+            && raw_trimmed
+                .lines()
+                .nth(1)
+                .is_some_and(|line| line.starts_with("Chunk ID:")));
+    if is_exec_header {
+        return false;
+    }
+
+    let cleaned = parts
+        .iter()
+        .filter_map(|part| match part {
+            Part::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let stripped = WALL_TIME.replace(cleaned.trim_start(), "");
+    let body = stripped.trim();
+    if body.is_empty() {
+        return false;
+    }
+    if body.starts_with('{')
+        && let Ok(parsed @ Value::Object(_)) =
+            serde_json::from_str::<Value>(body)
+        && json_object_is_error(&parsed)
+    {
+        return true;
+    }
+    let lower = body.to_lowercase();
+    lower.starts_with("error:")
+        || lower.starts_with("apply_patch verification failed")
+        || lower.starts_with("tool execution failed")
 }

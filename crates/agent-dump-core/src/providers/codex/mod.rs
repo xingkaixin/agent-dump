@@ -3,6 +3,7 @@ pub(super) mod enrichment;
 mod exec;
 pub(super) mod patch;
 mod rollout;
+mod tool_events;
 pub(super) mod transcript;
 mod usage;
 
@@ -19,7 +20,7 @@ use crate::session::timestamp::Timestamp;
 use crate::session::{Session, SessionData, parse_timestamp};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 const TITLE_RECORDS: usize = 20;
@@ -36,6 +37,10 @@ static RECORD: jsonl::Shape = jsonl::Shape::Fields(&[
             ("role", jsonl::Shape::Leaf),
             ("model", jsonl::Shape::Leaf),
             ("timestamp", jsonl::Shape::Leaf),
+            (
+                "thread_settings",
+                jsonl::Shape::Fields(&[("model", jsonl::Shape::Leaf)]),
+            ),
         ]),
     ),
 ]);
@@ -48,7 +53,7 @@ pub struct Codex {
 
 struct Scan {
     header: Option<Value>,
-    head: Vec<Value>,
+    title: Option<String>,
     activity: Activity,
     complete: bool,
 }
@@ -66,6 +71,8 @@ struct FastPayload<'a> {
     unhashable_kind: Option<&'static str>,
     role: Option<std::borrow::Cow<'a, str>>,
     model: Option<std::borrow::Cow<'a, str>>,
+    thread_settings_model: Option<std::borrow::Cow<'a, str>>,
+    turn_id: Option<std::borrow::Cow<'a, str>>,
     timestamp: Option<std::borrow::Cow<'a, str>>,
 }
 
@@ -73,6 +80,7 @@ struct FastPayload<'a> {
 struct FastRecord<'a> {
     kind: Option<std::borrow::Cow<'a, str>>,
     timestamp: Option<std::borrow::Cow<'a, str>>,
+    ordinal: Option<usize>,
     payload: FastPayload<'a>,
 }
 
@@ -241,6 +249,131 @@ impl<'de> serde::de::DeserializeSeed<'de> for PayloadTypeSeed {
     }
 }
 
+struct ThreadSettingsModelSeed;
+impl<'de> serde::de::DeserializeSeed<'de> for ThreadSettingsModelSeed {
+    type Value = Option<std::borrow::Cow<'de, str>>;
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Option<std::borrow::Cow<'de, str>>;
+            fn expecting(
+                &self,
+                f: &mut std::fmt::Formatter<'_>,
+            ) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut model = None;
+                while let Some(key) =
+                    map.next_key::<std::borrow::Cow<'de, str>>()?
+                {
+                    if key.as_ref() == "model" {
+                        model = map.next_value_seed(CowStrSeed)?;
+                    } else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(model)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct OptUsizeSeed;
+impl<'de> serde::de::DeserializeSeed<'de> for OptUsizeSeed {
+    type Value = Option<usize>;
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Option<usize>;
+            fn expecting(
+                &self,
+                f: &mut std::fmt::Formatter<'_>,
+            ) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(usize::try_from(v).ok())
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(usize::try_from(v).ok())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>(
+                    )?
+                    .is_some()
+                {}
+                Ok(None)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
 struct FastPayloadSeed;
 impl<'de> serde::de::DeserializeSeed<'de> for FastPayloadSeed {
     type Value = FastPayload<'de>;
@@ -283,6 +416,13 @@ impl<'de> serde::de::DeserializeSeed<'de> for FastPayloadSeed {
                         "role" => out.role = map.next_value_seed(CowStrSeed)?,
                         "model" => {
                             out.model = map.next_value_seed(CowStrSeed)?;
+                        }
+                        "thread_settings" => {
+                            out.thread_settings_model =
+                                map.next_value_seed(ThreadSettingsModelSeed)?;
+                        }
+                        "turn_id" => {
+                            out.turn_id = map.next_value_seed(CowStrSeed)?;
                         }
                         "timestamp" => {
                             out.timestamp = map.next_value_seed(CowStrSeed)?;
@@ -350,6 +490,9 @@ fn parse_fast_record(line: &[u8]) -> Option<FastRecord<'_>> {
                     "timestamp" => {
                         out.timestamp = map.next_value_seed(CowStrSeed)?;
                     }
+                    "ordinal" => {
+                        out.ordinal = map.next_value_seed(OptUsizeSeed)?;
+                    }
                     "payload" => {
                         out.payload = map.next_value_seed(FastPayloadSeed)?;
                     }
@@ -381,7 +524,8 @@ impl FastRecord<'_> {
                     self.payload.role.as_deref().unwrap_or(""),
                     "user" | "assistant"
                 ),
-                "reasoning"
+                "agent_message"
+                | "reasoning"
                 | "function_call"
                 | "function_call_output"
                 | "custom_tool_call"
@@ -418,13 +562,17 @@ impl FastRecord<'_> {
     }
 
     fn meta_model(&self) -> Option<String> {
-        if !matches!(
-            self.kind.as_deref().unwrap_or(""),
-            "session_meta" | "turn_context"
-        ) {
-            return None;
-        }
-        let model = self.payload.model.as_deref().unwrap_or("").trim();
+        let raw = match self.kind.as_deref().unwrap_or("") {
+            "session_meta" | "turn_context" => self.payload.model.as_deref(),
+            "event_msg"
+                if self.payload.kind.as_deref()
+                    == Some("thread_settings_applied") =>
+            {
+                self.payload.thread_settings_model.as_deref()
+            }
+            _ => None,
+        }?;
+        let model = raw.trim();
         (!model.is_empty()).then(|| model.to_owned())
     }
 }
@@ -445,7 +593,10 @@ impl Activity {
         if record.kind.as_deref() == Some("response_item")
             && matches!(
                 record.payload.kind.as_deref().unwrap_or(""),
-                "message" | "function_call" | "function_call_output"
+                "message"
+                    | "agent_message"
+                    | "function_call"
+                    | "function_call_output"
             )
         {
             self.count += 1;
@@ -473,7 +624,10 @@ impl Activity {
         if record["type"] == "response_item"
             && matches!(
                 text(&payload["type"]),
-                "message" | "function_call" | "function_call_output"
+                "message"
+                    | "agent_message"
+                    | "function_call"
+                    | "function_call_output"
             )
         {
             self.count += 1;
@@ -487,7 +641,8 @@ fn active(record: &Value) -> bool {
     match text(&record["type"]) {
         "response_item" => match text(&payload["type"]) {
             "message" => matches!(text(&payload["role"]), "user" | "assistant"),
-            "reasoning"
+            "agent_message"
+            | "reasoning"
             | "function_call"
             | "function_call_output"
             | "custom_tool_call"
@@ -516,10 +671,16 @@ fn record_time(record: &Value) -> Option<Timestamp> {
 }
 
 pub(super) fn meta_model(record: &Value) -> Option<String> {
-    if !matches!(text(&record["type"]), "session_meta" | "turn_context") {
-        return None;
-    }
-    let model = text(&record["payload"]["model"]).trim();
+    let raw = match text(&record["type"]) {
+        "session_meta" | "turn_context" => text(&record["payload"]["model"]),
+        "event_msg"
+            if record["payload"]["type"] == "thread_settings_applied" =>
+        {
+            text(&record["payload"]["thread_settings"]["model"])
+        }
+        _ => return None,
+    };
+    let model = raw.trim();
     (!model.is_empty()).then(|| model.to_owned())
 }
 
@@ -531,23 +692,185 @@ fn title_line(value: &str) -> Option<String> {
         .and_then(normalize_title)
 }
 
-fn message_title(head: &[Value]) -> Option<String> {
-    head.iter().find_map(|record| {
+fn user_message_title(payload: &Value) -> Option<String> {
+    let body = enrichment::user_text(&payload["content"]);
+    if enrichment::context(&payload["content"], &body)
+        || body.trim_start().starts_with("<subagent_notification>")
+    {
+        return None;
+    }
+    title_line(&body)
+}
+
+#[derive(Default)]
+struct TitleTracker {
+    forked: bool,
+    replaying: Option<u128>,
+    subagent_history_start: Option<usize>,
+    title: Option<String>,
+    replayed_title: Option<String>,
+}
+
+impl TitleTracker {
+    fn from_header(header: Option<&Value>) -> Self {
+        let Some(payload) = header.map(|record| &record["payload"]) else {
+            return Self::default();
+        };
+        let forked = payload["forked_from_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty());
+        let replaying = usage::uuid_v7(&payload["id"]).filter(|_| forked);
+        let subagent_history_start = payload["subagent_history_start_ordinal"]
+            .as_u64()
+            .and_then(|ordinal| usize::try_from(ordinal).ok());
+        Self {
+            forked,
+            replaying,
+            subagent_history_start,
+            title: None,
+            replayed_title: None,
+        }
+    }
+
+    const fn is_replaying(&self, ordinal: usize) -> bool {
+        self.replaying.is_some()
+            || matches!(self.subagent_history_start, Some(start) if ordinal < start)
+    }
+
+    const fn done(&self, parsed_count: usize) -> bool {
+        self.title.is_some() || (!self.forked && parsed_count >= TITLE_RECORDS)
+    }
+
+    fn turn_str(&mut self, turn_id: Option<&str>) {
+        if let Some(session) = self.replaying
+            && turn_id
+                .and_then(usage::uuid_v7_str)
+                .is_none_or(|turn| turn >= session)
+        {
+            self.replaying = None;
+        }
+    }
+
+    fn wants_fast_candidate(
+        &self,
+        line_index: usize,
+        parsed_count: usize,
+        fast: &FastRecord<'_>,
+    ) -> bool {
+        if self.done(parsed_count)
+            || fast.kind.as_deref() != Some("response_item")
+        {
+            return false;
+        }
+        let ordinal = fast.ordinal.unwrap_or(line_index);
+        let replaying = self.is_replaying(ordinal);
+        match fast.payload.kind.as_deref() {
+            Some("message") if fast.payload.role.as_deref() == Some("user") => {
+                if replaying {
+                    parsed_count < TITLE_RECORDS
+                        && self.replayed_title.is_none()
+                } else {
+                    self.forked || parsed_count < TITLE_RECORDS
+                }
+            }
+            Some("agent_message") => {
+                self.forked && !replaying && self.title.is_none()
+            }
+            _ => false,
+        }
+    }
+
+    fn visit(
+        &mut self,
+        line_index: usize,
+        parsed_count: usize,
+        record: &Value,
+    ) {
+        if record["type"] == "turn_context" {
+            self.turn_str(record["payload"]["turn_id"].as_str());
+            return;
+        }
+        if record["type"] != "response_item" || self.done(parsed_count) {
+            return;
+        }
         let payload = &record["payload"];
-        if record["type"] != "response_item"
-            || payload["type"] != "message"
-            || payload["role"] != "user"
+        let ordinal = record["ordinal"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(line_index);
+        let replaying = self.is_replaying(ordinal);
+        if payload["type"] == "message" && payload["role"] == "user" {
+            if replaying {
+                if parsed_count < TITLE_RECORDS && self.replayed_title.is_none()
+                {
+                    self.replayed_title = user_message_title(payload);
+                }
+            } else if (self.forked || parsed_count < TITLE_RECORDS)
+                && self.title.is_none()
+            {
+                self.title = user_message_title(payload);
+            }
+        } else if self.forked
+            && !replaying
+            && self.title.is_none()
+            && payload["type"] == "agent_message"
+            && let Some(body) = enrichment::extract_agent_message_text(payload)
         {
-            return None;
+            self.title = title_line(&body);
         }
-        let body = enrichment::user_text(&payload["content"]);
-        if enrichment::context(&payload["content"], &body)
-            || body.trim_start().starts_with("<subagent_notification>")
+    }
+
+    fn finish(self) -> Option<String> {
+        self.title.or(self.replayed_title)
+    }
+}
+
+fn scan_fork_title(
+    path: &Path,
+    file: &mut std::fs::File,
+    header: Option<&Value>,
+) -> crate::Result<Option<String>> {
+    crate::storage::source_io::at(path, file.seek(SeekFrom::Start(0)))?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut line = Vec::new();
+    let mut titles = TitleTracker::from_header(header);
+    let mut line_index = 0usize;
+    let mut parsed_count = 0usize;
+    loop {
+        line.clear();
+        if crate::storage::source_io::at(
+            path,
+            reader.read_until(b'\n', &mut line),
+        )? == 0
         {
-            return None;
+            break;
         }
-        title_line(&body)
-    })
+        if !line.iter().any(|b| !b.is_ascii_whitespace()) {
+            continue;
+        }
+        let current_line = line_index;
+        line_index += 1;
+        if let Some(fast) = parse_fast_record(&line) {
+            if fast.kind.as_deref() == Some("turn_context") {
+                titles.turn_str(fast.payload.turn_id.as_deref());
+            } else if titles.wants_fast_candidate(
+                current_line,
+                parsed_count,
+                &fast,
+            ) && let Some(record) = rollout::object(&line)
+            {
+                titles.visit(current_line, parsed_count, &record);
+            }
+            parsed_count += 1;
+        } else if let Some(record) = rollout::object(&line) {
+            titles.visit(current_line, parsed_count, &record);
+            parsed_count += 1;
+        }
+        if titles.title.is_some() {
+            break;
+        }
+    }
+    Ok(titles.finish())
 }
 
 fn visit_recent_line(
@@ -762,44 +1085,63 @@ impl Codex {
 
     fn scan(path: &Path) -> crate::Result<Scan> {
         if rollout::compressed(path) {
-            let mut scan = Scan {
-                header: None,
-                head: Vec::new(),
-                activity: Activity::default(),
-                complete: true,
-            };
+            let mut header = None;
+            let mut activity = Activity::default();
+            let mut titles = TitleTracker::default();
             let mut first = true;
-            let mut has_title = false;
+            let mut line_index = 0usize;
+            let mut parsed_count = 0usize;
             rollout::lines(path, |_, line, _| {
-                if !first && (has_title || scan.head.len() >= TITLE_RECORDS) {
+                let current_line = line_index;
+                line_index += 1;
+                if !first && titles.done(parsed_count) {
                     if let Some(fast) = parse_fast_record(line) {
-                        scan.activity.visit_fast(&fast)?;
+                        activity.visit_fast(&fast)?;
+                        parsed_count += 1;
                         return Ok(true);
                     }
                     if let Some(record) = jsonl::pruned(line, &RECORD) {
-                        scan.activity.visit(&record)?;
+                        activity.visit(&record)?;
+                        parsed_count += 1;
                     }
+                    return Ok(true);
+                }
+                if !first
+                    && titles.forked
+                    && let Some(fast) = parse_fast_record(line)
+                {
+                    activity.visit_fast(&fast)?;
+                    if fast.kind.as_deref() == Some("turn_context") {
+                        titles.turn_str(fast.payload.turn_id.as_deref());
+                    } else if titles.wants_fast_candidate(
+                        current_line,
+                        parsed_count,
+                        &fast,
+                    ) && let Some(record) = rollout::object(line)
+                    {
+                        titles.visit(current_line, parsed_count, &record);
+                    }
+                    parsed_count += 1;
                     return Ok(true);
                 }
                 let record = rollout::object(line);
                 if std::mem::take(&mut first) {
-                    scan.header.clone_from(&record);
+                    header.clone_from(&record);
+                    titles = TitleTracker::from_header(header.as_ref());
                 }
                 if let Some(record) = record {
-                    scan.activity.visit(&record)?;
-                    if !has_title
-                        && message_title(std::slice::from_ref(&record))
-                            .is_some()
-                    {
-                        has_title = true;
-                    }
-                    if scan.head.len() < TITLE_RECORDS {
-                        scan.head.push(record);
-                    }
+                    activity.visit(&record)?;
+                    titles.visit(current_line, parsed_count, &record);
+                    parsed_count += 1;
                 }
                 Ok(true)
             })?;
-            return Ok(scan);
+            return Ok(Scan {
+                header,
+                title: titles.finish(),
+                activity,
+                complete: true,
+            });
         }
         let mut file = crate::storage::source_io::open(path)?;
         let size = file.metadata()?.len();
@@ -808,16 +1150,16 @@ impl Codex {
                 Vec::with_capacity(usize::try_from(size).unwrap_or(0));
             crate::storage::source_io::at(path, file.read_to_end(&mut bytes))?;
             let mut header = None;
-            let mut head = Vec::new();
             let mut activity = Activity::default();
+            let mut titles = TitleTracker::default();
             let mut first = true;
-            let mut has_title = false;
             let mut parsed_count = 0usize;
-            for line in bytes
+            for (line_index, line) in bytes
                 .split(|byte| *byte == b'\n')
                 .filter(|line| line.iter().any(|b| !b.is_ascii_whitespace()))
+                .enumerate()
             {
-                if !first && (has_title || parsed_count >= TITLE_RECORDS) {
+                if !first && titles.done(parsed_count) {
                     if let Some(fast) = parse_fast_record(line) {
                         activity.visit_fast(&fast)?;
                         parsed_count += 1;
@@ -829,27 +1171,38 @@ impl Codex {
                     }
                     continue;
                 }
+                if !first
+                    && titles.forked
+                    && let Some(fast) = parse_fast_record(line)
+                {
+                    activity.visit_fast(&fast)?;
+                    if fast.kind.as_deref() == Some("turn_context") {
+                        titles.turn_str(fast.payload.turn_id.as_deref());
+                    } else if titles.wants_fast_candidate(
+                        line_index,
+                        parsed_count,
+                        &fast,
+                    ) && let Some(record) = rollout::object(line)
+                    {
+                        titles.visit(line_index, parsed_count, &record);
+                    }
+                    parsed_count += 1;
+                    continue;
+                }
                 let record = rollout::object(line);
                 if std::mem::take(&mut first) {
                     header.clone_from(&record);
+                    titles = TitleTracker::from_header(header.as_ref());
                 }
                 if let Some(record) = record {
                     activity.visit(&record)?;
+                    titles.visit(line_index, parsed_count, &record);
                     parsed_count += 1;
-                    if !has_title
-                        && message_title(std::slice::from_ref(&record))
-                            .is_some()
-                    {
-                        has_title = true;
-                    }
-                    if head.len() < TITLE_RECORDS {
-                        head.push(record);
-                    }
                 }
             }
             return Ok(Scan {
                 header,
-                head,
+                title: titles.finish(),
                 activity,
                 complete: true,
             });
@@ -857,19 +1210,25 @@ impl Codex {
         let metadata =
             jsonl::metadata_large(path, &mut file, size, TITLE_RECORDS, false)?;
         let mut activity = Activity::default();
-        for record in &metadata.records {
+        let mut titles = TitleTracker::from_header(metadata.header.as_ref());
+        for (index, record) in metadata.records.iter().enumerate() {
             activity.visit(record)?;
+            titles.visit(index, index, record);
         }
         if !metadata.complete {
             let (recent, last) = recent(path, &mut file, size)?;
             activity.updated = activity.updated.max(recent.updated.or(last));
             activity.model = recent.model.or(activity.model);
         }
-        let mut head = metadata.records;
-        head.truncate(TITLE_RECORDS);
+        let title = if titles.forked && titles.title.is_none() {
+            scan_fork_title(path, &mut file, metadata.header.as_ref())?
+                .or_else(|| titles.finish())
+        } else {
+            titles.finish()
+        };
         Ok(Scan {
             header: metadata.header,
-            head,
+            title,
             activity,
             complete: metadata.complete,
         })
@@ -900,7 +1259,7 @@ impl Codex {
             .unwrap_or(Timestamp::try_from(path.metadata()?.modified()?)?);
         let title = self
             .title(&id, diagnostics)?
-            .or_else(|| message_title(&scan.head))
+            .or(scan.title)
             .or_else(|| {
                 crate::providers::title::value_basename(&payload["cwd"])
             })
@@ -1274,5 +1633,713 @@ mod tests {
         assert_eq!(data.stats.total_input_tokens, 107.into());
         let child = read(&mut provider, forked);
         assert_eq!(child.stats.total_input_tokens, 7.into());
+    }
+
+    #[test]
+    fn item_completed_reconciles_exec_store_mcp_image_and_extensions() {
+        let directory = tempfile::tempdir().unwrap();
+        let sessions = directory.path().join("sessions");
+        let id = "019e0000-0000-7000-8000-000000000010";
+        write(
+            &sessions.join(format!("rollout-2026-01-15T00-00-00-{id}.jsonl")),
+            &[
+                meta(id, Value::Null),
+                event(
+                    "event_msg",
+                    "2026-01-15T00:00:00.500Z",
+                    serde_json::json!({
+                        "type": "thread_settings_applied",
+                        "thread_settings": {"model": "gpt-6.3-astra"}
+                    }),
+                ),
+                said("2026-01-15T00:00:01Z", "user", "Run checks"),
+                // store() helper string must not be decoded as an executed call;
+                // item_completed events replace placeholder and append tools.
+                item(
+                    "2026-01-15T00:00:02Z",
+                    serde_json::json!({
+                        "type": "custom_tool_call",
+                        "name": "exec",
+                        "call_id": "exec-1",
+                        "input": "store('h', `await tools.exec_command({cmd:'fake'})`); await load('h')();"
+                    }),
+                ),
+                event(
+                    "event_msg",
+                    "2026-01-15T00:00:02.100Z",
+                    serde_json::json!({"type": "item_completed", "item": {
+                        "type": "CommandExecution",
+                        "id": "exec-cmd-1",
+                        "command": ["/bin/zsh", "-lc", "cargo check"],
+                        "cwd": "file:///work/project",
+                        "status": "completed",
+                        "exit_code": 0,
+                        "aggregated_output": "Finished dev"
+                    }}),
+                ),
+                event(
+                    "event_msg",
+                    "2026-01-15T00:00:02.200Z",
+                    serde_json::json!({"type": "item_completed", "item": {
+                        "type": "FileChange",
+                        "id": "exec-patch-1",
+                        "status": "completed",
+                        "stdout": "Updated",
+                        "stderr": "",
+                        "changes": {
+                            "/work/project/src/lib.rs": {
+                                "type": "update",
+                                "unified_diff": "@@ -1 +1 @@\n-old\n+new\n",
+                                "move_path": null
+                            },
+                            "/work/project/src/new.rs": {
+                                "type": "add",
+                                "content": "pub fn hi() {}\n"
+                            }
+                        }
+                    }}),
+                ),
+                event(
+                    "event_msg",
+                    "2026-01-15T00:00:02.300Z",
+                    serde_json::json!({"type": "item_completed", "item": {
+                        "type": "McpToolCall",
+                        "id": "exec-mcp-1",
+                        "server": "t3-code",
+                        "tool": "preview_open",
+                        "arguments": {"url": "https://example.com"},
+                        "status": "completed",
+                        "result": {"content": [{"type": "text", "text": "opened"}], "isError": false}
+                    }}),
+                ),
+                event(
+                    "event_msg",
+                    "2026-01-15T00:00:02.400Z",
+                    serde_json::json!({"type": "item_completed", "item": {
+                        "type": "ImageView",
+                        "id": "exec-img-1",
+                        "path": "file:///tmp/my%20shot.png"
+                    }}),
+                ),
+                event(
+                    "event_msg",
+                    "2026-01-15T00:00:02.500Z",
+                    serde_json::json!({"type": "item_completed", "item": {
+                        "type": "Extension",
+                        "kind": "image_gen.generation",
+                        "id": "exec-gen-1",
+                        "status": "completed",
+                        "revisedPrompt": "clean icon",
+                        "result": "iVBORw0KGgo=",
+                        "savedPath": "/tmp/gen.png",
+                        "failure": null
+                    }}),
+                ),
+                event(
+                    "event_msg",
+                    "2026-01-15T00:00:02.550Z",
+                    serde_json::json!({"type": "item_completed", "item": {
+                        "type": "Extension",
+                        "kind": "web.search",
+                        "id": "exec-web-1",
+                        "status": "completed",
+                        "query": "rust docs",
+                        "action": {"type": "openPage", "url": "https://doc.rust-lang.org"},
+                        "results": [{"snippet": "Rust"}]
+                    }}),
+                ),
+                item(
+                    "2026-01-15T00:00:02.600Z",
+                    serde_json::json!({
+                        "type": "custom_tool_call_output",
+                        "call_id": "exec-1",
+                        "output": "Script completed\nWall time 1.2 seconds\nOutput:\ndone"
+                    }),
+                ),
+                // Decoded MCP call with template interpolation reconciles without duplicate.
+                item(
+                    "2026-01-15T00:00:03Z",
+                    serde_json::json!({
+                        "type": "custom_tool_call",
+                        "name": "exec",
+                        "call_id": "exec-2",
+                        "input": "let h = `<p>${x}</p>`; await tools.mcp__t3_code__html_preview({html: h});"
+                    }),
+                ),
+                event(
+                    "event_msg",
+                    "2026-01-15T00:00:03.100Z",
+                    serde_json::json!({"type": "item_completed", "item": {
+                        "type": "McpToolCall",
+                        "id": "exec-mcp-2",
+                        "server": "t3-code",
+                        "tool": "html_preview",
+                        "arguments": {"html": "<p>42</p>"},
+                        "status": "completed",
+                        "result": {"ok": true}
+                    }}),
+                ),
+                item(
+                    "2026-01-15T00:00:03.200Z",
+                    serde_json::json!({
+                        "type": "custom_tool_call_output",
+                        "call_id": "exec-2",
+                        "output": "Script completed\nWall time 0.1 seconds\nOutput:\nok"
+                    }),
+                ),
+                // Pure JS exec keeps fallback "exec" tool with output.
+                item(
+                    "2026-01-15T00:00:04Z",
+                    serde_json::json!({
+                        "type": "custom_tool_call",
+                        "name": "exec",
+                        "call_id": "exec-3",
+                        "input": "text(1 + 2);"
+                    }),
+                ),
+                item(
+                    "2026-01-15T00:00:04.100Z",
+                    serde_json::json!({
+                        "type": "custom_tool_call_output",
+                        "call_id": "exec-3",
+                        "output": "Script completed\nWall time 0.0 seconds\nOutput:\n3"
+                    }),
+                ),
+            ],
+        );
+
+        let mut provider = fixed(directory.path());
+        let session =
+            provider.find(id, &mut |_| Ok(())).unwrap().session.unwrap();
+        assert_eq!(session.model, "gpt-6.3-astra");
+
+        let data = provider.read(&session, false, &mut |_| Ok(())).unwrap();
+        assert!(data.messages.iter().filter(|m| m.role == "assistant").all(
+            |m| {
+                m.agent.as_deref() == Some("codex")
+                    && m.model.as_ref().and_then(Value::as_str)
+                        == Some("gpt-6.3-astra")
+            }
+        ));
+        let tools: Vec<&crate::session::ToolPart> = data
+            .messages
+            .iter()
+            .flat_map(|m| &m.parts)
+            .filter_map(|p| match p {
+                crate::session::Part::Tool(tool) => Some(tool.as_ref()),
+                _ => None,
+            })
+            .collect();
+        let names: Vec<&str> = tools.iter().map(|t| t.tool.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "bash",
+                "patch",
+                "t3-code.preview_open",
+                "view_image",
+                "image_generation",
+                "web_search",
+                "t3_code.html_preview",
+                "exec",
+            ]
+        );
+        assert!(tools.iter().all(|t| t.state["status"] == "completed"));
+        assert_eq!(tools[0].state["arguments"]["cmd"], "cargo check");
+        assert_eq!(tools[0].state["arguments"]["workdir"], "/work/project");
+        assert_eq!(tools[1].state["arguments"]["kind"], "apply_patch");
+        assert_eq!(tools[3].state["arguments"]["path"], "/tmp/my shot.png");
+        assert_eq!(tools[4].state["arguments"]["revised_prompt"], "clean icon");
+        assert_eq!(tools[4].state["output"][0]["type"], "image");
+        assert_eq!(tools[4].state["output"][0]["mime_type"], "image/png");
+        assert_eq!(tools[5].state["arguments"]["type"], "open_page");
+        assert_eq!(tools[6].state["arguments"]["html"], "<p>42</p>");
+        assert_eq!(tools[7].state["output"][0]["text"], "3");
+    }
+
+    #[test]
+    fn async_cell_wait_background_pty_and_view_image_reconcile() {
+        let directory = tempfile::tempdir().unwrap();
+        let sessions = directory.path().join("sessions");
+        let id = "019e0000-0000-7000-8000-000000000011";
+        write(
+            &sessions.join(format!("rollout-2026-01-15T00-00-00-{id}.jsonl")),
+            &[
+                meta(id, Value::Null),
+                said("2026-01-15T00:00:01Z", "user", "Inspect and run"),
+                // Async exec launching a background PTY, then settled by wait.
+                item(
+                    "2026-01-15T00:00:02Z",
+                    serde_json::json!({
+                        "type": "custom_tool_call",
+                        "name": "exec",
+                        "call_id": "exec-bg",
+                        "input": "await tools.exec_command({cmd: 'cargo test'});"
+                    }),
+                ),
+                item(
+                    "2026-01-15T00:00:02.100Z",
+                    serde_json::json!({
+                        "type": "custom_tool_call_output",
+                        "call_id": "exec-bg",
+                        "output": "Script running with cell ID cell-1\nWall time 1.0 seconds\nOutput:\nProcess running with session ID 9001"
+                    }),
+                ),
+                item(
+                    "2026-01-15T00:00:03Z",
+                    serde_json::json!({
+                        "type": "function_call",
+                        "name": "wait",
+                        "call_id": "wait-1",
+                        "arguments": "{\"cell_id\":\"cell-1\"}"
+                    }),
+                ),
+                item(
+                    "2026-01-15T00:00:03.100Z",
+                    serde_json::json!({
+                        "type": "function_call_output",
+                        "call_id": "wait-1",
+                        "output": "Script completed\nWall time 2.0 seconds\nOutput:\n{\"session_id\":9001}"
+                    }),
+                ),
+                // An unrelated later exec must not steal the finishing background PTY 9001.
+                item(
+                    "2026-01-15T00:00:04Z",
+                    serde_json::json!({
+                        "type": "custom_tool_call",
+                        "name": "exec",
+                        "call_id": "exec-other",
+                        "input": "await tools.exec_command({cmd: 'echo other'});"
+                    }),
+                ),
+                event(
+                    "event_msg",
+                    "2026-01-15T00:00:04.100Z",
+                    serde_json::json!({"type": "item_completed", "item": {
+                        "type": "CommandExecution",
+                        "id": "late-pty-9001",
+                        "process_id": "9001",
+                        "command": ["/bin/zsh", "-lc", "cargo test"],
+                        "status": "failed",
+                        "exit_code": 1,
+                        "aggregated_output": "test failed"
+                    }}),
+                ),
+                event(
+                    "event_msg",
+                    "2026-01-15T00:00:04.200Z",
+                    serde_json::json!({"type": "item_completed", "item": {
+                        "type": "CommandExecution",
+                        "id": "other-cmd",
+                        "process_id": "9002",
+                        "command": ["/bin/zsh", "-lc", "echo other"],
+                        "status": "completed",
+                        "exit_code": 0,
+                        "aggregated_output": "other"
+                    }}),
+                ),
+                item(
+                    "2026-01-15T00:00:04.300Z",
+                    serde_json::json!({
+                        "type": "custom_tool_call_output",
+                        "call_id": "exec-other",
+                        "output": "Script completed\nWall time 0.1 seconds\nOutput:\nother"
+                    }),
+                ),
+                // Async opaque exec -> ImageView -> wait delivers input_image.
+                item(
+                    "2026-01-15T00:00:05Z",
+                    serde_json::json!({
+                        "type": "custom_tool_call",
+                        "name": "exec",
+                        "call_id": "exec-view",
+                        "input": "await load('show')();"
+                    }),
+                ),
+                item(
+                    "2026-01-15T00:00:05.100Z",
+                    serde_json::json!({
+                        "type": "custom_tool_call_output",
+                        "call_id": "exec-view",
+                        "output": "Script running with cell ID cell-2\nWall time 1.0 seconds\nOutput:\n"
+                    }),
+                ),
+                event(
+                    "event_msg",
+                    "2026-01-15T00:00:05.200Z",
+                    serde_json::json!({"type": "item_completed", "item": {
+                        "type": "ImageView",
+                        "id": "img-async",
+                        "path": "file:///tmp/screen.png"
+                    }}),
+                ),
+                item(
+                    "2026-01-15T00:00:05.300Z",
+                    serde_json::json!({
+                        "type": "function_call",
+                        "name": "wait",
+                        "call_id": "wait-2",
+                        "arguments": "{\"cell_id\":\"cell-2\"}"
+                    }),
+                ),
+                item(
+                    "2026-01-15T00:00:05.400Z",
+                    serde_json::json!({
+                        "type": "function_call_output",
+                        "call_id": "wait-2",
+                        "output": [
+                            {"type": "input_text", "text": "Script completed\nWall time 0.2 seconds\nOutput:\n"},
+                            {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="}
+                        ]
+                    }),
+                ),
+            ],
+        );
+
+        let mut provider = fixed(directory.path());
+        let data = read(&mut provider, id);
+        let tools: Vec<&crate::session::ToolPart> = data
+            .messages
+            .iter()
+            .flat_map(|m| &m.parts)
+            .filter_map(|p| match p {
+                crate::session::Part::Tool(tool) => Some(tool.as_ref()),
+                _ => None,
+            })
+            .collect();
+        let bg = tools
+            .iter()
+            .find(|t| {
+                t.tool == "bash" && t.state["arguments"]["cmd"] == "cargo test"
+            })
+            .unwrap();
+        assert_eq!(bg.state["status"], "error");
+        assert_eq!(bg.state["metadata"]["exit_code"], 1);
+        assert_eq!(bg.state["output"][0]["text"], "test failed");
+
+        let other = tools
+            .iter()
+            .find(|t| {
+                t.tool == "bash" && t.state["arguments"]["cmd"] == "echo other"
+            })
+            .unwrap();
+        assert_eq!(other.state["status"], "completed");
+        assert_eq!(other.state["output"][0]["text"], "other");
+
+        let view = tools.iter().find(|t| t.tool == "view_image").unwrap();
+        assert_eq!(view.state["status"], "completed");
+        assert_eq!(view.state["arguments"]["path"], "/tmp/screen.png");
+        assert_eq!(view.state["output"][0]["type"], "image");
+        assert_eq!(view.state["output"][0]["mime_type"], "image/png");
+    }
+
+    #[test]
+    fn mcp_namespace_error_detection_agent_message_and_user_image() {
+        let directory = tempfile::tempdir().unwrap();
+        let sessions = directory.path().join("sessions");
+        let id = "019e0000-0000-7000-8000-000000000012";
+        let child_id = "019f0000-0000-7000-8000-000000000099";
+        write(
+            &sessions.join(format!("rollout-2026-01-15T00-00-00-{id}.jsonl")),
+            &[
+                meta(id, Value::Null),
+                item(
+                    "2026-01-15T00:00:01Z",
+                    serde_json::json!({
+                        "type": "message",
+                        "role": "user",
+                        "content": [
+                            {"type": "input_text", "text": "Check this screenshot"},
+                            {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}
+                        ]
+                    }),
+                ),
+                // Direct MCP function_call with trailing `__` namespace.
+                item(
+                    "2026-01-15T00:00:02Z",
+                    serde_json::json!({
+                        "type": "function_call",
+                        "name": "search_prs",
+                        "namespace": "mcp__github__",
+                        "call_id": "mcp-1",
+                        "arguments": "{}"
+                    }),
+                ),
+                item(
+                    "2026-01-15T00:00:02.100Z",
+                    serde_json::json!({
+                        "type": "function_call_output",
+                        "call_id": "mcp-1",
+                        "output": "{\"isError\": true, \"error\": \"rate limited\"}"
+                    }),
+                ),
+                // Non-zero exit code in function_call_output.
+                item(
+                    "2026-01-15T00:00:03Z",
+                    serde_json::json!({
+                        "type": "function_call",
+                        "name": "exec_command",
+                        "call_id": "sh-fail",
+                        "arguments": "{\"cmd\": \"false\"}"
+                    }),
+                ),
+                item(
+                    "2026-01-15T00:00:03.100Z",
+                    serde_json::json!({
+                        "type": "function_call_output",
+                        "call_id": "sh-fail",
+                        "output": "Chunk ID: c1\nWall time: 0.1s\nProcess exited with code 2\nOutput:\nfailed"
+                    }),
+                ),
+                // Zero exit code with "Error:" in stdout must stay completed.
+                item(
+                    "2026-01-15T00:00:03.500Z",
+                    serde_json::json!({
+                        "type": "function_call",
+                        "name": "exec_command",
+                        "call_id": "sh-ok",
+                        "arguments": "{\"cmd\": \"echo Error: ok\"}"
+                    }),
+                ),
+                item(
+                    "2026-01-15T00:00:03.600Z",
+                    serde_json::json!({
+                        "type": "function_call_output",
+                        "call_id": "sh-ok",
+                        "output": "Chunk ID: c2\nWall time: 0.1s\nProcess exited with code 0\nOutput:\nError: ok"
+                    }),
+                ),
+                // custom_tool_call_output with metadata.exit_code != 0.
+                item(
+                    "2026-01-15T00:00:04Z",
+                    serde_json::json!({
+                        "type": "custom_tool_call",
+                        "name": "apply_patch",
+                        "call_id": "patch-fail",
+                        "input": "*** Begin Patch\n*** End Patch"
+                    }),
+                ),
+                item(
+                    "2026-01-15T00:00:04.100Z",
+                    serde_json::json!({
+                        "type": "custom_tool_call_output",
+                        "call_id": "patch-fail",
+                        "output": "{\"output\":\"context mismatch\",\"metadata\":{\"exit_code\":1}}"
+                    }),
+                ),
+                // SubAgentActivity maps path -> thread_id; plain-text agent_message gets it,
+                // encrypted-only agent_message is skipped, and distinct child final reply still merges.
+                event(
+                    "event_msg",
+                    "2026-01-15T00:00:05Z",
+                    serde_json::json!({"type": "item_completed", "item": {
+                        "type": "SubAgentActivity",
+                        "id": "sub-1",
+                        "kind": "started",
+                        "agent_thread_id": child_id,
+                        "agent_path": "/root/worker"
+                    }}),
+                ),
+                item(
+                    "2026-01-15T00:00:05.500Z",
+                    serde_json::json!({
+                        "type": "agent_message",
+                        "author": "/root/worker",
+                        "content": [{"type": "input_text", "text": "Message Type: MESSAGE\nPayload:\nProgress update"}]
+                    }),
+                ),
+                item(
+                    "2026-01-15T00:00:05.600Z",
+                    serde_json::json!({
+                        "type": "agent_message",
+                        "author": "/root/worker",
+                        "content": [
+                            {"type": "input_text", "text": "Message Type: MESSAGE\nPayload:\n"},
+                            {"type": "encrypted_content", "encrypted_content": "opaque"}
+                        ]
+                    }),
+                ),
+            ],
+        );
+        write(
+            &sessions
+                .join(format!("rollout-2026-01-15T00-00-00-{child_id}.jsonl")),
+            &[
+                meta(
+                    child_id,
+                    serde_json::json!({"thread_source": "subagent", "parent_thread_id": id, "agent_nickname": "worker"}),
+                ),
+                item(
+                    "2026-01-15T00:00:06Z",
+                    serde_json::json!({
+                        "type": "message",
+                        "role": "assistant",
+                        "phase": "final_answer",
+                        "content": [{"type": "output_text", "text": "Child final answer"}]
+                    }),
+                ),
+            ],
+        );
+
+        let mut provider = fixed(directory.path());
+        let data = read(&mut provider, id);
+        // User image preserved alongside text.
+        assert_eq!(data.messages[0].role, "user");
+        assert!(matches!(
+            &data.messages[0].parts[1],
+            crate::session::Part::Image(img)
+                if img.mime_type.as_deref() == Some("image/png") && img.data == "AAAA"
+        ));
+
+        let tools: HashMap<&str, &crate::session::ToolPart> = data
+            .messages
+            .iter()
+            .flat_map(|m| &m.parts)
+            .filter_map(|p| match p {
+                crate::session::Part::Tool(tool) => {
+                    Some((tool.call_id.as_str(), tool.as_ref()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tools["mcp-1"].tool, "github.search_prs");
+        assert_eq!(tools["mcp-1"].state["status"], "error");
+        assert_eq!(tools["sh-fail"].state["status"], "error");
+        assert_eq!(tools["sh-ok"].state["status"], "completed");
+        assert_eq!(tools["patch-fail"].state["status"], "error");
+
+        let subagent_texts: Vec<(&str, Option<&str>, Option<&str>)> = data
+            .messages
+            .iter()
+            .filter(|m| m.subagent_id.is_some())
+            .filter_map(|m| {
+                Some((
+                    m.parts[0].content()?,
+                    m.subagent_id.as_deref(),
+                    m.nickname.as_deref(),
+                ))
+            })
+            .collect();
+        assert_eq!(
+            subagent_texts,
+            [
+                ("Progress update", Some(child_id), Some("worker")),
+                ("Child final answer", Some(child_id), Some("worker")),
+            ]
+        );
+    }
+
+    #[test]
+    fn forked_session_skips_replayed_parent_title_when_it_has_own_prompt() {
+        let directory = tempfile::tempdir().unwrap();
+        let sessions = directory.path().join("sessions");
+        let parent = "019e0000-0000-7000-8000-000000000020";
+        let fork_with_prompt = "019f0000-0000-7000-8000-000000000021";
+        let fork_replay_only = "019f0000-0000-7000-8000-000000000022";
+        let fork_large = "019f0000-0000-7000-8000-000000000023";
+
+        let parent_turn = event(
+            "turn_context",
+            "2026-01-15T00:00:01Z",
+            serde_json::json!({"turn_id": "019e0000-0001-7000-8000-000000000001"}),
+        );
+        let child_turn = event(
+            "turn_context",
+            "2026-01-15T00:00:05Z",
+            serde_json::json!({"turn_id": "019f0000-0001-7000-8000-000000000001"}),
+        );
+
+        let mut records = vec![
+            meta(
+                fork_with_prompt,
+                serde_json::json!({
+                    "forked_from_id": parent,
+                    "subagent_history_start_ordinal": 25
+                }),
+            ),
+            parent_turn.clone(),
+            said("2026-01-15T00:00:02Z", "user", "Parent prompt"),
+        ];
+        for i in 0..24 {
+            records.push(said(
+                "2026-01-15T00:00:03Z",
+                "assistant",
+                &format!("Replayed line {i}"),
+            ));
+        }
+        records.push(child_turn.clone());
+        records.push(said("2026-01-15T00:00:06Z", "user", "Fork own prompt"));
+        write(
+            &sessions.join(format!(
+                "rollout-2026-01-15T00-00-00-{fork_with_prompt}.jsonl"
+            )),
+            &records,
+        );
+
+        write(
+            &sessions.join(format!(
+                "rollout-2026-01-15T00-00-00-{fork_replay_only}.jsonl"
+            )),
+            &[
+                meta(
+                    fork_replay_only,
+                    serde_json::json!({"forked_from_id": parent}),
+                ),
+                parent_turn.clone(),
+                said("2026-01-15T00:00:02Z", "user", "Fallback parent prompt"),
+            ],
+        );
+
+        // Large (> 256 KiB) forked rollout with own plain-text agent_message prompt.
+        let mut large = vec![
+            meta(fork_large, serde_json::json!({"forked_from_id": parent})),
+            parent_turn,
+            said(
+                "2026-01-15T00:00:02Z",
+                "user",
+                "Parent prompt in large file",
+            ),
+        ];
+        let padding = "x".repeat(8192);
+        for _ in 0..40 {
+            large.push(said("2026-01-15T00:00:03Z", "assistant", &padding));
+        }
+        large.push(child_turn);
+        large.push(item(
+            "2026-01-15T00:00:06Z",
+            serde_json::json!({
+                "type": "agent_message",
+                "author": "/root",
+                "content": [{"type": "input_text", "text": "Message Type: NEW_TASK\nPayload:\nLarge fork own task"}]
+            }),
+        ));
+        write(
+            &sessions.join(format!(
+                "rollout-2026-01-15T00-00-00-{fork_large}.jsonl"
+            )),
+            &large,
+        );
+
+        let mut provider = fixed(directory.path());
+        let s1 = provider
+            .find(fork_with_prompt, &mut |_| Ok(()))
+            .unwrap()
+            .session
+            .unwrap();
+        assert_eq!(s1.title, "Fork own prompt");
+
+        let s2 = provider
+            .find(fork_replay_only, &mut |_| Ok(()))
+            .unwrap()
+            .session
+            .unwrap();
+        assert_eq!(s2.title, "Fallback parent prompt");
+
+        let s3 = provider
+            .find(fork_large, &mut |_| Ok(()))
+            .unwrap()
+            .session
+            .unwrap();
+        assert_eq!(s3.title, "Large fork own task");
     }
 }

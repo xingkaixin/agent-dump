@@ -11,14 +11,14 @@ pub struct Call {
     pub args: Value,
 }
 
-/// Splits `mcp__server__tool` into the tool and its namespace.
+/// Splits `mcp__server__tool` into `(tool, "mcp__server")`.
 pub fn split_tool_name(name: &str) -> (&str, &str) {
     if name.starts_with("mcp__")
         && let Some(separator) = name.rfind("__")
-        && separator > 0
+        && separator > 4
         && separator + 2 < name.len()
     {
-        return (&name[separator + 2..], &name[..separator + 2]);
+        return (&name[separator + 2..], &name[..separator]);
     }
     (name, "")
 }
@@ -46,6 +46,29 @@ fn item_text(item: &Value) -> Option<&str> {
     item.as_str().or_else(|| item["text"].as_str())
 }
 
+pub fn running_cell_id(value: &Value) -> Option<String> {
+    let first = match value {
+        Value::String(text) => text.as_str(),
+        Value::Array(items) => items.iter().find_map(item_text)?,
+        _ => return None,
+    };
+    let rest = first.strip_prefix("Script running with cell ID ")?;
+    let id = rest.split_whitespace().next()?.trim();
+    (!id.is_empty()).then(|| id.to_owned())
+}
+
+pub fn image_part(url: &str, time: i64) -> Part {
+    let (mime_type, data) = url
+        .strip_prefix("data:")
+        .and_then(|url| url.split_once(";base64,"))
+        .map_or((None, url), |(mime, data)| (Some(mime.into()), data));
+    Part::Image(ImagePart {
+        mime_type,
+        data: data.into(),
+        time_created: time,
+    })
+}
+
 /// Tool output blocks and the status they report.
 pub fn output(value: &Value, time: i64) -> (Vec<Part>, &'static str) {
     static ENVELOPE: LazyLock<Regex> = LazyLock::new(|| {
@@ -60,13 +83,14 @@ pub fn output(value: &Value, time: i64) -> (Vec<Part>, &'static str) {
         _ => std::slice::from_ref(value),
     };
     let first = items.iter().find_map(item_text).unwrap_or("");
-    let status = if first.starts_with("Script failed\n") {
-        "error"
-    } else if first.starts_with("Script running with cell ID ") {
-        "running"
-    } else {
-        "completed"
-    };
+    let status =
+        if first.starts_with("Script failed\n") || first == "Script failed" {
+            "error"
+        } else if first.starts_with("Script running with cell ID ") {
+            "running"
+        } else {
+            "completed"
+        };
     let text: String = items.iter().filter_map(item_text).collect();
     let text = ENVELOPE.replace(&text, "");
     let mut parts = Vec::new();
@@ -80,15 +104,7 @@ pub fn output(value: &Value, time: i64) -> (Vec<Part>, &'static str) {
         if item["type"] == "input_image"
             && let Some(url) = item["image_url"].as_str()
         {
-            let (mime_type, data) = url
-                .strip_prefix("data:")
-                .and_then(|url| url.split_once(";base64,"))
-                .map_or((None, url), |(mime, data)| (Some(mime.into()), data));
-            parts.push(Part::Image(ImagePart {
-                mime_type,
-                data: data.into(),
-                time_created: time,
-            }));
+            parts.push(image_part(url, time));
             continue;
         }
         let text = match item {
@@ -115,10 +131,15 @@ pub fn decode(input: &Value) -> Vec<Call> {
     else {
         return Vec::new();
     };
+    let code_mask = code_byte_mask(input);
     let mut scope = HashMap::new();
     let mut pos = 0;
     while let Some(capture) = ASSIGN.captures_at(input, pos) {
-        pos = capture.get(0).unwrap().end();
+        let matched = capture.get(0).unwrap();
+        pos = matched.end();
+        if !code_mask[matched.start()] {
+            continue;
+        }
         let mut reader = Reader::new(input, pos, &scope);
         let value = reader.value(0);
         let end = reader.pos;
@@ -132,7 +153,11 @@ pub fn decode(input: &Value) -> Vec<Call> {
     let mut calls = Vec::new();
     pos = 0;
     while let Some(capture) = CALL.captures_at(input, pos) {
-        pos = capture.get(0).unwrap().end();
+        let matched = capture.get(0).unwrap();
+        pos = matched.end();
+        if !code_mask[matched.start()] {
+            continue;
+        }
         let mut reader = Reader::new(input, pos, &scope);
         if let Some(args) = reader.value(0) {
             calls.push(Call {
@@ -146,6 +171,105 @@ pub fn decode(input: &Value) -> Vec<Call> {
         }
     }
     calls
+}
+
+// Marks bytes outside JS comments and string/template text so helper strings
+// like `store("cmd", "...tools.exec_command(...)...")` are not decoded as calls.
+fn code_byte_mask(src: &str) -> Vec<bool> {
+    let bytes = src.as_bytes();
+    let mut mask = vec![false; bytes.len()];
+    let mut i = 0;
+    let mut template_expr_depths: Vec<usize> = Vec::new();
+    let mut brace_depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < bytes.len()
+                    && !(bytes[i] == b'*' && bytes[i + 1] == b'/')
+                {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            quote @ (b'\'' | b'"') => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                        continue;
+                    }
+                    let done = bytes[i] == quote;
+                    i += 1;
+                    if done {
+                        break;
+                    }
+                }
+            }
+            b'`' => {
+                i = scan_template_literal(
+                    bytes,
+                    i + 1,
+                    &mut template_expr_depths,
+                    brace_depth,
+                );
+            }
+            b'{' => {
+                mask[i] = true;
+                brace_depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                mask[i] = true;
+                if template_expr_depths.last().copied() == Some(brace_depth) {
+                    template_expr_depths.pop();
+                    i = scan_template_literal(
+                        bytes,
+                        i + 1,
+                        &mut template_expr_depths,
+                        brace_depth,
+                    );
+                } else {
+                    brace_depth = brace_depth.saturating_sub(1);
+                    i += 1;
+                }
+            }
+            _ => {
+                mask[i] = true;
+                i += 1;
+            }
+        }
+    }
+    mask
+}
+
+fn scan_template_literal(
+    bytes: &[u8],
+    mut i: usize,
+    template_expr_depths: &mut Vec<usize>,
+    brace_depth: usize,
+) -> usize {
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[i] == b'`' {
+            return i + 1;
+        }
+        if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'{') {
+            template_expr_depths.push(brace_depth);
+            return i + 2;
+        }
+        i += 1;
+    }
+    i
 }
 
 enum Literal {
