@@ -1037,12 +1037,15 @@ impl SearchIndex {
             }
             let start_len = pending.len();
             for session in group.sessions {
-                let signature = SessionSignal::new_with_cache(
+                let mut signature = SessionSignal::new_with_cache(
                     group.provider,
                     session,
                     &mut stat_cache,
                 )
                 .signature();
+                if group.info.name == "antigravity-cli" {
+                    signature.push_str("|v2");
+                }
                 if indexed
                     .get(&session.id)
                     .is_none_or(|(old_sig, _)| *old_sig != signature)

@@ -427,9 +427,11 @@ fn read_summaries(
                     })
                     .map(workspace_paths)
                     .unwrap_or_default(),
+                // Go's zero time ("0001-01-01 ...") parses to a negative Unix timestamp.
                 time: modified
                     .and_then(|time| time.replacen(' ', "T", 1).parse().ok())
-                    .map(Timestamp::as_millisecond),
+                    .map(Timestamp::as_millisecond)
+                    .filter(|&ms| ms > 0),
                 parent: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
                 agent_name: row
                     .get::<_, Option<String>>(5)?
@@ -645,6 +647,7 @@ fn session(path: &Path, ctx: &StoreContext) -> crate::Result<Option<Session>> {
         summary.and_then(|summary| summary.title.as_deref()),
         agent_name,
         meta.prompt.as_deref(),
+        meta.notification_prompt.as_deref(),
     ]
     .into_iter()
     .flatten()
