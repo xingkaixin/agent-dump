@@ -7,7 +7,7 @@ use crate::session::{
     parse_timestamp,
 };
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 pub struct Decoder {
@@ -83,12 +83,38 @@ fn user_parts(content: &Value, timestamp: i64) -> Vec<Part> {
     }
 }
 
+fn valid_model(source: &Value) -> Option<&Value> {
+    let model = source.get("model")?;
+    if !truthy(model) {
+        return None;
+    }
+    if model.as_str().is_some_and(super::is_synthetic_model) {
+        return None;
+    }
+    Some(model)
+}
+
 fn apply_model(message: &mut Message, source: &Value) {
-    if truthy(&source["model"])
+    if let Some(model) = valid_model(source)
         && message.model.as_ref().is_none_or(|value| !truthy(value))
     {
-        message.model = Some(source["model"].clone());
+        message.model = Some(model.clone());
     }
+}
+
+fn has_positive_usage(usage: &Map<String, Value>) -> bool {
+    usage.values().any(super::has_positive_usage_value)
+}
+
+fn has_visible_assistant_content(content: &Value) -> bool {
+    content.as_array().into_iter().flatten().any(|item| {
+        match text(&item["type"]) {
+            "text" => !clean(&field(item, "text")).is_empty(),
+            "thinking" => !clean(&field(item, "thinking")).is_empty(),
+            "tool_use" => true,
+            _ => false,
+        }
+    })
 }
 
 impl Decoder {
@@ -153,7 +179,17 @@ impl Decoder {
             .filter(|key| !key.is_empty())
             .unwrap_or_else(|| text(&record["uuid"]).trim())
             .to_owned();
+        let synthetic = source["model"]
+            .as_str()
+            .is_some_and(super::is_synthetic_model);
         let usage = source["usage"].as_object().filter(|_| !key.is_empty());
+        let positive_usage = usage.is_some_and(has_positive_usage);
+        if synthetic
+            && !positive_usage
+            && !has_visible_assistant_content(&source["content"])
+        {
+            return;
+        }
         let mut usage_index =
             usage.and_then(|_| self.requests.get(&key).copied());
         if usage.is_some() && usage_index.is_none() {
@@ -202,7 +238,7 @@ impl Decoder {
                         .clone(),
                         time_created: timestamp,
                         nickname: None,
-                        subagent_id: None,
+                        subagent_id: self.children.get(&call_id).cloned(),
                     }));
                     (part, call_id)
                 }
@@ -214,9 +250,6 @@ impl Decoder {
                 let message = &mut self.messages[index];
                 self.pending
                     .insert(call_id.clone(), (index, message.parts.len() - 1));
-                if let Some(child) = self.children.get(&call_id) {
-                    message.subagent_id = Some(child.clone());
-                }
                 calls.push(call_id);
             }
         }
@@ -235,8 +268,8 @@ impl Decoder {
             self.requests.insert(key, index);
             let message = &mut self.messages[index];
             message.tokens.clone_from(usage);
-            if truthy(&source["model"]) {
-                message.model = Some(source["model"].clone());
+            if let Some(model) = valid_model(source) {
+                message.model = Some(model.clone());
             }
         }
     }
@@ -384,6 +417,22 @@ impl Decoder {
     }
 
     pub fn finish(mut self) -> Vec<Message> {
+        for message in &mut self.messages {
+            if message.role != "assistant" {
+                continue;
+            }
+            let children: HashSet<&str> = message
+                .parts
+                .iter()
+                .filter_map(|part| match part {
+                    Part::Tool(tool) => tool.subagent_id.as_deref(),
+                    _ => None,
+                })
+                .collect();
+            message.subagent_id = (children.len() == 1)
+                .then(|| children.into_iter().next().map(str::to_owned))
+                .flatten();
+        }
         clean_messages(&mut self.messages);
         self.messages
     }
