@@ -9,11 +9,76 @@ use rusqlite::{Connection, ToSql, types::ValueRef};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 
+struct SessionPartRow {
+    kind: Option<String>,
+    call_id: Option<String>,
+    time_created: Option<i64>,
+    data: Value,
+}
+
+fn load_session_parts(
+    connection: &Connection,
+    session_id: &str,
+) -> crate::Result<HashMap<String, Vec<SessionPartRow>>> {
+    if !crate::providers::sqlite::connection::has_table(
+        connection,
+        "session_part",
+    )? {
+        return Ok(HashMap::new());
+    }
+    let mut stmt = connection.prepare(
+        "SELECT message_id, type, call_id, time_created, data \
+         FROM session_part \
+         WHERE session_id = ? \
+         ORDER BY message_id ASC, ordinal ASC, rowid ASC",
+    )?;
+    let mut rows = stmt.query([session_id])?;
+    let mut parts: HashMap<String, Vec<SessionPartRow>> = HashMap::new();
+    while let Some(r) = rows.next()? {
+        let message_id = match r.get_ref(0)? {
+            ValueRef::Text(b) => std::str::from_utf8(b)?.to_owned(),
+            other => string(&value_from_ref(other)?),
+        };
+        let kind = match r.get_ref(1)? {
+            ValueRef::Text(b) => {
+                let s = std::str::from_utf8(b)?;
+                (!s.is_empty()).then(|| s.to_owned())
+            }
+            _ => None,
+        };
+        let call_id = match r.get_ref(2)? {
+            ValueRef::Text(b) => {
+                let s = std::str::from_utf8(b)?;
+                (!s.is_empty()).then(|| s.to_owned())
+            }
+            _ => None,
+        };
+        let time_created = match r.get_ref(3)? {
+            ValueRef::Null => None,
+            ValueRef::Integer(v) => Some(v),
+            other => Some(integer(&value_from_ref(other)?)),
+        };
+        let data = json_from_ref(r.get_ref(4)?).map_err(|error| {
+            crate::providers::error::ProviderError::invalid(format!(
+                "Invalid OpenCode V2 part {message_id}: {error}"
+            ))
+        })?;
+        parts.entry(message_id).or_default().push(SessionPartRow {
+            kind,
+            call_id,
+            time_created,
+            data,
+        });
+    }
+    Ok(parts)
+}
+
 pub fn read(
     connection: &Connection,
     session: &Session,
     row: &Value,
 ) -> crate::Result<SessionData> {
+    let mut parts_by_message = load_session_parts(connection, &session.id)?;
     let mut stmt = connection.prepare(
         "SELECT id, type, seq, time_created, data FROM session_message \
          WHERE session_id = ? ORDER BY seq ASC",
@@ -21,7 +86,7 @@ pub fn read(
     let mut rows = stmt.query([&session.id])?;
     let mut messages = Vec::new();
     while let Some(r) = rows.next()? {
-        if let Some(msg) = decode_sqlite_row(r)? {
+        if let Some(msg) = decode_sqlite_row(r, &mut parts_by_message)? {
             messages.push(msg);
         }
     }
@@ -95,7 +160,10 @@ fn json_from_ref(value: ValueRef<'_>) -> crate::Result<Value> {
     }
 }
 
-fn decode_sqlite_row(r: &rusqlite::Row<'_>) -> crate::Result<Option<Message>> {
+fn decode_sqlite_row(
+    r: &rusqlite::Row<'_>,
+    parts_by_message: &mut HashMap<String, Vec<SessionPartRow>>,
+) -> crate::Result<Option<Message>> {
     let id_val = value_from_ref(r.get_ref(0)?)?;
     let id_str = string(&id_val);
     let kind_val = value_from_ref(r.get_ref(1)?)?;
@@ -106,15 +174,22 @@ fn decode_sqlite_row(r: &rusqlite::Row<'_>) -> crate::Result<Option<Message>> {
             "Invalid OpenCode V2 message {id_str}: {error}"
         ))
     })?;
-    message_from_parts(id_str, kind_val, seq_val, &time_val, data).map_err(
-        |error| {
-            crate::providers::error::ProviderError::invalid(format!(
-                "Invalid OpenCode V2 message {}: {error}",
-                string(&id_val)
-            ))
-            .into()
-        },
+    let session_parts = parts_by_message.remove(&id_str);
+    message_from_parts(
+        id_str,
+        kind_val,
+        seq_val,
+        &time_val,
+        data,
+        session_parts.as_deref().unwrap_or(&[]),
     )
+    .map_err(|error| {
+        crate::providers::error::ProviderError::invalid(format!(
+            "Invalid OpenCode V2 message {}: {error}",
+            string(&id_val)
+        ))
+        .into()
+    })
 }
 
 enum FastFact {
@@ -527,15 +602,19 @@ impl<'de> serde::de::DeserializeSeed<'de> for OptStrSeed {
     }
 }
 
-struct AssistantContentItemSeed;
-impl<'de> serde::de::DeserializeSeed<'de> for AssistantContentItemSeed {
+struct AssistantContentItemSeed<'a> {
+    default_kind: Option<&'a str>,
+}
+impl<'de> serde::de::DeserializeSeed<'de> for AssistantContentItemSeed<'_> {
     type Value = bool;
     fn deserialize<D: serde::Deserializer<'de>>(
         self,
         deserializer: D,
     ) -> Result<bool, D::Error> {
-        struct V;
-        impl<'de> serde::de::Visitor<'de> for V {
+        struct V<'a> {
+            default_kind: Option<&'a str>,
+        }
+        impl<'de> serde::de::Visitor<'de> for V<'_> {
             type Value = bool;
             fn expecting(
                 &self,
@@ -572,7 +651,7 @@ impl<'de> serde::de::DeserializeSeed<'de> for AssistantContentItemSeed {
                         }
                     }
                 }
-                Ok(match kind.as_deref() {
+                Ok(match kind.as_deref().or(self.default_kind) {
                     Some("text" | "reasoning") => text_non_empty,
                     Some("tool") if name_non_empty => true,
                     _ => true,
@@ -607,20 +686,29 @@ impl<'de> serde::de::DeserializeSeed<'de> for AssistantContentItemSeed {
                 Ok(true)
             }
         }
-        deserializer.deserialize_any(V)
+        deserializer.deserialize_any(V {
+            default_kind: self.default_kind,
+        })
     }
+}
+
+enum ContentState {
+    Missing,
+    Null,
+    Invalid,
+    Array { visible: bool },
 }
 
 struct AssistantContentSeed;
 impl<'de> serde::de::DeserializeSeed<'de> for AssistantContentSeed {
-    type Value = Option<bool>;
+    type Value = ContentState;
     fn deserialize<D: serde::Deserializer<'de>>(
         self,
         deserializer: D,
-    ) -> Result<Option<bool>, D::Error> {
+    ) -> Result<ContentState, D::Error> {
         struct V;
         impl<'de> serde::de::Visitor<'de> for V {
-            type Value = Option<bool>;
+            type Value = ContentState;
             fn expecting(
                 &self,
                 f: &mut std::fmt::Formatter<'_>,
@@ -630,46 +718,48 @@ impl<'de> serde::de::DeserializeSeed<'de> for AssistantContentSeed {
             fn visit_seq<A: serde::de::SeqAccess<'de>>(
                 self,
                 mut seq: A,
-            ) -> Result<Option<bool>, A::Error> {
+            ) -> Result<ContentState, A::Error> {
                 let mut visible = false;
                 while let Some(item) =
-                    seq.next_element_seed(AssistantContentItemSeed)?
+                    seq.next_element_seed(AssistantContentItemSeed {
+                        default_kind: None,
+                    })?
                 {
                     visible |= item;
                 }
-                Ok(Some(visible))
+                Ok(ContentState::Array { visible })
             }
-            fn visit_bool<E>(self, _: bool) -> Result<Option<bool>, E> {
-                Ok(None)
+            fn visit_bool<E>(self, _: bool) -> Result<ContentState, E> {
+                Ok(ContentState::Invalid)
             }
-            fn visit_i64<E>(self, _: i64) -> Result<Option<bool>, E> {
-                Ok(None)
+            fn visit_i64<E>(self, _: i64) -> Result<ContentState, E> {
+                Ok(ContentState::Invalid)
             }
-            fn visit_u64<E>(self, _: u64) -> Result<Option<bool>, E> {
-                Ok(None)
+            fn visit_u64<E>(self, _: u64) -> Result<ContentState, E> {
+                Ok(ContentState::Invalid)
             }
-            fn visit_f64<E>(self, _: f64) -> Result<Option<bool>, E> {
-                Ok(None)
+            fn visit_f64<E>(self, _: f64) -> Result<ContentState, E> {
+                Ok(ContentState::Invalid)
             }
-            fn visit_str<E>(self, _: &str) -> Result<Option<bool>, E> {
-                Ok(None)
+            fn visit_str<E>(self, _: &str) -> Result<ContentState, E> {
+                Ok(ContentState::Invalid)
             }
-            fn visit_unit<E>(self) -> Result<Option<bool>, E> {
-                Ok(None)
+            fn visit_unit<E>(self) -> Result<ContentState, E> {
+                Ok(ContentState::Null)
             }
-            fn visit_none<E>(self) -> Result<Option<bool>, E> {
-                Ok(None)
+            fn visit_none<E>(self) -> Result<ContentState, E> {
+                Ok(ContentState::Null)
             }
             fn visit_map<A: serde::de::MapAccess<'de>>(
                 self,
                 mut map: A,
-            ) -> Result<Option<bool>, A::Error> {
+            ) -> Result<ContentState, A::Error> {
                 while map
                     .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>(
                     )?
                     .is_some()
                 {}
-                Ok(None)
+                Ok(ContentState::Invalid)
             }
         }
         deserializer.deserialize_any(V)
@@ -679,6 +769,7 @@ impl<'de> serde::de::DeserializeSeed<'de> for AssistantContentSeed {
 struct RowFactVisitor<'k> {
     kind: &'k str,
     want_title: bool,
+    has_session_parts: bool,
 }
 
 impl<'de> serde::de::Visitor<'de> for RowFactVisitor<'_> {
@@ -693,7 +784,7 @@ impl<'de> serde::de::Visitor<'de> for RowFactVisitor<'_> {
         let mut used = false;
         let mut has_error = false;
         let mut has_visible_part = false;
-        let mut content_seen: Option<bool> = None;
+        let mut content_seen = ContentState::Missing;
         let mut user_title: Option<String> = None;
         let mut need_fallback = false;
         while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
@@ -736,23 +827,115 @@ impl<'de> serde::de::Visitor<'de> for RowFactVisitor<'_> {
                     Ok(FastFact::Skip)
                 }
             }
-            "assistant" => match content_seen {
-                // Missing/non-array content is a corrupt message that still counts.
-                None => Ok(FastFact::Count { title: None }),
-                Some(visible) => {
-                    if used || visible || has_error {
-                        Ok(FastFact::Count { title: None })
-                    } else {
-                        Ok(FastFact::Skip)
+            "assistant" => {
+                if self.has_session_parts {
+                    match content_seen {
+                        ContentState::Invalid => {
+                            Ok(FastFact::Count { title: None })
+                        }
+                        ContentState::Missing
+                        | ContentState::Null
+                        | ContentState::Array { .. } => {
+                            if used || has_error {
+                                Ok(FastFact::Count { title: None })
+                            } else {
+                                Ok(FastFact::Skip)
+                            }
+                        }
+                    }
+                } else {
+                    match content_seen {
+                        // Missing/non-array content is a corrupt message that still counts.
+                        ContentState::Missing
+                        | ContentState::Null
+                        | ContentState::Invalid => {
+                            Ok(FastFact::Count { title: None })
+                        }
+                        ContentState::Array { visible } => {
+                            if used || visible || has_error {
+                                Ok(FastFact::Count { title: None })
+                            } else {
+                                Ok(FastFact::Skip)
+                            }
+                        }
                     }
                 }
-            },
+            }
             _ => Ok(FastFact::Count { title: None }),
         }
     }
 }
 
-fn fast_v2_fact(kind: &str, bytes: &[u8], want_title: bool) -> FastFact {
+fn fast_session_part_visible(default_kind: Option<&str>, bytes: &[u8]) -> bool {
+    let Ok(text_str) = std::str::from_utf8(bytes) else {
+        return true;
+    };
+    let mut de = serde_json::Deserializer::from_str(text_str);
+    match serde::de::DeserializeSeed::deserialize(
+        AssistantContentItemSeed { default_kind },
+        &mut de,
+    ) {
+        Ok(visible) if de.end().is_ok() => visible,
+        _ => true,
+    }
+}
+
+fn load_part_visibility(
+    connection: &Connection,
+    sessions: &str,
+    parameters: &[&dyn ToSql],
+) -> crate::Result<HashMap<String, bool>> {
+    if !crate::providers::sqlite::connection::has_table(
+        connection,
+        "session_part",
+    )? {
+        return Ok(HashMap::new());
+    }
+    let sql = format!(
+        "SELECT message_id, type, data \
+         FROM session_part WHERE session_id IN ({sessions})"
+    );
+    let mut statement = connection.prepare(&sql)?;
+    let mut rows = statement.query(parameters)?;
+    let mut visibility: HashMap<String, bool> = HashMap::new();
+    while let Some(r) = rows.next()? {
+        let message_id = match r.get_ref(0)? {
+            ValueRef::Text(b) => {
+                std::borrow::Cow::Borrowed(std::str::from_utf8(b)?)
+            }
+            other => std::borrow::Cow::Owned(string(&value_from_ref(other)?)),
+        };
+        if visibility.get(message_id.as_ref()).copied() == Some(true) {
+            continue;
+        }
+        let default_kind = match r.get_ref(1)? {
+            ValueRef::Text(b) => {
+                std::str::from_utf8(b).ok().filter(|s| !s.is_empty())
+            }
+            _ => None,
+        };
+        let visible = match r.get_ref(2)? {
+            ValueRef::Text(bytes) | ValueRef::Blob(bytes) => {
+                fast_session_part_visible(default_kind, bytes)
+            }
+            _ => true,
+        };
+        match visibility.get_mut(message_id.as_ref()) {
+            Some(entry) => *entry |= visible,
+            None => {
+                visibility.insert(message_id.into_owned(), visible);
+            }
+        }
+    }
+    Ok(visibility)
+}
+
+fn fast_v2_fact(
+    kind: &str,
+    bytes: &[u8],
+    want_title: bool,
+    has_session_parts: bool,
+) -> FastFact {
     if kind == "idle" {
         return FastFact::Skip;
     }
@@ -766,7 +949,11 @@ fn fast_v2_fact(kind: &str, bytes: &[u8], want_title: bool) -> FastFact {
     let mut de = serde_json::Deserializer::from_str(trimmed);
     match serde::Deserializer::deserialize_map(
         &mut de,
-        RowFactVisitor { kind, want_title },
+        RowFactVisitor {
+            kind,
+            want_title,
+            has_session_parts,
+        },
     ) {
         Ok(fact) if de.end().is_ok() => fact,
         _ => FastFact::Fallback,
@@ -779,6 +966,8 @@ pub fn facts(
     parameters: &[&dyn ToSql],
     needs_title: Option<&HashSet<String>>,
 ) -> crate::Result<HashMap<String, Facts>> {
+    let part_visibility =
+        load_part_visibility(connection, sessions, parameters)?;
     let mut facts: HashMap<String, (Facts, i64)> = HashMap::new();
     let sql = format!(
         "SELECT id, session_id, type, seq, time_created, data \
@@ -813,14 +1002,37 @@ pub fn facts(
             ValueRef::Integer(v) => v,
             other => integer(&value_from_ref(other)?),
         };
+        let assistant_parts =
+            if kind == "assistant" && !part_visibility.is_empty() {
+                let id = match r.get_ref(0)? {
+                    ValueRef::Text(b) => {
+                        std::borrow::Cow::Borrowed(std::str::from_utf8(b)?)
+                    }
+                    other => {
+                        std::borrow::Cow::Owned(string(&value_from_ref(other)?))
+                    }
+                };
+                part_visibility.get(id.as_ref()).copied()
+            } else {
+                None
+            };
         let want_title = kind == "user"
             && needs_title.is_none_or(|set| set.contains(session_id))
             && facts
                 .get(session_id)
                 .is_none_or(|(f, first)| f.title.is_none() || seq < *first);
-        let fast = match r.get_ref(5)? {
-            ValueRef::Text(bytes) => fast_v2_fact(kind, bytes, want_title),
-            _ => FastFact::Fallback,
+        let fast = if assistant_parts == Some(true) {
+            FastFact::Count { title: None }
+        } else {
+            match r.get_ref(5)? {
+                ValueRef::Text(bytes) | ValueRef::Blob(bytes) => fast_v2_fact(
+                    kind,
+                    bytes,
+                    want_title,
+                    assistant_parts.is_some(),
+                ),
+                _ => FastFact::Fallback,
+            }
         };
         match fast {
             FastFact::Skip => {}
@@ -852,6 +1064,7 @@ pub fn facts(
                         seq_val,
                         &time_val,
                         data,
+                        &[],
                     )
                 }) {
                     Ok(None) => continue,
@@ -893,6 +1106,7 @@ fn message(row: &Value) -> crate::Result<Option<Message>> {
         row["seq"].clone(),
         &row["time_created"],
         data,
+        &[],
     )
 }
 
@@ -902,6 +1116,7 @@ fn message_from_parts(
     seq_val: Value,
     time_val: &Value,
     mut data: Value,
+    session_parts: &[SessionPartRow],
 ) -> crate::Result<Option<Message>> {
     let Some(mut obj) = data.as_object_mut().map(std::mem::take) else {
         return Err("message data must be an object".into());
@@ -983,12 +1198,28 @@ fn message_from_parts(
             }
         }
         "assistant" => {
-            let data_content = obj.remove("content").unwrap_or(Value::Null);
-            let content =
-                data_content.as_array().ok_or("content must be an array")?;
-            parts.extend(
-                content.iter().map(|item| content_part(item, timestamp)),
-            );
+            let data_content = obj.remove("content");
+            if session_parts.is_empty() {
+                let content = data_content
+                    .as_ref()
+                    .and_then(Value::as_array)
+                    .ok_or("content must be an array")?;
+                parts.extend(
+                    content.iter().map(|item| content_part(item, timestamp)),
+                );
+            } else {
+                if let Some(ref value) = data_content
+                    && !value.is_null()
+                    && !value.is_array()
+                {
+                    return Err("content must be an array".into());
+                }
+                parts.extend(
+                    session_parts
+                        .iter()
+                        .map(|part| session_part_to_part(part, timestamp)),
+                );
+            }
             let children: HashSet<_> = parts
                 .iter()
                 .filter_map(|part| match part {
@@ -1071,14 +1302,43 @@ fn message_from_parts(
 }
 
 fn content_part(content: &Value, timestamp: i64) -> Part {
-    match content["type"].as_str() {
+    part_from_value(content, None, None, timestamp)
+}
+
+fn session_part_to_part(part: &SessionPartRow, timestamp: i64) -> Part {
+    let part_time = part
+        .data
+        .get("time")
+        .and_then(|time| time.get("created"))
+        .filter(|value| !value.is_null())
+        .map(integer)
+        .or(part.time_created)
+        .unwrap_or(timestamp);
+    part_from_value(
+        &part.data,
+        part.kind.as_deref(),
+        part.call_id.as_deref(),
+        part_time,
+    )
+}
+
+fn part_from_value(
+    content: &Value,
+    default_kind: Option<&str>,
+    default_call_id: Option<&str>,
+    timestamp: i64,
+) -> Part {
+    let kind = content.as_object().and_then(|obj| {
+        obj.get("type").and_then(Value::as_str).or(default_kind)
+    });
+    match kind {
         Some("text") => Part::text(text(&content["text"]).into(), timestamp),
         Some("reasoning") => Part::Reasoning(TextPart {
             text: text(&content["text"]).into(),
             time_created: timestamp,
         }),
         Some("tool") if !text(&content["name"]).is_empty() => {
-            tool(content, timestamp)
+            tool(content, default_call_id, timestamp)
         }
         _ => Part::text(
             format!("[Unknown content] {}", describe(content)),
@@ -1087,7 +1347,11 @@ fn content_part(content: &Value, timestamp: i64) -> Part {
     }
 }
 
-fn tool(content: &Value, timestamp: i64) -> Part {
+fn tool(
+    content: &Value,
+    default_call_id: Option<&str>,
+    timestamp: i64,
+) -> Part {
     let mut state = object(&content["state"]);
     let invalid_error = (content["name"] == "invalid")
         .then(|| {
@@ -1129,11 +1393,15 @@ fn tool(content: &Value, timestamp: i64) -> Part {
             state.insert(field.into(), value.clone());
         }
     }
+    let call_id = match text(&content["id"]) {
+        "" => default_call_id.unwrap_or_default(),
+        id => id,
+    };
     let name = text(&content["name"]);
     Part::Tool(Box::new(ToolPart {
         subagent_type: None,
         tool: name.into(),
-        call_id: text(&content["id"]).into(),
+        call_id: call_id.into(),
         title: name.into(),
         state,
         time_created: created,
@@ -1378,5 +1646,249 @@ mod tests {
         let result =
             facts(&conn, "SELECT id FROM session_v2", &[], None).unwrap();
         assert_eq!(result.get("s1").map(|f| f.count), Some(1));
+    }
+
+    fn v2_session_row(id: &str) -> Value {
+        json!({
+            "id": id,
+            "project_id": "proj",
+            "slug": "slug",
+            "directory": "/workspace",
+            "title": "Title",
+            "version": "2.5.1",
+            "summary_files": 0,
+            "cost": 0.0,
+            "tokens_input": 0,
+            "tokens_output": 0,
+            "tokens_reasoning": 0,
+            "tokens_cache_read": 0,
+            "tokens_cache_write": 0,
+            "time_created": 1000,
+            "time_updated": 2000,
+            "model": Value::Null,
+        })
+    }
+
+    #[test]
+    fn reads_ordered_session_parts_and_mixed_inline_messages() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT);
+             CREATE TABLE session_message (id TEXT, session_id TEXT, \
+                 type TEXT, seq INTEGER, time_created INTEGER, data TEXT);
+             CREATE TABLE session_part (message_id TEXT NOT NULL, \
+                 session_id TEXT NOT NULL, ordinal INTEGER NOT NULL, \
+                 type TEXT NOT NULL, call_id TEXT, \
+                 time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, \
+                 data TEXT NOT NULL, PRIMARY KEY (message_id, ordinal));",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO session_v2 VALUES ('s1')", [])
+            .unwrap();
+        let insert_msg = |id: &str, kind: &str, seq: i64, data: Value| {
+            conn.execute(
+                "INSERT INTO session_message VALUES (?1, 's1', ?2, ?3, 1000, ?4)",
+                rusqlite::params![id, kind, seq, data.to_string()],
+            )
+            .unwrap();
+        };
+        let insert_part = |msg: &str,
+                           ordinal: i64,
+                           kind: &str,
+                           call_id: Option<&str>,
+                           created: i64,
+                           data: Value| {
+            conn.execute(
+                "INSERT INTO session_part VALUES (?1, 's1', ?2, ?3, ?4, ?5, ?5, ?6)",
+                rusqlite::params![msg, ordinal, kind, call_id, created, data.to_string()],
+            )
+            .unwrap();
+        };
+
+        insert_msg("m1", "assistant", 1, json!({"content": [], "cost": 0}));
+        insert_part(
+            "m1",
+            3,
+            "text",
+            None,
+            1300,
+            json!({"type": "text", "text": "Done"}),
+        );
+        insert_part(
+            "m1",
+            0,
+            "reasoning",
+            None,
+            1050,
+            json!({"type": "reasoning", "text": "Thinking"}),
+        );
+        insert_part(
+            "m1",
+            2,
+            "tool",
+            Some("call-invalid"),
+            1200,
+            json!({
+                "type": "tool",
+                "name": "invalid",
+                "state": {
+                    "status": "completed",
+                    "input": {"tool": "edit", "error": "bad json"},
+                    "content": []
+                }
+            }),
+        );
+        insert_part(
+            "m1",
+            1,
+            "tool",
+            Some("call-sub"),
+            1100,
+            json!({
+                "type": "tool",
+                "id": "call-sub",
+                "name": "subagent",
+                "time": {"created": 1150},
+                "state": {
+                    "status": "completed",
+                    "input": {"prompt": "check"},
+                    "metadata": {"sessionID": "child-1"}
+                }
+            }),
+        );
+
+        insert_msg(
+            "m2",
+            "assistant",
+            2,
+            json!({"content": [{"type": "text", "text": "Inline reply"}]}),
+        );
+
+        insert_msg(
+            "m3",
+            "assistant",
+            3,
+            json!({"content": [{"type": "text", "text": "Duplicate inline"}]}),
+        );
+        insert_part(
+            "m3",
+            0,
+            "text",
+            None,
+            1400,
+            json!({"type": "text", "text": "Authoritative part"}),
+        );
+
+        insert_msg(
+            "m4",
+            "model-switched",
+            4,
+            json!({"model": {"id": "m-new"}, "previous": {"id": "m-old"}}),
+        );
+
+        let row = v2_session_row("s1");
+        let session = crate::providers::sqlite::build_session(
+            &row,
+            std::path::Path::new("opencode.db"),
+            true,
+            None,
+        );
+        let data = read(&conn, &session, &row).unwrap();
+        assert_eq!(data.messages.len(), 4);
+
+        let m1 = &data.messages[0];
+        assert_eq!(m1.id, "m1");
+        assert_eq!(m1.subagent_id.as_deref(), Some("child-1"));
+        assert_eq!(m1.parts.len(), 4);
+        assert!(matches!(
+            &m1.parts[0],
+            Part::Reasoning(part) if part.text == "Thinking" && part.time_created == 1050
+        ));
+        assert!(matches!(
+            &m1.parts[1],
+            Part::Tool(part) if part.tool == "subagent" && part.call_id == "call-sub" && part.time_created == 1150
+        ));
+        let Part::Tool(invalid_tool) = &m1.parts[2] else {
+            panic!("expected invalid tool part");
+        };
+        assert_eq!(invalid_tool.call_id, "call-invalid");
+        assert_eq!(invalid_tool.time_created, 1200);
+        assert_eq!(invalid_tool.state["status"], "error");
+        assert_eq!(invalid_tool.state["error"], "bad json");
+        assert!(matches!(
+            &m1.parts[3],
+            Part::Text(part) if part.text == "Done" && part.time_created == 1300
+        ));
+
+        assert!(matches!(
+            &data.messages[1].parts[..],
+            [Part::Text(part)] if part.text == "Inline reply"
+        ));
+        assert!(matches!(
+            &data.messages[2].parts[..],
+            [Part::Text(part)] if part.text == "Authoritative part"
+        ));
+        assert_eq!(data.messages[3].role, "custom");
+    }
+
+    #[test]
+    fn v2_facts_counts_session_part_visibility_accurately() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT);
+             CREATE TABLE session_message (id TEXT, session_id TEXT, \
+                 type TEXT, seq INTEGER, time_created INTEGER, data TEXT);
+             CREATE TABLE session_part (message_id TEXT NOT NULL, \
+                 session_id TEXT NOT NULL, ordinal INTEGER NOT NULL, \
+                 type TEXT NOT NULL, call_id TEXT, \
+                 time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, \
+                 data TEXT NOT NULL, PRIMARY KEY (message_id, ordinal));
+             INSERT INTO session_v2 VALUES ('s_visible'), ('s_hidden'), ('s_mixed');
+             INSERT INTO session_message VALUES
+                 ('m_vis', 's_visible', 'assistant', 1, 1000, '{\"content\":[],\"cost\":0}'),
+                 ('m_hid', 's_hidden', 'assistant', 1, 1000, '{\"content\":[],\"cost\":0}'),
+                 ('m_mix_1', 's_mixed', 'assistant', 1, 1000, '{\"content\":[{\"type\":\"text\",\"text\":\"inline\"}]}'),
+                 ('m_mix_2', 's_mixed', 'assistant', 2, 1000, '{\"content\":[],\"cost\":0}'),
+                 ('m_mix_3', 's_mixed', 'assistant', 3, 1000, '{\"content\":[{\"type\":\"text\",\"text\":\"ignored inline\"}],\"cost\":0}');
+             INSERT INTO session_part VALUES
+                 ('m_vis', 's_visible', 0, 'reasoning', NULL, 1001, 1001, '{\"type\":\"reasoning\",\"text\":\"\"}'),
+                 ('m_vis', 's_visible', 1, 'text', NULL, 1002, 1002, '{\"type\":\"text\",\"text\":\"hello\"}'),
+                 ('m_hid', 's_hidden', 0, 'reasoning', NULL, 1001, 1001, '{\"type\":\"reasoning\",\"text\":\"\"}'),
+                 ('m_mix_2', 's_mixed', 0, 'tool', 'call-1', 1002, 1002, '{\"type\":\"tool\",\"id\":\"call-1\",\"name\":\"read\",\"state\":{\"status\":\"completed\"}}'),
+                 ('m_mix_3', 's_mixed', 0, 'reasoning', NULL, 1003, 1003, '{\"type\":\"reasoning\",\"text\":\"\"}');",
+        )
+        .unwrap();
+        let result =
+            facts(&conn, "SELECT id FROM session_v2", &[], None).unwrap();
+        assert_eq!(result.get("s_visible").map(|f| f.count), Some(1));
+        assert!(!result.contains_key("s_hidden"));
+        assert_eq!(result.get("s_mixed").map(|f| f.count), Some(2));
+    }
+
+    #[test]
+    fn v2_read_remains_compatible_without_session_part_table() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT);
+             CREATE TABLE session_message (id TEXT, session_id TEXT, \
+                 type TEXT, seq INTEGER, time_created INTEGER, data TEXT);
+             INSERT INTO session_v2 VALUES ('s1');
+             INSERT INTO session_message VALUES
+                 ('m1', 's1', 'assistant', 1, 1000, '{\"content\":[{\"type\":\"text\",\"text\":\"legacy v2\"}]}');",
+        )
+        .unwrap();
+        let row = v2_session_row("s1");
+        let session = crate::providers::sqlite::build_session(
+            &row,
+            std::path::Path::new("opencode.db"),
+            true,
+            None,
+        );
+        let data = read(&conn, &session, &row).unwrap();
+        assert_eq!(data.messages.len(), 1);
+        assert!(matches!(
+            &data.messages[0].parts[..],
+            [Part::Text(part)] if part.text == "legacy v2"
+        ));
     }
 }

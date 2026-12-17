@@ -102,3 +102,110 @@ def test_v2_invalid_input_error_marks_tool_failed_without_guessing_other_tools(c
     assert "error" not in edit_part["state"]
     assert blank_invalid_part["state"]["status"] == "completed"
     assert "error" not in blank_invalid_part["state"]
+
+
+def test_v2_reads_session_part_rows_for_listing_and_export(cli, database):
+    with sqlite3.connect(database) as connection:
+        connection.executescript("""
+            CREATE TABLE session_part (
+                message_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                ordinal INTEGER NOT NULL,
+                type TEXT NOT NULL,
+                call_id TEXT,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL,
+                data TEXT NOT NULL,
+                PRIMARY KEY (message_id, ordinal)
+            );
+            CREATE INDEX session_part_session_message_idx
+                ON session_part (session_id, message_id, ordinal);
+        """)
+        connection.execute(
+            """INSERT INTO session_v2
+                (id, project_id, slug, directory, title, version, summary_files, model,
+                 cost, tokens_input, tokens_output, time_created, time_updated)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                "ses_parts",
+                "proj_fixture",
+                "parts",
+                "/workspace/opencode-v2",
+                "Session Part Contract",
+                "2.5.1",
+                0,
+                json.dumps({"id": "gpt-5", "providerID": "openai"}),
+                0.0,
+                0,
+                0,
+                1768478405000,
+                1768478406000,
+            ),
+        )
+        insert_message(
+            connection,
+            "assistant",
+            {"content": [], "cost": 0},
+            seq=10,
+            created=1000,
+            session_id="ses_parts",
+        )
+        insert_message(
+            connection,
+            "model-switched",
+            {"model": {"id": "gpt-5"}, "previous": {"id": "gpt-4"}},
+            seq=11,
+            created=1500,
+            session_id="ses_parts",
+        )
+        parts = [
+            ("msg_10", "ses_parts", 2, "text", None, 1300, 1300, {"type": "text", "text": "Part answer"}),
+            ("msg_10", "ses_parts", 0, "reasoning", None, 1100, 1100, {"type": "reasoning", "text": "Part thought"}),
+            (
+                "msg_10",
+                "ses_parts",
+                1,
+                "tool",
+                "call_sub",
+                1200,
+                1200,
+                {
+                    "type": "tool",
+                    "id": "call_sub",
+                    "name": "subagent",
+                    "time": {"created": 1200},
+                    "state": {
+                        "status": "completed",
+                        "input": {"prompt": "inspect"},
+                        "content": [{"type": "text", "text": "ok"}],
+                        "metadata": {"sessionID": "child_from_part"},
+                    },
+                },
+            ),
+        ]
+        connection.executemany(
+            "INSERT INTO session_part VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [(m, s, o, t, c, tc, tu, json.dumps(d)) for m, s, o, t, c, tc, tu, d in parts],
+        )
+
+    listing = cli.run("--list", "-d", "36500", "-q", "provider:opencode", "--lang", "en")
+    assert listing.returncode == 0, listing.stderr
+    assert "Session Part Contract" in listing.stdout
+    assert "OpenCode V2 Contract" in listing.stdout
+
+    result = cli.run("opencode://ses_parts", "--format", "json", "--output", "exports", "--lang", "en")
+    assert result.returncode == 0, result.stderr
+    data = json.loads((cli.root / "exports/opencode/ses_parts.json").read_text())
+    assert data["stats"]["message_count"] == 2
+    assistant, switched = data["messages"]
+    assert assistant["subagent_id"] == "child_from_part"
+    assert [part["type"] for part in assistant["parts"]] == ["reasoning", "tool", "text"]
+    assert assistant["parts"][0]["text"] == "Part thought"
+    assert assistant["parts"][1]["callID"] == "call_sub"
+    assert assistant["parts"][2]["text"] == "Part answer"
+    assert switched["role"] == "custom"
+
+    inline = cli.run("opencode://ses_v2", "--format", "json", "--output", "exports", "--lang", "en")
+    assert inline.returncode == 0, inline.stderr
+    inline_data = json.loads((cli.root / "exports/opencode/ses_v2.json").read_text())
+    assert [part["type"] for part in inline_data["messages"][1]["parts"]] == ["reasoning", "text", "tool"]
