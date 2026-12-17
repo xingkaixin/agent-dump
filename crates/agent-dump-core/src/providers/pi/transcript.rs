@@ -182,6 +182,17 @@ pub(super) fn effective_content<'a>(
     }
 }
 
+pub(super) fn replacement_has_visible_parts(replacement: &Value) -> bool {
+    let content = effective_content(&Value::Null, Some(replacement));
+    let parts = content_parts(content, 0);
+    if parts.is_empty() {
+        return false;
+    }
+    let mut messages = vec![Message::new(String::new(), "assistant", 0, parts)];
+    crate::providers::text::clean_messages(&mut messages);
+    messages.first().is_some_and(|msg| !msg.parts.is_empty())
+}
+
 pub(super) fn context_edits_from_records<'a>(
     records: impl IntoIterator<Item = &'a Value>,
 ) -> HashMap<String, Value> {
