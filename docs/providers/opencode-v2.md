@@ -4,7 +4,7 @@
 
 ## 上游基线
 
-核对 OpenCode `v2` 分支 `2.0.15`（提交 `88a9688c9c44ada8e01c4c7cad3ae92f54027aba`）：`session_v2`、`session_message` 与 `v1-migration.bun.ts`。
+核对 OpenCode `v2` 分支 `2.0.15`（提交 `88a9688c9c44ada8e01c4c7cad3ae92f54027aba`）：`session_v2`、`session_message` 与 `v1-migration.bun.ts`，并兼容 2.4+ 拆分出的 `session_part` 表（按 `ordinal` 读取助手消息分片，缺失时回退到 `session_message.data.content`）。
 
 ## 迁移期权威数据源规则
 
