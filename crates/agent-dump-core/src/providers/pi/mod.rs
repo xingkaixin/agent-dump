@@ -630,7 +630,22 @@ fn large_pi_branch_summary(
                 }
             }
             "message" => {
+                let model_survives = match replacement {
+                    Some(rep) => {
+                        let content = transcript::effective_content(
+                            &Value::Null,
+                            Some(rep),
+                        );
+                        match content {
+                            Value::String(s) => !s.trim().is_empty(),
+                            Value::Array(items) => !items.is_empty(),
+                            _ => false,
+                        }
+                    }
+                    None => true,
+                };
                 if model.is_empty()
+                    && model_survives
                     && let Some(entry_model) = &entry.model
                 {
                     entry_model.clone_into(&mut model);
