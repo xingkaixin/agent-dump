@@ -13,13 +13,17 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 /// Providers that keep Pi's session tree format.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Pi,
     Omp,
 }
 
 impl Kind {
+    pub(super) const fn is_pi(self) -> bool {
+        matches!(self, Self::Pi)
+    }
+
     fn roots(self) -> SourceRoots {
         match self {
             Self::Pi => SourceRoots::located(session_directory, "data/pi"),
@@ -183,6 +187,18 @@ impl Pi {
             if transcript.messages.is_empty() {
                 return Ok(None);
             }
+            if let Some(surviving_model) =
+                transcript.messages.iter().find_map(|message| {
+                    message
+                        .model
+                        .as_ref()
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                })
+            {
+                surviving_model.clone_into(&mut model);
+            }
             (header, transcript.title, Some(transcript.messages.len()))
         } else {
             let Some(header) = scan
@@ -193,9 +209,18 @@ impl Pi {
             else {
                 return Ok(None);
             };
+            let edits = if kind.is_pi() {
+                transcript::context_edits_from_records(
+                    scan.records.iter().chain(scan.tail.iter()),
+                )
+            } else {
+                std::collections::HashMap::new()
+            };
             let mut titles = Titles::default();
             for record in scan.records.iter().chain(scan.tail.iter()) {
-                titles.add(record);
+                let replacement =
+                    transcript::entry_id(record).and_then(|id| edits.get(id));
+                titles.add_with_replacement(record, replacement);
             }
             let title = titles.resolve(&header);
             (header, title, None)
@@ -357,6 +382,17 @@ pub struct Titles {
 
 impl Titles {
     pub fn add(&mut self, record: &Value) {
+        self.add_with_replacement(record, None);
+    }
+
+    pub fn add_with_replacement(
+        &mut self,
+        record: &Value,
+        replacement: Option<&Value>,
+    ) {
+        if replacement.is_some_and(Value::is_null) {
+            return;
+        }
         match text(&record["type"]) {
             "session_info" => {
                 if let Some(name) = title(text(&record["name"])) {
@@ -368,8 +404,11 @@ impl Titles {
                 if self.prompt.is_none()
                     && record["message"]["role"] == "user" =>
             {
-                self.prompt =
-                    title(&prompt_text(&record["message"]["content"]));
+                let content = transcript::effective_content(
+                    &record["message"]["content"],
+                    replacement,
+                );
+                self.prompt = title(&prompt_text(content));
             }
             _ => {}
         }
@@ -400,5 +439,434 @@ fn prompt_text(content: &Value) -> String {
             .collect::<Vec<_>>()
             .join("\n"),
         _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::query::transcript::SessionFacets;
+    use crate::session::Part;
+    use serde_json::json;
+
+    fn write_session(records: &[Value]) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let body = records
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&path, body).unwrap();
+        (dir, path)
+    }
+
+    fn expect_tool(part: &Part) -> &crate::session::ToolPart {
+        let Part::Tool(tool) = part else {
+            panic!("expected tool part");
+        };
+        tool
+    }
+
+    fn scan_and_read(records: &[Value], kind: Kind) -> (Session, SessionData) {
+        let (_dir, path) = write_session(records);
+        let summary = Pi::scan(&path, kind).unwrap();
+        let session = Pi::parse(&path, summary).unwrap().unwrap();
+        let mut noop = |_| Ok(());
+        let data = transcript::read(&session, kind, &mut noop).unwrap();
+        (session, data)
+    }
+
+    #[test]
+    fn context_edit_deletes_replaces_and_drops_orphaned_tool_results() {
+        let records = [
+            json!({"type":"session","id":"ce","cwd":"/tmp/project","timestamp":1000}),
+            json!({"type":"message","id":"u1","parentId":null,"timestamp":1001,"message":{"role":"user","content":"Original prompt"}}),
+            // Abandoned branch edit must not affect the active branch.
+            json!({"type":"context_edit","id":"abandoned","parentId":"u1","timestamp":1002,"targetId":"u1","replacement":null}),
+            json!({
+                "type":"message","id":"partial","parentId":"u1","timestamp":1003,
+                "message":{
+                    "role":"assistant","model":"gemini-4-neon","stopReason":"error",
+                    "usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"total":0}},
+                    "content":[{"type":"toolCall","id":"hanging","name":"edit","arguments":{"path":"a.rs"}}]
+                }
+            }),
+            json!({
+                "type":"message","id":"orphan-res","parentId":"partial","timestamp":1003.5,
+                "message":{"role":"toolResult","toolCallId":"hanging","toolName":"edit","content":[{"type":"text","text":"stale"}],"isError":false}
+            }),
+            json!({"type":"context_edit","id":"prune","parentId":"orphan-res","timestamp":1004,"targetId":"partial","replacement":null}),
+            json!({
+                "type":"message","id":"pruned-billed","parentId":"prune","timestamp":1004.5,
+                "message":{
+                    "role":"assistant","model":"gemini-3.8-flash","stopReason":"error",
+                    "usage":{
+                        "input":-100,"output":200,"cacheRead":1400,"cacheWrite":0,
+                        "reasoning":200,"totalTokens":1500,"cost":{"total":0.012}
+                    },
+                    "content":[{"type":"thinking","thinking":"abandoned thought"}]
+                }
+            }),
+            json!({"type":"context_edit","id":"prune-billed","parentId":"pruned-billed","timestamp":1004.6,"targetId":"pruned-billed","replacement":null}),
+            json!({
+                "type":"message","id":"a1","parentId":"prune-billed","timestamp":1005,
+                "message":{
+                    "role":"assistant","model":"gpt-5.4",
+                    "content":[{"type":"toolCall","id":"c1","name":"read","arguments":{"path":"a.rs"}}]
+                }
+            }),
+            json!({
+                "type":"message","id":"r1","parentId":"a1","timestamp":1006,
+                "message":{"role":"toolResult","toolCallId":"c1","toolName":"read","content":[{"type":"text","text":"secret output"}],"isError":false}
+            }),
+            json!({
+                "type":"message","id":"a2","parentId":"r1","timestamp":1007,
+                "message":{"role":"assistant","model":"gpt-5.4","content":[{"type":"text","text":"draft"}]}
+            }),
+            json!({"type":"custom_message","id":"cm1","parentId":"a2","timestamp":1008,"display":true,"content":"raw notice"}),
+            json!({"type":"context_edit","id":"e-u1","parentId":"cm1","timestamp":1009,"targetId":"u1","replacement":"Edited prompt"}),
+            json!({"type":"context_edit","id":"e-r1","parentId":"e-u1","timestamp":1010,"targetId":"r1","replacement":"[redacted]"}),
+            json!({"type":"context_edit","id":"e-a2-1","parentId":"e-r1","timestamp":1011,"targetId":"a2","replacement":"first rewrite"}),
+            json!({"type":"context_edit","id":"e-a2-2","parentId":"e-a2-1","timestamp":1012,"targetId":"a2","replacement":"final rewrite"}),
+            json!({"type":"context_edit","id":"e-cm1","parentId":"e-a2-2","timestamp":1013,"targetId":"cm1","replacement":{"content":"edited notice"}}),
+        ];
+
+        let (session, data) = scan_and_read(&records, Kind::Pi);
+        assert_eq!(session.title, "Edited prompt");
+        assert_eq!(data.title, "Edited prompt");
+        assert_eq!(session.message_count, Some(4));
+        assert_eq!(data.stats.message_count, 4);
+        assert_eq!(session.model, "gpt-5.4");
+        assert_eq!(data.stats.total_input_tokens, 1300.into());
+        assert_eq!(data.stats.total_output_tokens, 200.into());
+        assert_eq!(data.stats.total_tokens, Some(1500.into()));
+        assert_eq!(data.stats.total_cost.as_f64(), Some(0.012));
+
+        let ids: Vec<&str> =
+            data.messages.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["u1", "a1", "a2", "cm1"]);
+        assert!(matches!(
+            &data.messages[0].parts[0],
+            Part::Text(part) if part.text == "Edited prompt"
+        ));
+        let Part::Tool(read_tool) = &data.messages[1].parts[0] else {
+            panic!("expected read tool part");
+        };
+        assert_eq!(read_tool.state["status"], "completed");
+        assert_eq!(read_tool.state["output"][0]["text"], "[redacted]");
+        assert!(matches!(
+            &data.messages[2].parts[0],
+            Part::Text(part) if part.text == "final rewrite"
+        ));
+        assert!(matches!(
+            &data.messages[3].parts[0],
+            Part::Text(part) if part.text == "edited notice"
+        ));
+    }
+
+    #[test]
+    fn splits_usage_reasoning_without_double_counting() {
+        let records = [
+            json!({"type":"session","id":"reasoning","cwd":"/tmp/project","timestamp":1000}),
+            json!({"type":"message","id":"u","parentId":null,"timestamp":1001,"message":{"role":"user","content":"Explain"}}),
+            json!({
+                "type":"message","id":"a","parentId":"u","timestamp":1002,
+                "message":{
+                    "role":"assistant","provider":"openai","model":"gpt-5.4",
+                    "usage":{
+                        "input":17546,"output":226,"cacheRead":0,"cacheWrite":0,
+                        "reasoning":78,"totalTokens":17772,
+                        "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0.02}
+                    },
+                    "content":[{"type":"text","text":"Done"}]
+                }
+            }),
+        ];
+
+        let (_session, data) = scan_and_read(&records, Kind::Pi);
+        let tokens = &data.messages[1].tokens;
+        assert_eq!(tokens["input"], 17546);
+        assert_eq!(tokens["output"], 148);
+        assert_eq!(tokens["reasoning"], 78);
+        assert_eq!(tokens["total"], 17772);
+        assert_eq!(data.stats.total_input_tokens, 17546.into());
+        assert_eq!(data.stats.total_output_tokens, 226.into());
+        assert_eq!(data.stats.total_tokens, Some(17772.into()));
+        assert_eq!(data.stats.total_cost.as_f64(), Some(0.02));
+
+        // OMP stays isolated from Pi's reasoning split.
+        let (_omp_session, omp_data) = scan_and_read(&records, Kind::Omp);
+        assert_eq!(omp_data.messages[1].tokens["output"], 226);
+        assert!(!omp_data.messages[1].tokens.contains_key("reasoning"));
+        assert_eq!(omp_data.stats.total_output_tokens, 226.into());
+    }
+
+    fn codemode_records() -> Vec<Value> {
+        vec![
+            json!({"type":"session","id":"cm","cwd":"/tmp/project","timestamp":1000}),
+            json!({"type":"message","id":"u","parentId":null,"timestamp":1001,"message":{"role":"user","content":"Update docs"}}),
+            json!({
+                "type":"message","id":"a","parentId":"u","timestamp":1002,
+                "message":{
+                    "role":"assistant","model":"gpt-5.4",
+                    "content":[
+                        {"type":"toolCall","id":"cm1","name":"codemode","arguments":{"code":"await tools.read({ path: 'AGENTS.md' })"}},
+                        {"type":"toolCall","id":"other1","name":"bash","arguments":{"command":"echo hi"}},
+                        {"type":"toolCall","id":"sib1","name":"read","arguments":{"path":"Cargo.toml"}}
+                    ]
+                }
+            }),
+            json!({
+                "type":"message","id":"r-cm","parentId":"a","timestamp":1003,
+                "message":{
+                    "role":"toolResult","toolCallId":"cm1","toolName":"codemode","isError":false,
+                    "content":[{"type":"text","text":"Script completed"}],
+                    "details":{
+                        "calls":[
+                            {"id":"cm1/1","name":"read","args":"{\"path\":\"AGENTS.md\"}","status":"ok","durationMs":4.2},
+                            {"id":"cm1/2","name":"write","args":"{\"path\":\"docs/report.md\",\"content\":\"very long truncated...","status":"ok","durationMs":2.1},
+                            {"id":"cm1/3","name":"edit","args":"{\"path\":\"src/lib.rs\"}","status":"error","durationMs":1.0,"error":"oldText not found"},
+                            {"id":"cm1/models.classify/1","name":"models.classify","args":"typesafe/jev-latest","status":"ok","durationMs":20.0,"cost":0.0001}
+                        ]
+                    },
+                    "nestedCalls":{
+                        "complete":true,
+                        "calls":[
+                            {"id":"cm1/1","name":"read","status":"ok","arguments":{"path":"AGENTS.md"},"durationMs":4},
+                            {"id":"cm1/2","name":"write","status":"ok","argumentsBytes":32000,"durationMs":2},
+                            {"id":"cm1/3","name":"edit","status":"error","arguments":{"path":"src/lib.rs","edits":[{"oldText":"a","newText":"b"}]},"durationMs":1,"error":"oldText not found"}
+                        ]
+                    }
+                }
+            }),
+            json!({
+                "type":"message","id":"r-other","parentId":"r-cm","timestamp":1003.5,
+                "message":{
+                    "role":"toolResult","toolCallId":"other1","toolName":"bash","isError":false,
+                    "content":[{"type":"text","text":"hi"}],
+                    "details":{"calls":[{"id":"ignored/1","name":"read","args":"{\"path\":\"ignored.rs\"}","status":"ok"}]}
+                }
+            }),
+            json!({
+                "type":"message","id":"r-sib","parentId":"r-other","timestamp":1004,
+                "message":{
+                    "role":"toolResult","toolCallId":"sib1","toolName":"read","isError":false,
+                    "content":[{"type":"text","text":"[workspace]"}]
+                }
+            }),
+        ]
+    }
+
+    #[test]
+    fn expands_codemode_nested_calls_for_pi() {
+        let records = codemode_records();
+        let (session, data) = scan_and_read(&records, Kind::Pi);
+        let parts = &data.messages[1].parts;
+        let tools: Vec<&str> = parts
+            .iter()
+            .map(|part| expect_tool(part).tool.as_str())
+            .collect();
+        assert_eq!(
+            tools,
+            vec![
+                "codemode",
+                "read",
+                "write",
+                "edit",
+                "models.classify",
+                "bash",
+                "read",
+            ]
+        );
+        assert_eq!(expect_tool(&parts[0]).state["status"], "completed");
+        assert_eq!(
+            expect_tool(&parts[1]).state["arguments"],
+            json!({"path": "AGENTS.md"})
+        );
+        assert_eq!(expect_tool(&parts[1]).state["metadata"]["durationMs"], 4);
+        assert_eq!(
+            expect_tool(&parts[2]).state["arguments"],
+            json!({"path": "docs/report.md"})
+        );
+        assert_eq!(
+            expect_tool(&parts[2]).state["metadata"]["argumentsBytes"],
+            32000
+        );
+        assert_eq!(expect_tool(&parts[3]).state["status"], "error");
+        assert_eq!(expect_tool(&parts[3]).state["error"], "oldText not found");
+        assert_eq!(
+            expect_tool(&parts[4]).state["arguments"],
+            "typesafe/jev-latest"
+        );
+        assert_eq!(
+            expect_tool(&parts[4]).state["metadata"]["cost"],
+            json!(0.0001)
+        );
+        // Sibling call after spliced codemode children must still merge its result.
+        assert_eq!(expect_tool(&parts[6]).state["status"], "completed");
+        assert_eq!(
+            expect_tool(&parts[6]).state["output"][0]["text"],
+            "[workspace]"
+        );
+
+        let facets = SessionFacets::extract("pi", &session, &data);
+        assert!(facets.has_error);
+        assert_eq!(
+            facets.files,
+            vec![
+                "agents.md".to_owned(),
+                "cargo.toml".to_owned(),
+                "docs/report.md".to_owned(),
+                "src/lib.rs".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn codemode_expansion_does_not_affect_omp() {
+        let records = codemode_records();
+        let (_omp_session, omp_data) = scan_and_read(&records, Kind::Omp);
+        let tools: Vec<&str> = omp_data.messages[1]
+            .parts
+            .iter()
+            .map(|part| expect_tool(part).tool.as_str())
+            .collect();
+        assert_eq!(tools, vec!["codemode", "bash", "read"]);
+    }
+
+    #[test]
+    fn preserves_unpruned_stop_reason_error_and_facets() {
+        let records = [
+            json!({"type":"session","id":"err","cwd":"/tmp/project","timestamp":1000}),
+            json!({"type":"message","id":"u","parentId":null,"timestamp":1001,"message":{"role":"user","content":"Run task"}}),
+            json!({
+                "type":"message","id":"pruned-err","parentId":"u","timestamp":1002,
+                "message":{
+                    "role":"assistant","model":"gemini-4-neon","stopReason":"error",
+                    "errorMessage":"transient error",
+                    "usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"total":0}},
+                    "content":[]
+                }
+            }),
+            json!({"type":"context_edit","id":"ce","parentId":"pruned-err","timestamp":1003,"targetId":"pruned-err","replacement":null}),
+            json!({
+                "type":"message","id":"terminal-err","parentId":"ce","timestamp":1004,
+                "message":{
+                    "role":"assistant","model":"gemini-4-neon","stopReason":"error",
+                    "errorMessage":"429 Rate limit exceeded",
+                    "usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"total":0}},
+                    "content":[]
+                }
+            }),
+            json!({
+                "type":"message","id":"partial-err","parentId":"terminal-err","timestamp":1005,
+                "message":{
+                    "role":"assistant","model":"gpt-5.4","stopReason":"error",
+                    "errorMessage":"Provider stopped with: MALFORMED_FUNCTION_CALL",
+                    "usage":{"input":100,"output":50,"cacheRead":0,"cacheWrite":0,"reasoning":20,"totalTokens":150,"cost":{"total":0}},
+                    "content":[
+                        {"type":"thinking","thinking":"Checking command"},
+                        {"type":"text","text":"Partial reply before failure"}
+                    ]
+                }
+            }),
+        ];
+
+        let (session, data) = scan_and_read(&records, Kind::Pi);
+        let ids: Vec<&str> =
+            data.messages.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["u", "terminal-err", "partial-err"]);
+        assert_eq!(session.message_count, Some(3));
+        assert!(matches!(
+            &data.messages[1].parts[0],
+            Part::Text(part) if part.text == "429 Rate limit exceeded"
+        ));
+        assert_eq!(
+            data.messages[1].metadata.as_ref().unwrap()["error"],
+            "429 Rate limit exceeded"
+        );
+        assert_eq!(data.messages[2].parts.len(), 3);
+        assert!(matches!(
+            &data.messages[2].parts[0],
+            Part::Reasoning(part) if part.text == "Checking command"
+        ));
+        assert!(matches!(
+            &data.messages[2].parts[1],
+            Part::Text(part) if part.text == "Partial reply before failure"
+        ));
+        assert!(matches!(
+            &data.messages[2].parts[2],
+            Part::Text(part) if part.text == "Provider stopped with: MALFORMED_FUNCTION_CALL"
+        ));
+        assert_eq!(data.messages[2].tokens["output"], 30);
+        assert_eq!(data.messages[2].tokens["reasoning"], 20);
+        assert_eq!(data.stats.total_input_tokens, 100.into());
+        assert_eq!(data.stats.total_output_tokens, 50.into());
+        assert_eq!(data.stats.total_tokens, Some(150.into()));
+
+        let facets = SessionFacets::extract("pi", &session, &data);
+        assert!(facets.has_error);
+
+        // When only a pruned error exists, SessionFacets.has_error must stay false.
+        let pruned_only = [
+            records[0].clone(),
+            records[1].clone(),
+            records[2].clone(),
+            records[3].clone(),
+        ];
+        let (clean_session, clean_data) = scan_and_read(&pruned_only, Kind::Pi);
+        assert_eq!(clean_data.messages.len(), 1);
+        assert!(
+            !SessionFacets::extract("pi", &clean_session, &clean_data)
+                .has_error
+        );
+    }
+
+    #[test]
+    fn preserves_image_parts_and_tool_result_is_error() {
+        let records = [
+            json!({"type":"session","id":"img","cwd":"/tmp/project","timestamp":1000}),
+            json!({
+                "type":"message","id":"u1","parentId":null,"timestamp":1001,
+                "message":{
+                    "role":"user",
+                    "content":[
+                        {"type":"text","text":"Inspect screenshot"},
+                        {"type":"image","data":"iVBORw0KGgo=","mimeType":"image/png"}
+                    ]
+                }
+            }),
+            json!({
+                "type":"message","id":"a1","parentId":"u1","timestamp":1002,
+                "message":{
+                    "role":"assistant","model":"gpt-5.4",
+                    "content":[{"type":"toolCall","id":"shot","name":"screenshot","arguments":{}}]
+                }
+            }),
+            json!({
+                "type":"message","id":"r1","parentId":"a1","timestamp":1003,
+                "message":{
+                    "role":"toolResult","toolCallId":"shot","toolName":"screenshot","isError":true,
+                    "content":[
+                        {"type":"text","text":"Capture failed"},
+                        {"type":"image","data":"AAABBB==","mimeType":"image/png"}
+                    ]
+                }
+            }),
+        ];
+
+        let (session, data) = scan_and_read(&records, Kind::Pi);
+        assert_eq!(data.messages[0].parts.len(), 2);
+        assert!(matches!(
+            &data.messages[0].parts[1],
+            Part::Image(img) if img.mime_type.as_deref() == Some("image/png") && img.data == "iVBORw0KGgo="
+        ));
+        let Part::Tool(tool_part) = &data.messages[1].parts[0] else {
+            panic!("expected tool part");
+        };
+        assert_eq!(tool_part.state["status"], "error");
+        assert_eq!(tool_part.state["output"][1]["type"], "image");
+        assert!(SessionFacets::extract("pi", &session, &data).has_error);
     }
 }

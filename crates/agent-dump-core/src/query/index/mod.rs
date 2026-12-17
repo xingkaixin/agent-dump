@@ -1045,7 +1045,7 @@ impl SearchIndex {
                 .signature();
                 if matches!(
                     group.info.name,
-                    "antigravity-cli" | "opencode" | "grok"
+                    "antigravity-cli" | "opencode" | "grok" | "pi"
                 ) {
                     signature.push_str("|v2");
                 }
