@@ -21,10 +21,10 @@ faq:
 Agent Dump exports local Claude Code CLI sessions into clean Markdown or structured JSON files without modifying original records. Use Markdown for docs, PR notes, and Obsidian, or JSON for scripts and token audits. Everything runs locally with no API key required.
 
 ```sh
-# List recent Claude Code sessions, then export one to JSON + Markdown
 npx @agent-dump/cli list --days 30 --query 'provider:claude'
-npx @agent-dump/cli export 'claude://YOUR_SESSION_ID' --format json,markdown --output ./exports
 ```
+
+Run the command above to list your local Claude Code sessions without installing first, then export any `claude://` URI below.
 
 > This guide covers local **Claude Code CLI** sessions (`~/.claude/projects/`), not `claude.ai` web account exports.
 

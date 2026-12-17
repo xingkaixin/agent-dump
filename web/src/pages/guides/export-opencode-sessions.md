@@ -18,6 +18,10 @@ faq:
 
 Agent Dump reads local OpenCode SQLite databases—covering both legacy schemas and OpenCode 2.x `session_v2`—in read-only mode. List, search, browse, and export conversations to Markdown or JSON without risking database locks or modifying `opencode.db`.
 
+```sh
+npx @agent-dump/cli list --days 30 --query 'provider:opencode'
+```
+
 ## Install or run without installing
 
 ```sh

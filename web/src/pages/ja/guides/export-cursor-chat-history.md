@@ -18,6 +18,10 @@ faq:
 
 Cursor はローカルの Composer・チャット履歴を内部 SQLite データベース（`state.vscdb`）に保存しているため、エディタ外から検索したり記録を残したりしにくい構造です。Agent Dump はこのデータベースを読み取り専用で開き、IDE データを変更せずに一覧表示・全文検索・閲覧・JSON エクスポートを実行できます。
 
+```sh
+npx @agent-dump/cli list --days 30 --query 'provider:cursor'
+```
+
 ## インストールまたはインストールせずに実行
 
 ```sh

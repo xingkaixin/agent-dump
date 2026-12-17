@@ -18,6 +18,10 @@ faq:
 
 Agent Dump reads local Google Gemini CLI sessions directly from `~/.gemini/tmp` and exports them to Markdown, structured JSON, or raw source files. Everything stays local and read-only—no Google API key is needed.
 
+```sh
+npx @agent-dump/cli list --days 30 --query 'provider:gemini-cli'
+```
+
 ## Install or run without installing
 
 ```sh

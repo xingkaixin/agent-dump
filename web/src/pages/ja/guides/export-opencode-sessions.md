@@ -18,6 +18,10 @@ faq:
 
 Agent Dump はローカルの OpenCode SQLite データベース（旧スキーマおよび OpenCode 2.x の `session_v2` に対応）を読み取り専用で開きます。`opencode.db` をロックしたり変更したりせずに、セッションの一覧・検索・閲覧・Markdown / JSON エクスポートが可能です。
 
+```sh
+npx @agent-dump/cli list --days 30 --query 'provider:opencode'
+```
+
 ## インストールまたはインストールせずに実行
 
 ```sh

@@ -19,10 +19,10 @@ faq:
 使用 Agent Dump，可以把本机保存的 OpenAI Codex CLI 对话导出为 Markdown、结构化 JSON 或原始 JSONL，也可以直接通过管道复制到剪贴板。全部操作本地只读执行，不需要 OpenAI API Key，不会改动 `~/.codex` 中的任何文件。
 
 ```sh
-# 快速开始：列出 Codex 会话并导出为 Markdown
 npx @agent-dump/cli list --days 30 --query 'provider:codex'
-npx @agent-dump/cli export 'codex://YOUR_SESSION_ID' --format markdown --output ./exports
 ```
+
+直接运行上方命令即可免安装列出本地 Codex 会话，再按下面步骤将任意 `codex://` URI 导出为 Markdown 或 JSON。
 
 ## 1. 安装 Agent Dump
 

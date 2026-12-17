@@ -18,6 +18,10 @@ faq:
 
 Agent Dump 可以直接从本机 `~/.gemini/tmp` 只读读取 Google Gemini CLI 会话，并导出为 Markdown、结构化 JSON 或原始文件。全部在本地完成，不需要配置 Google API Key。
 
+```sh
+npx @agent-dump/cli list --days 30 --query 'provider:gemini-cli'
+```
+
 ## 安装或免安装试用
 
 ```sh

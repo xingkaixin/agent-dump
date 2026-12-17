@@ -23,13 +23,22 @@ test("all articles and their internal links are reachable", async ({
           elements.map((el) => el.getAttribute("href")!),
         );
       for (const href of new Set(links)) {
-        expect((await request.get(href)).ok(), href).toBe(true);
+        const res = await request.get(href);
+        expect(res.ok(), href).toBe(true);
+        const hashIdx = href.indexOf("#");
+        if (hashIdx >= 0) {
+          const hash = decodeURIComponent(href.slice(hashIdx + 1));
+          const html = await res.text();
+          expect(html, `missing anchor #${hash} in ${href}`).toContain(
+            `id="${hash}"`,
+          );
+        }
       }
     }
   }
 });
 
-test("guide quick-install card copies commands and FAQ emits JSON-LD", async ({
+test("guide quick-install card defaults to npx, copies commands, and FAQ emits JSON-LD", async ({
   context,
   page,
 }) => {
@@ -38,11 +47,18 @@ test("guide quick-install card copies commands and FAQ emits JSON-LD", async ({
 
   const installBox = page.locator("[data-guide-install]");
   await expect(installBox).toBeVisible();
-  await installBox.getByRole("button", { name: "npx", exact: true }).click();
+  await expect(
+    installBox.getByRole("button", { name: "npx", exact: true }),
+  ).toHaveAttribute("aria-pressed", "true");
   await installBox.locator("[data-ginst-copy]").click();
   await expect
     .poll(() => page.evaluate(() => navigator.clipboard.readText()))
     .toBe("npx @agent-dump/cli list --days 30");
+  await installBox.getByRole("button", { name: "Homebrew", exact: true }).click();
+  await installBox.locator("[data-ginst-copy]").click();
+  await expect
+    .poll(() => page.evaluate(() => navigator.clipboard.readText()))
+    .toBe("brew install xingkaixin/tap/agent-dump");
   await expect(
     installBox.locator('a[href="https://codesesh.xingkaixin.me/"]'),
   ).toBeVisible();

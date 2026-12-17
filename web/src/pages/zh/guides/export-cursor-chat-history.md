@@ -18,6 +18,10 @@ faq:
 
 Cursor 把本地 Composer 和聊天历史存在内部 SQLite 数据库（`state.vscdb`）里，不方便在编辑器外检索或归档。Agent Dump 以只读方式读取该数据库，让你无需改动 IDE 数据就能列出、全文搜索、浏览并导出 Cursor 对话。
 
+```sh
+npx @agent-dump/cli list --days 30 --query 'provider:cursor'
+```
+
 ## 安装或免安装试用
 
 ```sh
