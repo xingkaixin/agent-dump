@@ -182,15 +182,37 @@ pub(super) fn effective_content<'a>(
     }
 }
 
-pub(super) fn replacement_has_visible_parts(replacement: &Value) -> bool {
+pub(super) fn usage_is_positive(raw: &Value) -> bool {
+    if !raw.is_object() {
+        return false;
+    }
+    let mut message = Message::new(
+        String::new(),
+        "assistant",
+        0,
+        vec![Part::text(String::new(), 0)],
+    );
+    usage(&mut message, raw, Kind::Pi);
+    let mut messages = vec![message];
+    crate::providers::text::clean_messages(&mut messages);
+    !messages.is_empty()
+}
+
+pub(super) fn replacement_survives(
+    replacement: &Value,
+    has_usage: bool,
+) -> bool {
     let content = effective_content(&Value::Null, Some(replacement));
     let parts = content_parts(content, 0);
     if parts.is_empty() {
         return false;
     }
+    if has_usage {
+        return true;
+    }
     let mut messages = vec![Message::new(String::new(), "assistant", 0, parts)];
     crate::providers::text::clean_messages(&mut messages);
-    messages.first().is_some_and(|msg| !msg.parts.is_empty())
+    !messages.is_empty()
 }
 
 pub(super) fn context_edits_from_records<'a>(

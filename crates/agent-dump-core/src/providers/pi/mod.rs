@@ -456,12 +456,16 @@ struct LargeBranchUserMessage {
     model: Option<String>,
     #[serde(default)]
     content: Value,
+    #[serde(default)]
+    usage: Value,
 }
 
 #[derive(serde::Deserialize)]
 struct LargeBranchModelMessage {
     #[serde(default)]
     model: Option<String>,
+    #[serde(default)]
+    usage: Value,
 }
 
 #[derive(serde::Deserialize)]
@@ -490,6 +494,7 @@ struct LargeBranchEntry {
     is_user: bool,
     user_prompt: Option<String>,
     model: Option<String>,
+    has_usage: bool,
 }
 
 fn large_pi_branch_summary(
@@ -516,7 +521,7 @@ fn large_pi_branch_summary(
         if trimmed.is_empty() {
             continue;
         }
-        let (base, is_user, user_prompt, model) =
+        let (base, is_user, user_prompt, model, has_usage) =
             if trimmed.contains("user") || trimmed.contains("\\u") {
                 let Ok(parsed) =
                     serde_json::from_str::<LargeBranchWithUserMessage>(trimmed)
@@ -529,14 +534,16 @@ fn large_pi_branch_summary(
                             .model
                             .map(|m| m.trim().to_owned())
                             .filter(|m| !m.is_empty());
+                        let has_usage = model.is_some()
+                            && transcript::usage_is_positive(&msg.usage);
                         if msg.role == "user" {
                             let prompt = title(&prompt_text(&msg.content));
-                            (parsed.base, true, prompt, model)
+                            (parsed.base, true, prompt, model, has_usage)
                         } else {
-                            (parsed.base, false, None, model)
+                            (parsed.base, false, None, model, has_usage)
                         }
                     }
-                    None => (parsed.base, false, None, None),
+                    None => (parsed.base, false, None, None, false),
                 }
             } else if trimmed.contains("model") {
                 let Ok(parsed) =
@@ -544,19 +551,26 @@ fn large_pi_branch_summary(
                 else {
                     continue;
                 };
-                let model = parsed
-                    .message
-                    .and_then(|msg| msg.model)
-                    .map(|m| m.trim().to_owned())
-                    .filter(|m| !m.is_empty());
-                (parsed.base, false, None, model)
+                let (model, has_usage) = match parsed.message {
+                    Some(msg) => {
+                        let model = msg
+                            .model
+                            .map(|m| m.trim().to_owned())
+                            .filter(|m| !m.is_empty());
+                        let has_usage = model.is_some()
+                            && transcript::usage_is_positive(&msg.usage);
+                        (model, has_usage)
+                    }
+                    None => (None, false),
+                };
+                (parsed.base, false, None, model, has_usage)
             } else {
                 let Ok(parsed) =
                     serde_json::from_str::<LargeBranchHeaderOnly>(trimmed)
                 else {
                     continue;
                 };
-                (parsed, false, None, None)
+                (parsed, false, None, None, false)
             };
         match base.kind.as_str() {
             "session" => {}
@@ -573,6 +587,7 @@ fn large_pi_branch_summary(
                 is_user,
                 user_prompt,
                 model,
+                has_usage,
             }),
         }
     }
@@ -630,8 +645,9 @@ fn large_pi_branch_summary(
                 }
             }
             "message" => {
-                let model_survives = replacement
-                    .is_none_or(transcript::replacement_has_visible_parts);
+                let model_survives = replacement.is_none_or(|rep| {
+                    transcript::replacement_survives(rep, entry.has_usage)
+                });
                 if model.is_empty()
                     && model_survives
                     && let Some(entry_model) = &entry.model
