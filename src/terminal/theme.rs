@@ -90,11 +90,13 @@ fn parse_colorfgbg(value: &str) -> bool {
         .is_some_and(|bg| matches!(bg, 7 | 15))
 }
 
+#[cfg(any(unix, test))]
 const fn is_light_rgb(r: u32, g: u32, b: u32) -> bool {
     // Perceived luma (ITU-R BT.601) against 0.5 on 16-bit channels (0..=65535).
     299 * r + 587 * g + 114 * b > 32_767_500
 }
 
+#[cfg(any(unix, test))]
 fn parse_hex_channel(part: &str) -> Option<u32> {
     if part.is_empty() || part.len() > 4 {
         return None;
@@ -109,6 +111,7 @@ fn parse_hex_channel(part: &str) -> Option<u32> {
     })
 }
 
+#[cfg(any(unix, test))]
 fn parse_color_spec(spec: &str) -> Option<(u32, u32, u32)> {
     let spec = spec.trim();
     if let Some(rest) = spec
@@ -135,6 +138,7 @@ fn parse_color_spec(spec: &str) -> Option<(u32, u32, u32)> {
     None
 }
 
+#[cfg(any(unix, test))]
 fn parse_osc11(buf: &[u8]) -> Option<bool> {
     let mut pos = 0;
     while pos + 5 <= buf.len() {
@@ -158,6 +162,7 @@ fn parse_osc11(buf: &[u8]) -> Option<bool> {
     None
 }
 
+#[cfg(any(unix, test))]
 fn has_da1_end(buf: &[u8]) -> bool {
     let mut pos = 0;
     while pos + 1 < buf.len() {
