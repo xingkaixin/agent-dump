@@ -453,3 +453,47 @@ def test_browse_filter_strip_toggles_and_cited_copy(cli):
             b"source: codex://here-err#msg-1-2\n\n### #1 user\nHereErrorPrompt\n\n### #2 assistant\nPlanStepOne"
         ).decode()
         assert expected_cited in output
+
+
+@pytest.mark.parametrize(
+    ("osc11_reply", "expected_bg", "unexpected_bg"),
+    [
+        ("\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22c", "48;2;252;253;252m", "48;2;16;21;19m"),
+        ("\x1b]11;rgb:1010/1515/1313\x07\x1b[?62;22c", "48;2;16;21;19m", "48;2;252;253;252m"),
+    ],
+)
+def test_interactive_tui_adapts_light_and_dark_via_osc11(cli, osc11_reply, expected_bg, unexpected_bg):
+    cli.environment.pop("COLORFGBG", None)
+    cli.environment.pop("NO_COLOR", None)
+    for path in cli.source.parent.glob("*.jsonl"):
+        path.unlink()
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    session_path = write_jsonl(
+        cli.source.parent / "rollout-theme.jsonl",
+        [
+            header("theme-probe", timestamp=now.isoformat()),
+            message("user", "ThemeProbePrompt", stamp=now.isoformat()),
+        ],
+    )
+    os.utime(session_path, (now.timestamp(), now.timestamp()))
+
+    with terminal(
+        cli,
+        "-i",
+        "-d",
+        "7",
+        "-q",
+        "provider:codex",
+        "--lang",
+        "en",
+        width=100,
+        height=24,
+    ) as (expect, send, finish):
+        expect("\x1b]11;?")
+        send(osc11_reply)
+        expect("ThemeProbePrompt", screen=True)
+        send("q")
+        code, output = finish()
+        assert code == 0
+        assert expected_bg in output
+        assert unexpected_bg not in output

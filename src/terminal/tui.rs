@@ -29,6 +29,7 @@ impl Drop for Restore {
 
 pub(super) fn init() -> crate::Result<ratatui::DefaultTerminal> {
     let terminal = ratatui::try_init()?;
+    super::theme::detect();
     // Register SIGWINCH before the first frame can prompt an immediate resize.
     event::poll(std::time::Duration::ZERO)?;
     execute!(io::stdout(), EnableBracketedPaste)?;
