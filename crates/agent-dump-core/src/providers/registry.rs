@@ -287,7 +287,7 @@ pub fn search_roots() -> crate::Result<Vec<String>> {
     Ok(roots)
 }
 
-fn canonicalize_with_tail(
+pub(crate) fn canonicalize_with_tail(
     path: &std::path::Path,
 ) -> crate::Result<std::path::PathBuf> {
     let abs = std::path::absolute(path)?;
@@ -315,7 +315,10 @@ fn canonicalize_with_tail(
     Ok(resolved)
 }
 
-fn path_within(target: &std::path::Path, root: &std::path::Path) -> bool {
+pub(crate) fn path_within(
+    target: &std::path::Path,
+    root: &std::path::Path,
+) -> bool {
     if target.starts_with(root) {
         return true;
     }

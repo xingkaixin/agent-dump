@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension, Statement, params};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 const SCHEMA_VERSION: i64 = 1;
 const BUSY_TIMEOUT: Duration = Duration::from_millis(500);
@@ -42,58 +42,13 @@ fn remove_sqlite_files(path: &Path) {
     }
 }
 
-fn canonicalize_with_tail(path: &Path) -> Option<PathBuf> {
-    let abs = std::path::absolute(path).ok()?;
-    let mut existing = abs.as_path();
-    let mut tail = Vec::new();
-    while !existing.exists() {
-        let Some(name) = existing.file_name() else {
-            break;
-        };
-        tail.push(name.to_os_string());
-        let Some(parent) = existing.parent() else {
-            break;
-        };
-        existing = parent;
-    }
-    let mut resolved = std::fs::canonicalize(existing)
-        .unwrap_or_else(|_| existing.to_path_buf());
-    for part in tail.into_iter().rev() {
-        resolved.push(part);
-    }
-    Some(resolved)
-}
-
-fn path_within(target: &Path, root: &Path) -> bool {
-    if target.starts_with(root) {
-        return true;
-    }
-    #[cfg(any(target_os = "macos", windows))]
-    {
-        let mut target_parts = target.components();
-        for root_part in root.components() {
-            let Some(target_part) = target_parts.next() else {
-                return false;
-            };
-            let r = root_part.as_os_str().to_string_lossy();
-            let t = target_part.as_os_str().to_string_lossy();
-            if !r.eq_ignore_ascii_case(&t) {
-                return false;
-            }
-        }
-        true
-    }
-    #[cfg(not(any(target_os = "macos", windows)))]
-    {
-        false
-    }
-}
-
 fn inside_selected_sources(
     cache_path: &Path,
     source_paths: &[PathBuf],
 ) -> bool {
-    let Some(target) = canonicalize_with_tail(cache_path) else {
+    let Some(target) =
+        crate::providers::registry::canonicalize_with_tail(cache_path).ok()
+    else {
         return true;
     };
     let mut roots: HashSet<PathBuf> = HashSet::new();
@@ -136,10 +91,12 @@ fn inside_selected_sources(
         }
     }
     for root in roots {
-        let Some(resolved) = canonicalize_with_tail(&root) else {
+        let Some(resolved) =
+            crate::providers::registry::canonicalize_with_tail(&root).ok()
+        else {
             return true;
         };
-        if path_within(&target, &resolved) {
+        if crate::providers::registry::path_within(&target, &resolved) {
             return true;
         }
     }
@@ -402,41 +359,13 @@ pub struct Fingerprinter {
     antigravity_uncacheable_dirs: HashSet<PathBuf>,
 }
 
-fn system_time_nanos(time: SystemTime) -> i128 {
-    match time.duration_since(SystemTime::UNIX_EPOCH) {
-        Ok(duration) => i128::try_from(duration.as_nanos())
-            .expect("Duration nanoseconds fit in i128"),
-        Err(error) => {
-            -(i128::try_from(error.duration().as_nanos())
-                .expect("Duration nanoseconds fit in i128"))
-        }
-    }
-}
-
-#[allow(
-    clippy::unnecessary_wraps,
-    reason = "The portable counterpart can lack creation timestamps"
-)]
-#[cfg(unix)]
-fn changed_time(metadata: &std::fs::Metadata) -> Option<i128> {
-    use std::os::unix::fs::MetadataExt;
-    Some(
-        i128::from(metadata.ctime()) * 1_000_000_000
-            + i128::from(metadata.ctime_nsec()),
-    )
-}
-
-#[cfg(not(unix))]
-fn changed_time(metadata: &std::fs::Metadata) -> Option<i128> {
-    metadata.created().ok().map(system_time_nanos)
-}
-
 fn stat_from_metadata(metadata: &std::fs::Metadata) -> Option<StatState> {
-    let mtime_ns = system_time_nanos(metadata.modified().ok()?);
+    let mtime_ns =
+        crate::storage::source_io::system_time_nanos(metadata.modified().ok()?);
     Some(StatState::Present {
         is_dir: metadata.is_dir(),
         mtime_ns,
-        ctime_ns: changed_time(metadata),
+        ctime_ns: crate::storage::source_io::changed_time(metadata),
         size: metadata.len(),
     })
 }
