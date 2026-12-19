@@ -173,12 +173,14 @@ mod tests {
     fn system_time_nanos_handles_epoch_post_and_pre_epoch() {
         assert_eq!(system_time_nanos(SystemTime::UNIX_EPOCH), 0);
 
-        let delta = Duration::new(12, 345_678_901);
+        // Use a multiple of 100ns so Windows `SystemTime` (`FILETIME`, 100ns
+        // resolution) represents the timestamp without truncation.
+        let delta = Duration::new(12, 345_678_900);
         let post = SystemTime::UNIX_EPOCH + delta;
-        assert_eq!(system_time_nanos(post), 12_345_678_901);
+        assert_eq!(system_time_nanos(post), 12_345_678_900);
 
         if let Some(pre) = SystemTime::UNIX_EPOCH.checked_sub(delta) {
-            assert_eq!(system_time_nanos(pre), -12_345_678_901);
+            assert_eq!(system_time_nanos(pre), -12_345_678_900);
         }
     }
 
