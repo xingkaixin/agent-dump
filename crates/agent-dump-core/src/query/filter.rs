@@ -662,7 +662,7 @@ mod tests {
             assert_eq!(selection.matches.len(), 1);
             assert_eq!(selection.matches[0].group, 0);
             assert_eq!(selection.matches[0].session, 1);
-            assert_eq!(selection.matches[0].rank, 0.0);
+            assert_eq!(selection.matches[0].rank.to_bits(), 0.0_f64.to_bits());
         }
     }
 
