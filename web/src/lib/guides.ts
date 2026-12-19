@@ -126,6 +126,7 @@ export const guideUi = {
     companionPrompt: "Want to replay and search sessions in a Web UI?",
     companionAction: "Try CodeSesh",
     providerGuideLabel: "Guide",
+    tableRegion: "Data table",
     categories: {
       export: "Export & archive",
       search: "Search & read",
@@ -160,6 +161,7 @@ export const guideUi = {
     companionPrompt: "想在 Web UI 里回放和搜索对话？",
     companionAction: "试试 CodeSesh",
     providerGuideLabel: "指南",
+    tableRegion: "数据表格",
     categories: {
       export: "导出与归档",
       search: "搜索与阅读",
@@ -194,6 +196,7 @@ export const guideUi = {
     companionPrompt: "Web UI でセッションを再生・検索したいですか？",
     companionAction: "CodeSesh を試す",
     providerGuideLabel: "ガイド",
+    tableRegion: "データテーブル",
     categories: {
       export: "エクスポート",
       search: "検索と閲覧",

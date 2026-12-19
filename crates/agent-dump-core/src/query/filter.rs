@@ -1,8 +1,10 @@
 use crate::query::Query;
+use crate::query::index::{IndexGroup, SearchIndex};
 use crate::query::scanner::ScannedProvider;
 use crate::query::text::{Mode, TextQuery};
 use crate::session::cache::SessionDataCache;
 use crate::session::{Session, SessionData};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 
@@ -101,6 +103,74 @@ pub fn select(
     Ok(selection)
 }
 
+struct ScopedGroups<'a> {
+    positions: HashMap<(String, String), (usize, usize)>,
+    groups: Vec<(&'a ScannedProvider, Cow<'a, [Session]>)>,
+}
+
+const fn scope_indexing_by_path(query: &Query, text: &TextQuery) -> bool {
+    query.path.is_some() && text.literals.is_empty()
+}
+
+fn collect_scoped_groups<'a>(
+    groups: &'a [ScannedProvider],
+    query: &Query,
+    text: &TextQuery,
+) -> ScopedGroups<'a> {
+    let mut positions = HashMap::new();
+    let mut scoped_groups = Vec::with_capacity(groups.len());
+    let filter_by_path = query.path.is_some();
+    let scope_indexing = scope_indexing_by_path(query, text);
+    for (g, group) in groups.iter().enumerate() {
+        if !filter_by_path {
+            if group.sessions.is_empty() {
+                continue;
+            }
+            for (s, session) in group.sessions.iter().enumerate() {
+                positions.insert(
+                    (group.info.name.to_owned(), session.id.clone()),
+                    (g, s),
+                );
+            }
+            scoped_groups
+                .push((group, Cow::Borrowed(group.sessions.as_slice())));
+            continue;
+        }
+        if !scope_indexing {
+            for (s, session) in group.sessions.iter().enumerate() {
+                if query.includes_path(&session.directory) {
+                    positions.insert(
+                        (group.info.name.to_owned(), session.id.clone()),
+                        (g, s),
+                    );
+                }
+            }
+            if !group.sessions.is_empty() {
+                scoped_groups
+                    .push((group, Cow::Borrowed(group.sessions.as_slice())));
+            }
+            continue;
+        }
+        let mut matched = Vec::new();
+        for (s, session) in group.sessions.iter().enumerate() {
+            if query.includes_path(&session.directory) {
+                positions.insert(
+                    (group.info.name.to_owned(), session.id.clone()),
+                    (g, s),
+                );
+                matched.push(session.clone());
+            }
+        }
+        if !matched.is_empty() {
+            scoped_groups.push((group, Cow::Owned(matched)));
+        }
+    }
+    ScopedGroups {
+        positions,
+        groups: scoped_groups,
+    }
+}
+
 fn indexed(
     groups: &[ScannedProvider],
     query: &Query,
@@ -108,32 +178,54 @@ fn indexed(
     zh: bool,
     warnings: &mut impl Write,
 ) -> crate::Result<Selection> {
-    let mut positions = HashMap::new();
-    for (g, group) in groups.iter().enumerate() {
-        for (s, session) in group.sessions.iter().enumerate() {
-            if query.includes_path(&session.directory) {
-                positions.insert(
-                    (group.info.name.to_owned(), session.id.clone()),
-                    (g, s),
-                );
-            }
-        }
-    }
-    if positions.is_empty() {
+    let scoped = collect_scoped_groups(groups, query, text);
+    if scoped.positions.is_empty() {
         return Ok(Selection::default());
     }
-    let mut index = crate::query::index::SearchIndex::open()?;
+    let mut index = SearchIndex::open()?;
+    indexed_scoped(&mut index, groups, scoped, query, text, zh, warnings)
+}
+
+#[cfg(test)]
+fn indexed_with(
+    index: &mut SearchIndex,
+    groups: &[ScannedProvider],
+    query: &Query,
+    text: &TextQuery,
+    zh: bool,
+    warnings: &mut impl Write,
+) -> crate::Result<Selection> {
+    let scoped = collect_scoped_groups(groups, query, text);
+    if scoped.positions.is_empty() {
+        return Ok(Selection::default());
+    }
+    indexed_scoped(index, groups, scoped, query, text, zh, warnings)
+}
+
+fn indexed_scoped(
+    index: &mut SearchIndex,
+    groups: &[ScannedProvider],
+    scoped: ScopedGroups<'_>,
+    query: &Query,
+    text: &TextQuery,
+    zh: bool,
+    warnings: &mut impl Write,
+) -> crate::Result<Selection> {
+    let ScopedGroups {
+        positions,
+        groups: scoped_groups,
+    } = scoped;
     let mut selection = Selection::default();
-    let index_groups: Vec<_> = groups
+    let index_groups: Vec<_> = scoped_groups
         .iter()
-        .map(|group| crate::query::index::IndexGroup {
+        .map(|(group, sessions)| IndexGroup {
             info: group.info,
             provider: group.provider.as_ref(),
-            sessions: &group.sessions,
+            sessions: sessions.as_ref(),
         })
         .collect();
     let outcomes = index.update_groups(&index_groups, zh, warnings)?;
-    for (group, (_, failed)) in groups.iter().zip(outcomes) {
+    for ((group, _), (_, failed)) in scoped_groups.iter().zip(outcomes) {
         for id in failed {
             let key = (group.info.name.to_owned(), id);
             if positions.contains_key(&key) {
@@ -325,5 +417,623 @@ fn evidence(
             &crate::query::transcript::searchable(data),
         ])
         .map(|e| (e.snippet, if e.title_matches { 1.0 } else { 0.0 }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::contract::{
+        DiagnosticSink, Discovery, Lookup, Provider, ProviderInfo, SearchRoots,
+        Window,
+    };
+    use crate::query::HasFlag;
+    use crate::session::timestamp::Timestamp;
+    use crate::session::{Message, Part, Stats};
+    use std::collections::BTreeSet;
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+
+    type ReadFn =
+        Box<dyn Fn(&Session) -> crate::Result<Vec<Message>> + Send + Sync>;
+
+    struct MockProvider {
+        reads: Arc<Mutex<Vec<String>>>,
+        reader: ReadFn,
+    }
+
+    impl MockProvider {
+        fn new(
+            reads: Arc<Mutex<Vec<String>>>,
+            reader: impl Fn(&Session) -> crate::Result<String>
+            + Send
+            + Sync
+            + 'static,
+        ) -> Self {
+            Self::with_messages(reads, move |session| {
+                let body = reader(session)?;
+                Ok(vec![Message::new(
+                    "m1".into(),
+                    "user",
+                    0,
+                    vec![Part::text(body, 0)],
+                )])
+            })
+        }
+
+        fn with_messages(
+            reads: Arc<Mutex<Vec<String>>>,
+            reader: impl Fn(&Session) -> crate::Result<Vec<Message>>
+            + Send
+            + Sync
+            + 'static,
+        ) -> Self {
+            Self {
+                reads,
+                reader: Box::new(reader),
+            }
+        }
+    }
+
+    impl Provider for MockProvider {
+        fn discover(
+            &mut self,
+            _: Window,
+            _: &mut DiagnosticSink<'_>,
+        ) -> crate::Result<Discovery> {
+            unreachable!()
+        }
+
+        fn find(
+            &mut self,
+            _: &str,
+            _: &mut DiagnosticSink<'_>,
+        ) -> crate::Result<Lookup> {
+            unreachable!()
+        }
+
+        fn read(
+            &self,
+            session: &Session,
+            _: bool,
+            _: &mut DiagnosticSink<'_>,
+        ) -> crate::Result<SessionData> {
+            self.reads.lock().unwrap().push(session.id.clone());
+            let messages = (self.reader)(session)?;
+            Ok(session.payload(messages, Stats::default()))
+        }
+
+        fn source_root(&self) -> &Path {
+            Path::new(".")
+        }
+
+        fn select_source(&mut self) -> crate::Result<Option<&Path>> {
+            Ok(None)
+        }
+
+        fn search_roots(&self) -> crate::Result<SearchRoots> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn provider_info(name: &str) -> &'static ProviderInfo {
+        &crate::providers::registry::for_name(name).unwrap().info
+    }
+
+    fn make_session(
+        root: &Path,
+        id: &str,
+        title: &str,
+        directory: &Path,
+    ) -> Session {
+        let mut session = Session::new(
+            id.into(),
+            title.into(),
+            root.join(format!("{id}.jsonl")),
+            Timestamp::UNIX_EPOCH,
+            Timestamp::UNIX_EPOCH,
+        );
+        session.directory = directory.to_string_lossy().into_owned();
+        session
+    }
+
+    fn facet_message(
+        body: &str,
+        file_path: Option<&str>,
+        is_error: bool,
+        model: Option<&str>,
+    ) -> Message {
+        let mut parts = vec![Part::text(body.into(), 0)];
+        if file_path.is_some() || is_error {
+            let mut state = serde_json::Map::new();
+            if is_error {
+                state.insert("status".into(), serde_json::json!("error"));
+            }
+            if let Some(path) = file_path {
+                state.insert(
+                    "input".into(),
+                    serde_json::json!({ "file_path": path }),
+                );
+            }
+            parts.push(Part::tool(
+                "exec_command",
+                "call_1",
+                serde_json::Value::Object(state),
+                0,
+            ));
+        }
+        let mut message = Message::new("m1".into(), "assistant", 0, parts);
+        if let Some(model) = model {
+            message.model = Some(serde_json::json!(model));
+        }
+        message
+    }
+
+    #[test]
+    fn path_filtered_facet_query_never_reads_out_of_path_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let in_path = dir.path().join("project-a");
+        let out_path = dir.path().join("project-b");
+        std::fs::create_dir_all(&in_path).unwrap();
+        std::fs::create_dir_all(&out_path).unwrap();
+
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let in_path_str = in_path.to_string_lossy().into_owned();
+        let provider =
+            MockProvider::with_messages(Arc::clone(&reads), move |session| {
+                assert_eq!(
+                    session.directory, in_path_str,
+                    "out-of-path session {} must not be read",
+                    session.id
+                );
+                let msg = match session.id.as_str() {
+                    "in-1" => facet_message(
+                        "auth failure",
+                        Some("src/auth/login.rs"),
+                        true,
+                        Some("gpt-5-codex"),
+                    ),
+                    "in-2" => facet_message(
+                        "docs update",
+                        Some("docs/guide.md"),
+                        false,
+                        Some("claude-sonnet-4"),
+                    ),
+                    other => panic!("unexpected session {other}"),
+                };
+                Ok(vec![msg])
+            });
+
+        let groups = vec![ScannedProvider {
+            info: provider_info("codex"),
+            provider: Box::new(provider),
+            sessions: vec![
+                make_session(dir.path(), "out-1", "Out One", &out_path),
+                make_session(dir.path(), "in-1", "In One", &in_path),
+                make_session(dir.path(), "out-2", "Out Two", &out_path),
+                make_session(dir.path(), "in-2", "In Two", &in_path),
+            ],
+        }];
+
+        let scoped_path =
+            crate::query::project_path(&in_path.to_string_lossy()).unwrap();
+        let text = TextQuery::new("", Mode::Terms);
+
+        let facet_queries = [
+            Query {
+                path: Some(scoped_path.clone()),
+                has: BTreeSet::from([HasFlag::Error]),
+                ..Query::default()
+            },
+            Query {
+                path: Some(scoped_path.clone()),
+                files: Some(BTreeSet::from(["login.rs".into()])),
+                ..Query::default()
+            },
+            Query {
+                path: Some(scoped_path),
+                models: Some(BTreeSet::from(["gpt-5".into()])),
+                ..Query::default()
+            },
+        ];
+
+        for (case_idx, query) in facet_queries.iter().enumerate() {
+            reads.lock().unwrap().clear();
+            let mut index = SearchIndex::at(
+                &dir.path().join(format!("index-{case_idx}.db")),
+            )
+            .unwrap();
+            let mut warnings = Vec::new();
+
+            let selection = indexed_with(
+                &mut index,
+                &groups,
+                query,
+                &text,
+                false,
+                &mut warnings,
+            )
+            .unwrap();
+
+            let mut read_ids = reads.lock().unwrap().clone();
+            read_ids.sort();
+            assert_eq!(read_ids, vec!["in-1", "in-2"]);
+            assert!(selection.failures.is_empty());
+            assert_eq!(selection.matches.len(), 1);
+            assert_eq!(selection.matches[0].group, 0);
+            assert_eq!(selection.matches[0].session, 1);
+            assert_eq!(selection.matches[0].rank.to_bits(), 0.0_f64.to_bits());
+        }
+    }
+
+    #[test]
+    fn unfiltered_query_reads_all_sessions_across_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_a = dir.path().join("alpha");
+        let dir_b = dir.path().join("beta");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let reads_a = Arc::new(Mutex::new(Vec::new()));
+        let reads_b = Arc::new(Mutex::new(Vec::new()));
+        let groups = vec![
+            ScannedProvider {
+                info: provider_info("codex"),
+                provider: Box::new(MockProvider::new(
+                    Arc::clone(&reads_a),
+                    |s| Ok(format!("shared keyword in {}", s.id)),
+                )),
+                sessions: vec![
+                    make_session(dir.path(), "a1", "Alpha 1", &dir_a),
+                    make_session(dir.path(), "a2", "Alpha 2", &dir_b),
+                ],
+            },
+            ScannedProvider {
+                info: provider_info("claudecode"),
+                provider: Box::new(MockProvider::new(
+                    Arc::clone(&reads_b),
+                    |s| Ok(format!("shared keyword in {}", s.id)),
+                )),
+                sessions: vec![make_session(
+                    dir.path(),
+                    "b1",
+                    "Beta 1",
+                    &dir_b,
+                )],
+            },
+        ];
+
+        let query = Query {
+            keyword: Some("keyword".into()),
+            ..Query::default()
+        };
+        let text = TextQuery::new("keyword", Mode::Terms);
+        let mut index = SearchIndex::at(&dir.path().join("index.db")).unwrap();
+        let mut warnings = Vec::new();
+
+        let selection = indexed_with(
+            &mut index,
+            &groups,
+            &query,
+            &text,
+            false,
+            &mut warnings,
+        )
+        .unwrap();
+
+        let mut read_a = reads_a.lock().unwrap().clone();
+        read_a.sort();
+        assert_eq!(read_a, vec!["a1", "a2"]);
+        assert_eq!(*reads_b.lock().unwrap(), vec!["b1"]);
+
+        let mut matched: Vec<(usize, usize)> = selection
+            .matches
+            .iter()
+            .map(|m| (m.group, m.session))
+            .collect();
+        matched.sort_unstable();
+        assert_eq!(matched, vec![(0, 0), (0, 1), (1, 0)]);
+    }
+
+    #[test]
+    fn multi_provider_facet_query_skips_empty_match_provider_and_zips_outcomes_accurately()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target-repo");
+        let other = dir.path().join("other-repo");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+
+        let reads_first = Arc::new(Mutex::new(Vec::new()));
+        let reads_second = Arc::new(Mutex::new(Vec::new()));
+
+        let groups = vec![
+            ScannedProvider {
+                info: provider_info("codex"),
+                provider: Box::new(MockProvider::with_messages(
+                    Arc::clone(&reads_first),
+                    |session| {
+                        panic!(
+                            "provider with zero matching sessions must not be \
+                             read (got {})",
+                            session.id
+                        )
+                    },
+                )),
+                sessions: vec![
+                    make_session(dir.path(), "codex-out-1", "Other 1", &other),
+                    make_session(dir.path(), "codex-out-2", "Other 2", &other),
+                ],
+            },
+            ScannedProvider {
+                info: provider_info("claudecode"),
+                provider: Box::new(MockProvider::with_messages(
+                    Arc::clone(&reads_second),
+                    |session| {
+                        if session.id == "claude-bad" {
+                            return Err("corrupt transcript".into());
+                        }
+                        Ok(vec![facet_message(
+                            "tool error",
+                            None,
+                            true,
+                            Some("claude-sonnet-4"),
+                        )])
+                    },
+                )),
+                sessions: vec![
+                    make_session(dir.path(), "claude-out", "Out", &other),
+                    make_session(dir.path(), "claude-ok", "Ok", &target),
+                    make_session(dir.path(), "claude-bad", "Bad", &target),
+                ],
+            },
+        ];
+
+        let query = Query {
+            path: Some(
+                crate::query::project_path(&target.to_string_lossy()).unwrap(),
+            ),
+            has: BTreeSet::from([HasFlag::Error]),
+            ..Query::default()
+        };
+        let text = TextQuery::new("", Mode::Terms);
+        let mut index = SearchIndex::at(&dir.path().join("index.db")).unwrap();
+        let mut warnings = Vec::new();
+
+        let selection = indexed_with(
+            &mut index,
+            &groups,
+            &query,
+            &text,
+            false,
+            &mut warnings,
+        )
+        .unwrap();
+
+        assert!(reads_first.lock().unwrap().is_empty());
+        let mut read_second = reads_second.lock().unwrap().clone();
+        read_second.sort();
+        assert_eq!(read_second, vec!["claude-bad", "claude-ok"]);
+
+        assert_eq!(selection.matches.len(), 1);
+        assert_eq!(selection.matches[0].group, 1);
+        assert_eq!(selection.matches[0].session, 1);
+        assert_eq!(
+            selection.failures,
+            HashSet::from([("claudecode".into(), "claude-bad".into())])
+        );
+    }
+
+    #[test]
+    fn selection_failures_records_only_in_path_read_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("wanted");
+        let other = dir.path().join("ignored");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let groups = vec![ScannedProvider {
+            info: provider_info("codex"),
+            provider: Box::new(MockProvider::with_messages(
+                Arc::clone(&reads),
+                |s| {
+                    if s.id.starts_with("bad-") {
+                        return Err("read error".into());
+                    }
+                    Ok(vec![facet_message("failed command", None, true, None)])
+                },
+            )),
+            sessions: vec![
+                make_session(dir.path(), "bad-out", "Bad Out", &other),
+                make_session(dir.path(), "bad-in", "Bad In", &target),
+                make_session(dir.path(), "good-in", "Good In", &target),
+            ],
+        }];
+
+        let query = Query {
+            path: Some(
+                crate::query::project_path(&target.to_string_lossy()).unwrap(),
+            ),
+            has: BTreeSet::from([HasFlag::Error]),
+            ..Query::default()
+        };
+        let text = TextQuery::new("", Mode::Terms);
+        let mut index = SearchIndex::at(&dir.path().join("index.db")).unwrap();
+        let mut warnings = Vec::new();
+
+        let selection = indexed_with(
+            &mut index,
+            &groups,
+            &query,
+            &text,
+            false,
+            &mut warnings,
+        )
+        .unwrap();
+
+        let mut read_ids = reads.lock().unwrap().clone();
+        read_ids.sort();
+        assert_eq!(read_ids, vec!["bad-in", "good-in"]);
+        assert_eq!(
+            selection.failures,
+            HashSet::from([("codex".into(), "bad-in".into())])
+        );
+        assert_eq!(selection.matches.len(), 1);
+        assert_eq!(selection.matches[0].group, 0);
+        assert_eq!(selection.matches[0].session, 2);
+    }
+
+    #[test]
+    fn cold_index_path_filtered_facet_query_only_reads_matching_subset() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("active-project");
+        let other = dir.path().join("archive-project");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+
+        let mut sessions = Vec::with_capacity(303);
+        for i in 0..300 {
+            sessions.push(make_session(
+                dir.path(),
+                &format!("out-{i:03}"),
+                "Archived session",
+                &other,
+            ));
+        }
+        for i in 0..3 {
+            sessions.push(make_session(
+                dir.path(),
+                &format!("in-{i}"),
+                "Active session",
+                &target,
+            ));
+        }
+
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let payload = "alpha beta gamma delta ".repeat(64);
+        let groups = vec![ScannedProvider {
+            info: provider_info("codex"),
+            provider: Box::new(MockProvider::with_messages(
+                Arc::clone(&reads),
+                move |s| {
+                    Ok(vec![facet_message(
+                        &format!("{payload} {}", s.id),
+                        Some("src/main.rs"),
+                        true,
+                        Some("gpt-5-codex"),
+                    )])
+                },
+            )),
+            sessions,
+        }];
+
+        let query = Query {
+            path: Some(
+                crate::query::project_path(&target.to_string_lossy()).unwrap(),
+            ),
+            has: BTreeSet::from([HasFlag::Error]),
+            ..Query::default()
+        };
+        let text = TextQuery::new("", Mode::Terms);
+        let mut index = SearchIndex::at(&dir.path().join("index.db")).unwrap();
+        let mut warnings = Vec::new();
+
+        let selection = indexed_with(
+            &mut index,
+            &groups,
+            &query,
+            &text,
+            false,
+            &mut warnings,
+        )
+        .unwrap();
+
+        let mut read_ids = reads.lock().unwrap().clone();
+        read_ids.sort();
+        assert_eq!(read_ids, vec!["in-0", "in-1", "in-2"]);
+        assert_eq!(selection.matches.len(), 3);
+        assert!(selection.failures.is_empty());
+    }
+
+    #[test]
+    fn cold_keyword_search_preserves_global_bm25_corpus_parity_with_path_filter()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let in_path = dir.path().join("project-a");
+        let out_path = dir.path().join("project-b");
+        std::fs::create_dir_all(&in_path).unwrap();
+        std::fs::create_dir_all(&out_path).unwrap();
+
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let groups = vec![ScannedProvider {
+            info: provider_info("codex"),
+            provider: Box::new(MockProvider::new(Arc::clone(&reads), |s| {
+                Ok(format!("payload body for {}", s.id))
+            })),
+            sessions: vec![
+                make_session(dir.path(), "in-1", "In One", &in_path),
+                make_session(dir.path(), "out-1", "Out One", &out_path),
+                make_session(dir.path(), "out-2", "Out Two", &out_path),
+            ],
+        }];
+
+        let scoped_path =
+            crate::query::project_path(&in_path.to_string_lossy()).unwrap();
+        for (idx, mode) in [Mode::Terms, Mode::Phrase].into_iter().enumerate() {
+            reads.lock().unwrap().clear();
+            let scoped_query = Query {
+                keyword: Some("payload".into()),
+                mode,
+                path: Some(scoped_path.clone()),
+                ..Query::default()
+            };
+            let full_query = Query {
+                keyword: Some("payload".into()),
+                mode,
+                ..Query::default()
+            };
+            let text = TextQuery::new("payload", Mode::Terms);
+            let mut index =
+                SearchIndex::at(&dir.path().join(format!("bm25-{idx}.db")))
+                    .unwrap();
+            let mut warnings = Vec::new();
+
+            let scoped = indexed_with(
+                &mut index,
+                &groups,
+                &scoped_query,
+                &text,
+                false,
+                &mut warnings,
+            )
+            .unwrap();
+            let mut read_ids = reads.lock().unwrap().clone();
+            read_ids.sort();
+            assert_eq!(read_ids, vec!["in-1", "out-1", "out-2"]);
+
+            let full = indexed_with(
+                &mut index,
+                &groups,
+                &full_query,
+                &text,
+                false,
+                &mut warnings,
+            )
+            .unwrap();
+
+            assert_eq!(scoped.matches.len(), 1);
+            assert_eq!(scoped.matches[0].group, 0);
+            assert_eq!(scoped.matches[0].session, 0);
+            let in_full = full
+                .matches
+                .iter()
+                .find(|m| m.group == 0 && m.session == 0)
+                .expect("in-1 should match in full search");
+            assert_eq!(
+                scoped.matches[0].rank.to_bits(),
+                in_full.rank.to_bits()
+            );
+        }
     }
 }

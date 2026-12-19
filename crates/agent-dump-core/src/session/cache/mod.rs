@@ -75,14 +75,7 @@ impl SessionSignal {
             match source.modified {
                 Some(time) => {
                     let nanos =
-                        match time.duration_since(SystemTime::UNIX_EPOCH) {
-                            Ok(duration) => i128::try_from(duration.as_nanos())
-                                .expect("Duration nanoseconds fit in i128"),
-                            Err(error) => {
-                                -(i128::try_from(error.duration().as_nanos())
-                                    .expect("Duration nanoseconds fit in i128"))
-                            }
-                        };
+                        crate::storage::source_io::system_time_nanos(time);
                     let _ = write!(encoded, "{nanos}");
                 }
                 None => encoded.push_str("null"),
@@ -156,35 +149,11 @@ pub fn stat_path(path: &Path) -> StatEntry {
         metadata
             .as_ref()
             .and_then(|metadata| metadata.modified().ok()),
-        metadata.as_ref().and_then(changed_time),
+        metadata
+            .as_ref()
+            .and_then(crate::storage::source_io::changed_time),
         metadata.map(|metadata| metadata.len()),
     )
-}
-
-#[allow(
-    clippy::unnecessary_wraps,
-    reason = "The portable counterpart can lack creation timestamps"
-)]
-#[cfg(unix)]
-fn changed_time(metadata: &std::fs::Metadata) -> Option<i128> {
-    use std::os::unix::fs::MetadataExt;
-    Some(
-        i128::from(metadata.ctime()) * 1_000_000_000
-            + i128::from(metadata.ctime_nsec()),
-    )
-}
-
-#[cfg(not(unix))]
-fn changed_time(metadata: &std::fs::Metadata) -> Option<i128> {
-    let created = metadata.created().ok()?;
-    Some(match created.duration_since(SystemTime::UNIX_EPOCH) {
-        Ok(duration) => i128::try_from(duration.as_nanos())
-            .expect("Duration nanoseconds fit in i128"),
-        Err(error) => {
-            -(i128::try_from(error.duration().as_nanos())
-                .expect("Duration nanoseconds fit in i128"))
-        }
-    })
 }
 
 #[derive(Clone, Debug)]
