@@ -105,6 +105,23 @@ pub fn window(
     after: usize,
     zh: bool,
 ) -> crate::Result<Range<usize>> {
+    if !locator.contains(':') {
+        return Err(
+            crate::output::i18n::t("MESSAGE_LOCATOR_INVALID", zh, &[]).into()
+        );
+    }
+    let revision = revision(data)?;
+    window_with_revision(data, &revision, locator, before, after, zh)
+}
+
+pub fn window_with_revision(
+    data: &SessionData,
+    revision: &str,
+    locator: &str,
+    before: usize,
+    after: usize,
+    zh: bool,
+) -> crate::Result<Range<usize>> {
     let Some((expected, position)) = locator.split_once(':') else {
         return Err(
             crate::output::i18n::t("MESSAGE_LOCATOR_INVALID", zh, &[]).into()
@@ -114,7 +131,7 @@ pub fn window(
         .parse::<usize>()
         .ok()
         .filter(|p| *p > 0 && *p <= data.messages.len());
-    if expected != revision(data)? || position.is_none() {
+    if expected != revision || position.is_none() {
         return Err(
             crate::output::i18n::t("MESSAGE_LOCATOR_STALE", zh, &[]).into()
         );
@@ -125,4 +142,74 @@ pub fn window(
             .saturating_add(after)
             .saturating_add(1)
             .min(data.messages.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::{Message, Part, Stats};
+
+    fn sample_data() -> SessionData {
+        let messages = vec![
+            Message::new(
+                "m1".into(),
+                "user",
+                1,
+                vec![Part::text("first".into(), 1)],
+            ),
+            Message::new(
+                "m2".into(),
+                "assistant",
+                2,
+                vec![Part::text("second".into(), 2)],
+            ),
+            Message::new(
+                "m3".into(),
+                "user",
+                3,
+                vec![Part::text("third".into(), 3)],
+            ),
+        ];
+        SessionData {
+            extra: serde_json::Map::default(),
+            id: "s1".into(),
+            title: "t".into(),
+            slug: serde_json::Value::Null,
+            directory: serde_json::Value::Null,
+            version: serde_json::Value::Null,
+            time_created: 1,
+            time_updated: 3,
+            summary_files: serde_json::Value::Null,
+            metadata: None,
+            stats: Stats {
+                message_count: messages.len(),
+                ..Stats::default()
+            },
+            messages,
+        }
+    }
+
+    #[test]
+    fn window_with_revision_matches_window_and_rejects_stale_or_invalid() {
+        let data = sample_data();
+        let rev = revision(&data).unwrap();
+        let locator = format!("{rev}:2");
+
+        assert_eq!(
+            window_with_revision(&data, &rev, &locator, 1, 1, false).unwrap(),
+            window(&data, &locator, 1, 1, false).unwrap()
+        );
+        assert_eq!(
+            window_with_revision(&data, "wrong-rev", &locator, 1, 1, false)
+                .unwrap_err()
+                .to_string(),
+            crate::output::i18n::t("MESSAGE_LOCATOR_STALE", false, &[])
+        );
+        assert_eq!(
+            window_with_revision(&data, &rev, "bad-locator", 1, 1, false)
+                .unwrap_err()
+                .to_string(),
+            crate::output::i18n::t("MESSAGE_LOCATOR_INVALID", false, &[])
+        );
+    }
 }
