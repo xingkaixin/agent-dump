@@ -210,7 +210,7 @@ const content =
               </button>
             ))}
           </div>
-          <div class="ginst-cmd">
+          <div class="ginst-cmd" data-surface="dark">
             <span class="ginst-sig" aria-hidden="true">$</span>
             <code data-ginst-display>{quickInstallMethods[0].code}</code>
             <button
@@ -383,6 +383,7 @@ const content =
       const target = nearestHeadingId(pre);
       const wrapper = document.createElement("div");
       wrapper.className = "guide-code";
+      wrapper.dataset.surface = "dark";
       pre.before(wrapper);
       const bar = document.createElement("div");
       bar.className = "gcode-bar";

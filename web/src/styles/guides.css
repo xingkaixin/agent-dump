@@ -137,7 +137,7 @@
   min-height: 40px;
   padding: 0 14px;
   border-radius: 20px;
-  border: 1px solid var(--line-strong);
+  border: 1px solid var(--line-control);
   background: var(--bg);
   font-size: 13.5px;
   font-weight: 600;
@@ -175,7 +175,7 @@
   min-height: 40px;
   padding: 0 14px;
   border-radius: 12px;
-  border: 1px solid var(--line-strong);
+  border: 1px solid var(--line-control);
   background: var(--card);
   color: var(--mfg);
   transition:
@@ -766,7 +766,7 @@
   min-height: 36px;
   padding: 0 12px;
   border-radius: 8px;
-  border: 1px solid var(--line-strong);
+  border: 1px solid var(--line-control);
   background: var(--card);
   font: 500 12.5px/1 var(--mono);
   color: var(--fg2);
