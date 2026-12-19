@@ -1530,6 +1530,13 @@ impl SearchIndex {
         Ok(matched)
     }
 
+    /// Returns `true` when `search(query, _)` computes BM25-style scores from
+    /// global `index_state` document counts (FTS-backed queries), rather than
+    /// local literal-scan scores.
+    pub(crate) fn uses_global_corpus_scores(query: &TextQuery) -> bool {
+        !matches!(search_plan(query), SearchPlan::Fallback)
+    }
+
     pub fn search(
         &self,
         query: &TextQuery,

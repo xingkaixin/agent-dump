@@ -108,13 +108,22 @@ struct ScopedGroups<'a> {
     groups: Vec<(&'a ScannedProvider, Cow<'a, [Session]>)>,
 }
 
+fn scope_indexing_by_path(query: &Query, text: &TextQuery) -> bool {
+    query.path.is_some()
+        && !(query.mode == Mode::Terms
+            && !text.literals.is_empty()
+            && SearchIndex::uses_global_corpus_scores(text))
+}
+
 fn collect_scoped_groups<'a>(
     groups: &'a [ScannedProvider],
     query: &Query,
+    text: &TextQuery,
 ) -> ScopedGroups<'a> {
     let mut positions = HashMap::new();
     let mut scoped_groups = Vec::with_capacity(groups.len());
     let filter_by_path = query.path.is_some();
+    let scope_indexing = scope_indexing_by_path(query, text);
     for (g, group) in groups.iter().enumerate() {
         if !filter_by_path {
             if group.sessions.is_empty() {
@@ -128,6 +137,21 @@ fn collect_scoped_groups<'a>(
             }
             scoped_groups
                 .push((group, Cow::Borrowed(group.sessions.as_slice())));
+            continue;
+        }
+        if !scope_indexing {
+            for (s, session) in group.sessions.iter().enumerate() {
+                if query.includes_path(&session.directory) {
+                    positions.insert(
+                        (group.info.name.to_owned(), session.id.clone()),
+                        (g, s),
+                    );
+                }
+            }
+            if !group.sessions.is_empty() {
+                scoped_groups
+                    .push((group, Cow::Borrowed(group.sessions.as_slice())));
+            }
             continue;
         }
         let mut matched = Vec::new();
@@ -157,7 +181,7 @@ fn indexed(
     zh: bool,
     warnings: &mut impl Write,
 ) -> crate::Result<Selection> {
-    let scoped = collect_scoped_groups(groups, query);
+    let scoped = collect_scoped_groups(groups, query, text);
     if scoped.positions.is_empty() {
         return Ok(Selection::default());
     }
@@ -174,7 +198,7 @@ fn indexed_with(
     zh: bool,
     warnings: &mut impl Write,
 ) -> crate::Result<Selection> {
-    let scoped = collect_scoped_groups(groups, query);
+    let scoped = collect_scoped_groups(groups, query, text);
     if scoped.positions.is_empty() {
         return Ok(Selection::default());
     }
@@ -841,5 +865,124 @@ mod tests {
         assert_eq!(read_ids, vec!["in-0", "in-1", "in-2"]);
         assert_eq!(selection.matches.len(), 3);
         assert!(selection.failures.is_empty());
+    }
+
+    #[test]
+    fn cold_terms_fts_search_retains_global_rank_with_path_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let in_path = dir.path().join("project-a");
+        let out_path = dir.path().join("project-b");
+        std::fs::create_dir_all(&in_path).unwrap();
+        std::fs::create_dir_all(&out_path).unwrap();
+
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let groups = vec![ScannedProvider {
+            info: provider_info("codex"),
+            provider: Box::new(MockProvider::new(Arc::clone(&reads), |s| {
+                Ok(format!("payload body for {}", s.id))
+            })),
+            sessions: vec![
+                make_session(dir.path(), "in-1", "In One", &in_path),
+                make_session(dir.path(), "out-1", "Out One", &out_path),
+                make_session(dir.path(), "out-2", "Out Two", &out_path),
+            ],
+        }];
+
+        let scoped_query = Query {
+            keyword: Some("payload".into()),
+            mode: Mode::Terms,
+            path: Some(
+                crate::query::project_path(&in_path.to_string_lossy()).unwrap(),
+            ),
+            ..Query::default()
+        };
+        let full_query = Query {
+            keyword: Some("payload".into()),
+            mode: Mode::Terms,
+            ..Query::default()
+        };
+        let text = TextQuery::new("payload", Mode::Terms);
+        let mut index = SearchIndex::at(&dir.path().join("index.db")).unwrap();
+        let mut warnings = Vec::new();
+
+        let scoped = indexed_with(
+            &mut index,
+            &groups,
+            &scoped_query,
+            &text,
+            false,
+            &mut warnings,
+        )
+        .unwrap();
+        let full = indexed_with(
+            &mut index,
+            &groups,
+            &full_query,
+            &text,
+            false,
+            &mut warnings,
+        )
+        .unwrap();
+
+        assert_eq!(scoped.matches.len(), 1);
+        let in_full = full
+            .matches
+            .iter()
+            .find(|m| m.group == 0 && m.session == 0)
+            .expect("in-1 should match in full search");
+        assert_eq!(scoped.matches[0].rank.to_bits(), in_full.rank.to_bits());
+    }
+
+    #[test]
+    fn cold_terms_short_literal_search_skips_out_of_path_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let in_path = dir.path().join("project-a");
+        let out_path = dir.path().join("project-b");
+        std::fs::create_dir_all(&in_path).unwrap();
+        std::fs::create_dir_all(&out_path).unwrap();
+
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let groups = vec![ScannedProvider {
+            info: provider_info("codex"),
+            provider: Box::new(MockProvider::new(Arc::clone(&reads), |s| {
+                assert!(
+                    s.id.starts_with("in-"),
+                    "out-of-path session {} must not be read for fallback search",
+                    s.id
+                );
+                Ok(format!("q token in {}", s.id))
+            })),
+            sessions: vec![
+                make_session(dir.path(), "out-1", "Out One", &out_path),
+                make_session(dir.path(), "in-1", "In One", &in_path),
+            ],
+        }];
+
+        let query = Query {
+            keyword: Some("q".into()),
+            mode: Mode::Terms,
+            path: Some(
+                crate::query::project_path(&in_path.to_string_lossy()).unwrap(),
+            ),
+            ..Query::default()
+        };
+        let text = TextQuery::new("q", Mode::Terms);
+        let mut index = SearchIndex::at(&dir.path().join("index.db")).unwrap();
+        let mut warnings = Vec::new();
+
+        let selection = indexed_with(
+            &mut index,
+            &groups,
+            &query,
+            &text,
+            false,
+            &mut warnings,
+        )
+        .unwrap();
+
+        assert_eq!(*reads.lock().unwrap(), vec!["in-1"]);
+        assert_eq!(selection.matches.len(), 1);
+        assert_eq!(selection.matches[0].group, 0);
+        assert_eq!(selection.matches[0].session, 1);
     }
 }
