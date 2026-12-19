@@ -42,14 +42,16 @@ a {
   --muted: #f4f6f5;
   --fg: #171a19;
   --fg2: #262b29;
-  --mfg: #6b7370;
-  --ph: #8a928f;
+  --mfg: #59625f;
+  --ph: #666e6b;
   --line: #e4e8e6;
   --line-soft: rgb(228 232 230 / 0.6);
   --line-strong: #d2d9d6;
+  --line-control: #7f8985;
   --signal: #4ade80;
   --signal-hover: #63e595;
   --signal-ink: #166534;
+  --focus-ring: var(--signal-ink);
   --signal-deep: #14532d;
   --signal-tint: rgb(74 222 128 / 0.18);
   --signal-wash: #edfbf2;
@@ -99,11 +101,13 @@ a {
   --fg: #e6ece9;
   --fg2: #cbd4d0;
   --mfg: #93a09a;
-  --ph: #6c7873;
+  --ph: #83908b;
   --line: #242e2a;
   --line-soft: rgb(36 46 42 / 0.6);
   --line-strong: #34403b;
+  --line-control: #64736c;
   --signal-ink: #4ade80;
+  --focus-ring: var(--signal);
   --signal-deep: #86efac;
   --signal-tint: rgb(74 222 128 / 0.15);
   --signal-wash: rgb(74 222 128 / 0.1);
@@ -126,6 +130,9 @@ a {
   --sh-pop: 0 6px 20px 0 rgb(0 0 0 / 0.5);
   --sh-dialog: 0 24px 48px -12px rgb(0 0 0 / 0.6);
   --sh-term: 0 30px 60px -24px rgb(0 0 0 / 0.8);
+}
+[data-surface="dark"] {
+  --focus-ring: var(--signal);
 }
 
 html {
@@ -183,7 +190,7 @@ summary::-webkit-details-marker {
   display: none;
 }
 :focus-visible {
-  outline: 2px solid var(--signal-ink);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 3px;
 }
 ::selection {
@@ -210,7 +217,7 @@ mark {
   z-index: 50;
   padding: 8px 16px;
   border-radius: 8px;
-  border: 1px solid var(--line-strong);
+  border: 1px solid var(--line-control);
   background: var(--card);
   color: var(--fg);
   transform: translateY(-200%);
@@ -1172,9 +1179,6 @@ html.js .hdr-overlay:not(.scrolled)::before {
 .ftr-meta {
   font-family: var(--mono);
   color: rgb(235 245 239 / 0.92);
-}
-.ftr :focus-visible {
-  outline-color: var(--signal);
 }
 @media (max-width: 960px) {
   .ftr::after {

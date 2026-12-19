@@ -8,6 +8,7 @@ use crate::providers::error::LocalizedText;
 use crate::providers::files::{
     self as file_sessions, SourceFiles, SourceRoots,
 };
+use crate::providers::serde_stream::{KeySeed, OptStrSeed, ignore_other};
 use crate::providers::title::{basename, normalize_title};
 use crate::session::timestamp::Timestamp;
 use crate::session::{Session, SessionData, parse_timestamp};
@@ -41,138 +42,6 @@ struct FastMessage<'a> {
     has_positive_usage: bool,
 }
 
-struct KeySeed;
-
-impl<'de> serde::de::DeserializeSeed<'de> for KeySeed {
-    type Value = Cow<'de, str>;
-
-    fn deserialize<D: serde::Deserializer<'de>>(
-        self,
-        deserializer: D,
-    ) -> Result<Self::Value, D::Error> {
-        struct V;
-        impl<'de> serde::de::Visitor<'de> for V {
-            type Value = Cow<'de, str>;
-
-            fn expecting(
-                &self,
-                formatter: &mut std::fmt::Formatter<'_>,
-            ) -> std::fmt::Result {
-                formatter.write_str("a string key")
-            }
-
-            fn visit_borrowed_str<E>(
-                self,
-                v: &'de str,
-            ) -> Result<Self::Value, E> {
-                Ok(Cow::Borrowed(v))
-            }
-
-            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(Cow::Owned(v.to_owned()))
-            }
-
-            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
-                Ok(Cow::Owned(v))
-            }
-        }
-        deserializer.deserialize_str(V)
-    }
-}
-
-macro_rules! ignore_other {
-    ($default:expr $(, $skip:ident)*) => {
-        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-            Ok($default)
-        }
-        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-            Ok($default)
-        }
-        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-            Ok($default)
-        }
-        fn visit_unit<E>(self) -> Result<Self::Value, E> {
-            Ok($default)
-        }
-        fn visit_none<E>(self) -> Result<Self::Value, E> {
-            Ok($default)
-        }
-        $(ignore_other!(@extra $skip, $default);)*
-    };
-    (@extra bool, $default:expr) => {
-        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-            Ok($default)
-        }
-    };
-    (@extra str, $default:expr) => {
-        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
-            Ok($default)
-        }
-    };
-    (@extra seq, $default:expr) => {
-        fn visit_seq<A: serde::de::SeqAccess<'de>>(
-            self,
-            mut seq: A,
-        ) -> Result<Self::Value, A::Error> {
-            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-            Ok($default)
-        }
-    };
-    (@extra map, $default:expr) => {
-        fn visit_map<A: serde::de::MapAccess<'de>>(
-            self,
-            mut map: A,
-        ) -> Result<Self::Value, A::Error> {
-            while map
-                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
-                .is_some()
-            {}
-            Ok($default)
-        }
-    };
-}
-
-struct OptStrSeed;
-
-impl<'de> serde::de::DeserializeSeed<'de> for OptStrSeed {
-    type Value = Option<Cow<'de, str>>;
-
-    fn deserialize<D: serde::Deserializer<'de>>(
-        self,
-        deserializer: D,
-    ) -> Result<Self::Value, D::Error> {
-        struct V;
-        impl<'de> serde::de::Visitor<'de> for V {
-            type Value = Option<Cow<'de, str>>;
-
-            fn expecting(
-                &self,
-                formatter: &mut std::fmt::Formatter<'_>,
-            ) -> std::fmt::Result {
-                formatter.write_str("any JSON value")
-            }
-
-            fn visit_borrowed_str<E>(
-                self,
-                v: &'de str,
-            ) -> Result<Self::Value, E> {
-                Ok(Some(Cow::Borrowed(v)))
-            }
-
-            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(Some(Cow::Owned(v.to_owned())))
-            }
-
-            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
-                Ok(Some(Cow::Owned(v)))
-            }
-
-            ignore_other!(None, bool, seq, map);
-        }
-        deserializer.deserialize_any(V)
-    }
-}
-
 struct BoolTrueSeed;
 
 impl<'de> serde::de::DeserializeSeed<'de> for BoolTrueSeed {
@@ -197,7 +66,7 @@ impl<'de> serde::de::DeserializeSeed<'de> for BoolTrueSeed {
                 Ok(v)
             }
 
-            ignore_other!(false, str, seq, map);
+            ignore_other!(false, int, str, seq, map);
         }
         deserializer.deserialize_any(V)
     }
@@ -267,7 +136,7 @@ impl<'de> serde::de::DeserializeSeed<'de> for ContentItemSeed {
                 Ok((text, assistant_visible))
             }
 
-            ignore_other!((None, false), bool, str, seq);
+            ignore_other!((None, false), int, bool, str, seq);
         }
         deserializer.deserialize_any(V)
     }
@@ -339,7 +208,7 @@ impl<'de> serde::de::DeserializeSeed<'de> for ContentSeed {
                 Ok((joined.map(Cow::Owned).or(first), assistant_visible))
             }
 
-            ignore_other!((None, false), bool, map);
+            ignore_other!((None, false), int, bool, map);
         }
         deserializer.deserialize_any(V)
     }
@@ -410,7 +279,7 @@ impl<'de> serde::de::DeserializeSeed<'de> for FastMessageSeed {
                 Ok(out)
             }
 
-            ignore_other!(FastMessage::default(), bool, str, seq);
+            ignore_other!(FastMessage::default(), int, bool, str, seq);
         }
         deserializer.deserialize_any(V)
     }
@@ -743,17 +612,12 @@ pub struct Claude {
 }
 
 impl Claude {
-    #[allow(
-        clippy::unnecessary_wraps,
-        reason = "Provider factories share the fallible registry interface; \
-                  source access is deferred"
-    )]
-    pub fn open(kind: Kind) -> crate::Result<Self> {
-        Ok(Self {
+    pub fn open(kind: Kind) -> Self {
+        Self {
             kind,
             roots: kind.roots(),
             titles: HashMap::new(),
-        })
+        }
     }
 
     fn files(&mut self) -> crate::Result<SourceFiles> {

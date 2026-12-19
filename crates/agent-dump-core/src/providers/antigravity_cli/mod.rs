@@ -672,13 +672,8 @@ fn session(path: &Path, ctx: &StoreContext) -> crate::Result<Option<Session>> {
 }
 
 impl AntigravityCli {
-    #[allow(
-        clippy::unnecessary_wraps,
-        reason = "Provider factories share the fallible registry interface; \
-                  source access is deferred"
-    )]
-    pub fn open() -> crate::Result<Self> {
-        Ok(Self {
+    pub fn open() -> Self {
+        Self {
             roots: SourceRoots::located(
                 || {
                     let sessions = match file_sessions::environment_path(
@@ -714,7 +709,7 @@ impl AntigravityCli {
                         .join("userdata/providers/antigravity"),
                 ))
             }),
-        })
+        }
     }
 
     fn stores(&mut self) -> crate::Result<(Vec<PathBuf>, Vec<SessionFailure>)> {

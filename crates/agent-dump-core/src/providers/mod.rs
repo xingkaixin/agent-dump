@@ -16,6 +16,7 @@ pub(crate) mod kimi;
 pub(crate) mod kimi_code;
 pub(crate) mod pi;
 pub mod registry;
+pub(crate) mod serde_stream;
 pub(crate) mod sqlite;
 pub(crate) mod text;
 pub(crate) mod title;

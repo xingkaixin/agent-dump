@@ -83,7 +83,7 @@ const steps =
       : [];
 const stepNumberBySlug = new Map(steps.map((step) => [step.slug, step.number]));
 const rawContent = await Astro.slots.render("default");
-const content =
+const withStepNumbers =
   numberedSteps.length > 0
     ? rawContent.replace(
         /(<h2 id="[^"]*">)(\d+)\.\s+/g,
@@ -93,6 +93,14 @@ const content =
         const number = stepNumberBySlug.get(id);
         return number ? `${match}<span class="no">${number}</span>` : match;
       });
+const tableRegionLabel = t.tableRegion.replace(/"/g, "&quot;");
+const content = withStepNumbers.replace(
+  /(<pre\b[\s\S]*?<\/pre>)|(<table\b[\s\S]*?<\/table>)/g,
+  (match, preBlock, tableBlock) =>
+    preBlock
+      ? match
+      : `<div class="prose-table-wrap" tabindex="0" role="region" aria-label="${tableRegionLabel}">${tableBlock}</div>`,
+);
 ---
 
 <Base
@@ -210,7 +218,7 @@ const content =
               </button>
             ))}
           </div>
-          <div class="ginst-cmd">
+          <div class="ginst-cmd" data-surface="dark">
             <span class="ginst-sig" aria-hidden="true">$</span>
             <code data-ginst-display>{quickInstallMethods[0].code}</code>
             <button
@@ -383,6 +391,7 @@ const content =
       const target = nearestHeadingId(pre);
       const wrapper = document.createElement("div");
       wrapper.className = "guide-code";
+      wrapper.dataset.surface = "dark";
       pre.before(wrapper);
       const bar = document.createElement("div");
       bar.className = "gcode-bar";
