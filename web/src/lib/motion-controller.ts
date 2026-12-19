@@ -41,11 +41,17 @@ export const createMotionController = (
   const playIcon = toggleBtn?.querySelector<HTMLElement>('[data-motion-icon="play"]') ?? null;
 
   let playing = !prefersReducedMotion();
+  let userOverride = false;
   let inView = !observeVisibility;
   let active = false;
 
   const syncDom = () => {
     root.dataset.motionState = playing ? "playing" : "paused";
+    if (playing && userOverride) {
+      root.dataset.motionOverride = "user";
+    } else {
+      delete root.dataset.motionOverride;
+    }
     if (!toggleBtn) return;
     const text = playing
       ? (toggleBtn.dataset.pauseLabel ?? "Pause")
@@ -74,14 +80,16 @@ export const createMotionController = (
     const changed = playing !== next;
     playing = next;
     if (next && source === "user") {
-      // User explicitly clicked Play on a visible control.
+      userOverride = true;
       inView = true;
+    } else if (!next) {
+      userOverride = false;
     }
     syncDom();
     if (changed || source === "init") {
       onStateChange?.(playing, source);
     }
-    syncActive(next ? "pause" : "pause");
+    syncActive("pause");
   };
 
   const play = (source: "user" | "system" = "user") => setPlaying(true, source);

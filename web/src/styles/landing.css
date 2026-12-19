@@ -604,8 +604,9 @@
   background: var(--muted);
   color: var(--fg);
 }
-.motion-toggle-light:focus-visible {
-  outline: 2px solid var(--signal-ink);
+.motion-toggle-light:focus-visible,
+.motion-toggle-dark:focus-visible {
+  outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
 }
 .motion-toggle-dark {
@@ -616,10 +617,6 @@
 .motion-toggle-dark:active {
   border-color: var(--signal);
   color: var(--signal);
-}
-.motion-toggle-dark:focus-visible {
-  outline: 2px solid var(--signal);
-  outline-offset: 2px;
 }
 @media (hover: hover) and (pointer: fine) {
   .motion-toggle-light:hover {
@@ -950,7 +947,7 @@
 .cap-controls {
   display: flex;
   align-items: center;
-  padding: 0 4px;
+  padding: 0;
 }
 .ctabs {
   display: flex;
@@ -1020,7 +1017,7 @@
   height: 100%;
   background: var(--signal-ink);
   transform-origin: left;
-  animation: prog linear both;
+  animation: prog var(--cap-autoplay-ms, 6000ms) linear both;
 }
 .capbox[data-motion-state="paused"] .prog i,
 .capbox[data-motion-state="paused"] .rail li {
@@ -1422,7 +1419,7 @@
   white-space: nowrap;
 }
 .replay:focus-visible {
-  outline: 2px solid var(--signal);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
 }
 .replay:active {
@@ -2507,15 +2504,15 @@
   .scr:first-child .o {
     opacity: 1;
   }
-  .uri-box[data-motion-state="playing"] .tick ul {
+  .uri-box[data-motion-state="playing"][data-motion-override="user"] .tick ul {
     animation: roll 22s infinite !important;
     animation-play-state: running !important;
   }
-  .capbox[data-motion-state="playing"] .prog i {
+  .capbox[data-motion-state="playing"][data-motion-override="user"] .prog i {
     animation: prog var(--cap-autoplay-ms, 6000ms) linear both !important;
     animation-play-state: running !important;
   }
-  .capbox[data-motion-state="playing"] .rail li {
+  .capbox[data-motion-state="playing"][data-motion-override="user"] .rail li {
     animation: pg 6s infinite both !important;
     animation-play-state: running !important;
   }
