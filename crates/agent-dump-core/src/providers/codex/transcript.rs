@@ -7,6 +7,7 @@ use crate::providers::codex::tool_events::{ToolEvents, output_is_replaceable};
 use crate::providers::codex::usage::Usage;
 use crate::providers::codex::{children, exec, rollout};
 use crate::providers::contract::RecoverableDiagnostic;
+use crate::providers::serde_stream::KeySeed;
 use crate::session::assembly::AssistantFold;
 use crate::session::{
     Message, Part, PlanPart, Session, SessionData, Stats, TextPart, ToolPart,
@@ -819,45 +820,6 @@ struct SkippedRefs {
 }
 
 const MAX_SKIP_DEPTH: u8 = 128;
-
-struct KeySeed;
-
-impl<'de> serde::de::DeserializeSeed<'de> for KeySeed {
-    type Value = Cow<'de, str>;
-
-    fn deserialize<D: serde::Deserializer<'de>>(
-        self,
-        deserializer: D,
-    ) -> Result<Self::Value, D::Error> {
-        struct V;
-        impl<'de> serde::de::Visitor<'de> for V {
-            type Value = Cow<'de, str>;
-
-            fn expecting(
-                &self,
-                formatter: &mut std::fmt::Formatter<'_>,
-            ) -> std::fmt::Result {
-                formatter.write_str("a string key")
-            }
-
-            fn visit_borrowed_str<E>(
-                self,
-                v: &'de str,
-            ) -> Result<Self::Value, E> {
-                Ok(Cow::Borrowed(v))
-            }
-
-            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(Cow::Owned(v.to_owned()))
-            }
-
-            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
-                Ok(Cow::Owned(v))
-            }
-        }
-        deserializer.deserialize_str(V)
-    }
-}
 
 /// Validates nesting depth and scans only decoded JSON string values for UUID
 /// references (matching `children::References::mentions`), without allocating

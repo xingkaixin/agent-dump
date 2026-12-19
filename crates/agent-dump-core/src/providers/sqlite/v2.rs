@@ -1,6 +1,7 @@
 use crate::compat::value::{
     add_integer, float, integer, integer_number, json_object, string, text,
 };
+use crate::providers::serde_stream::OptStrSeed;
 use crate::providers::sqlite::Facts;
 use crate::session::{
     ImagePart, Message, Part, Session, SessionData, Stats, TextPart, ToolPart,
@@ -550,75 +551,6 @@ impl<'de> serde::de::DeserializeSeed<'de> for NonEmptyArraySeed {
                     .is_some()
                 {}
                 Ok(false)
-            }
-        }
-        deserializer.deserialize_any(V)
-    }
-}
-
-struct OptStrSeed;
-impl<'de> serde::de::DeserializeSeed<'de> for OptStrSeed {
-    type Value = Option<std::borrow::Cow<'de, str>>;
-    fn deserialize<D: serde::Deserializer<'de>>(
-        self,
-        deserializer: D,
-    ) -> Result<Self::Value, D::Error> {
-        struct V;
-        impl<'de> serde::de::Visitor<'de> for V {
-            type Value = Option<std::borrow::Cow<'de, str>>;
-            fn expecting(
-                &self,
-                f: &mut std::fmt::Formatter<'_>,
-            ) -> std::fmt::Result {
-                f.write_str("any JSON value")
-            }
-            fn visit_borrowed_str<E>(
-                self,
-                v: &'de str,
-            ) -> Result<Self::Value, E> {
-                Ok(Some(std::borrow::Cow::Borrowed(v)))
-            }
-            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(Some(std::borrow::Cow::Owned(v.to_owned())))
-            }
-            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
-                Ok(Some(std::borrow::Cow::Owned(v)))
-            }
-            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(None)
-            }
-            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(None)
-            }
-            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(None)
-            }
-            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(None)
-            }
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(None)
-            }
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                Ok(None)
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-                Ok(None)
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<Self::Value, A::Error> {
-                while map
-                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>(
-                    )?
-                    .is_some()
-                {}
-                Ok(None)
             }
         }
         deserializer.deserialize_any(V)
