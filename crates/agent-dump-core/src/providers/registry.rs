@@ -2,7 +2,7 @@ use crate::providers::contract::{Provider, ProviderInfo};
 
 pub struct Registration {
     pub info: ProviderInfo,
-    pub open: fn() -> crate::Result<Box<dyn Provider>>,
+    pub open: fn() -> Box<dyn Provider>,
 }
 
 static REGISTRATIONS: &[Registration] = &[
@@ -15,9 +15,9 @@ static REGISTRATIONS: &[Registration] = &[
             uri_prefixes: &[],
         },
         open: || {
-            Ok(Box::new(crate::providers::sqlite::SqliteProvider::open(
+            Box::new(crate::providers::sqlite::SqliteProvider::open(
                 crate::providers::sqlite::Kind::OpenCode,
-            )?))
+            ))
         },
     },
     Registration {
@@ -29,9 +29,9 @@ static REGISTRATIONS: &[Registration] = &[
             uri_prefixes: &[],
         },
         open: || {
-            Ok(Box::new(crate::providers::sqlite::SqliteProvider::open(
+            Box::new(crate::providers::sqlite::SqliteProvider::open(
                 crate::providers::sqlite::Kind::ZCode,
-            )?))
+            ))
         },
     },
     Registration {
@@ -42,7 +42,7 @@ static REGISTRATIONS: &[Registration] = &[
             identifier_label: "<session_id>",
             uri_prefixes: &["threads/"],
         },
-        open: || Ok(Box::new(crate::providers::codex::Codex::open()?)),
+        open: || Box::new(crate::providers::codex::Codex::open()),
     },
     Registration {
         info: ProviderInfo {
@@ -52,7 +52,7 @@ static REGISTRATIONS: &[Registration] = &[
             identifier_label: "<session_id>",
             uri_prefixes: &[],
         },
-        open: || Ok(Box::new(crate::providers::kimi::Kimi::open()?)),
+        open: || Box::new(crate::providers::kimi::Kimi::open()),
     },
     Registration {
         info: ProviderInfo {
@@ -62,7 +62,7 @@ static REGISTRATIONS: &[Registration] = &[
             identifier_label: "<session_id>",
             uri_prefixes: &[],
         },
-        open: || Ok(Box::new(crate::providers::kimi_code::KimiCode::open()?)),
+        open: || Box::new(crate::providers::kimi_code::KimiCode::open()),
     },
     Registration {
         info: ProviderInfo {
@@ -73,9 +73,9 @@ static REGISTRATIONS: &[Registration] = &[
             uri_prefixes: &[],
         },
         open: || {
-            Ok(Box::new(crate::providers::claude::Claude::open(
+            Box::new(crate::providers::claude::Claude::open(
                 crate::providers::claude::Kind::Claude,
-            )?))
+            ))
         },
     },
     Registration {
@@ -87,9 +87,9 @@ static REGISTRATIONS: &[Registration] = &[
             uri_prefixes: &[],
         },
         open: || {
-            Ok(Box::new(crate::providers::claude::Claude::open(
+            Box::new(crate::providers::claude::Claude::open(
                 crate::providers::claude::Kind::Qoder,
-            )?))
+            ))
         },
     },
     Registration {
@@ -101,9 +101,9 @@ static REGISTRATIONS: &[Registration] = &[
             uri_prefixes: &[],
         },
         open: || {
-            Ok(Box::new(crate::providers::claude::Claude::open(
+            Box::new(crate::providers::claude::Claude::open(
                 crate::providers::claude::Kind::QoderCn,
-            )?))
+            ))
         },
     },
     Registration {
@@ -114,7 +114,7 @@ static REGISTRATIONS: &[Registration] = &[
             identifier_label: "<composer_id>",
             uri_prefixes: &[],
         },
-        open: || Ok(Box::new(crate::providers::cursor::Cursor::open()?)),
+        open: || Box::new(crate::providers::cursor::Cursor::open()),
     },
     Registration {
         info: ProviderInfo {
@@ -124,7 +124,7 @@ static REGISTRATIONS: &[Registration] = &[
             identifier_label: "<session_id>",
             uri_prefixes: &[],
         },
-        open: || Ok(Box::new(crate::providers::droid::Droid::open()?)),
+        open: || Box::new(crate::providers::droid::Droid::open()),
     },
     Registration {
         info: ProviderInfo {
@@ -134,7 +134,7 @@ static REGISTRATIONS: &[Registration] = &[
             identifier_label: "<session_id>",
             uri_prefixes: &[],
         },
-        open: || Ok(Box::new(crate::providers::grok::Grok::open()?)),
+        open: || Box::new(crate::providers::grok::Grok::open()),
     },
     Registration {
         info: ProviderInfo {
@@ -145,9 +145,9 @@ static REGISTRATIONS: &[Registration] = &[
             uri_prefixes: &[],
         },
         open: || {
-            Ok(Box::new(crate::providers::pi::Pi::open(
+            Box::new(crate::providers::pi::Pi::open(
                 crate::providers::pi::Kind::Pi,
-            )?))
+            ))
         },
     },
     Registration {
@@ -159,9 +159,9 @@ static REGISTRATIONS: &[Registration] = &[
             uri_prefixes: &[],
         },
         open: || {
-            Ok(Box::new(crate::providers::pi::Pi::open(
+            Box::new(crate::providers::pi::Pi::open(
                 crate::providers::pi::Kind::Omp,
-            )?))
+            ))
         },
     },
     Registration {
@@ -172,7 +172,7 @@ static REGISTRATIONS: &[Registration] = &[
             identifier_label: "<session_id>",
             uri_prefixes: &[],
         },
-        open: || Ok(Box::new(crate::providers::gemini_cli::GeminiCli::open()?)),
+        open: || Box::new(crate::providers::gemini_cli::GeminiCli::open()),
     },
     Registration {
         info: ProviderInfo {
@@ -182,7 +182,7 @@ static REGISTRATIONS: &[Registration] = &[
             identifier_label: "<session_id>",
             uri_prefixes: &[],
         },
-        open: || Ok(Box::new(crate::providers::dsh::Dsh::open()?)),
+        open: || Box::new(crate::providers::dsh::Dsh::open()),
     },
     Registration {
         info: ProviderInfo {
@@ -193,9 +193,9 @@ static REGISTRATIONS: &[Registration] = &[
             uri_prefixes: &[],
         },
         open: || {
-            Ok(Box::new(crate::providers::desktop::Desktop::open(
+            Box::new(crate::providers::desktop::Desktop::open(
                 crate::providers::desktop::Kind::DeepChat,
-            )?))
+            ))
         },
     },
     Registration {
@@ -207,9 +207,9 @@ static REGISTRATIONS: &[Registration] = &[
             uri_prefixes: &[],
         },
         open: || {
-            Ok(Box::new(crate::providers::desktop::Desktop::open(
+            Box::new(crate::providers::desktop::Desktop::open(
                 crate::providers::desktop::Kind::Cherry,
-            )?))
+            ))
         },
     },
     Registration {
@@ -221,9 +221,9 @@ static REGISTRATIONS: &[Registration] = &[
             uri_prefixes: &[],
         },
         open: || {
-            Ok(Box::new(crate::providers::desktop::Desktop::open(
+            Box::new(crate::providers::desktop::Desktop::open(
                 crate::providers::desktop::Kind::MiniMax,
-            )?))
+            ))
         },
     },
     Registration {
@@ -235,9 +235,7 @@ static REGISTRATIONS: &[Registration] = &[
             uri_prefixes: &[],
         },
         open: || {
-            Ok(Box::new(
-                crate::providers::antigravity_cli::AntigravityCli::open()?,
-            ))
+            Box::new(crate::providers::antigravity_cli::AntigravityCli::open())
         },
     },
 ];
@@ -275,7 +273,7 @@ pub fn for_uri(uri: &str) -> Option<(&'static Registration, &str)> {
 pub fn search_roots() -> crate::Result<Vec<String>> {
     let mut roots = Vec::new();
     for registration in all() {
-        let provider = (registration.open)()?;
+        let provider = (registration.open)();
         roots.extend(
             crate::providers::contract::source_roots(provider.as_ref())?
                 .into_iter()
@@ -343,9 +341,11 @@ fn path_within(target: &std::path::Path, root: &std::path::Path) -> bool {
 pub fn inside_source(path: &std::path::Path) -> crate::Result<bool> {
     let target = canonicalize_with_tail(path)?;
     Ok(all().iter().any(|registration| {
-        (registration.open)()
-            .and_then(|mut provider| {
-                for root in provider.protected_roots()? {
+        let mut provider = (registration.open)();
+        provider
+            .protected_roots()
+            .and_then(|roots| {
+                for root in roots {
                     if path_within(&target, &canonicalize_with_tail(&root)?) {
                         return Ok(true);
                     }

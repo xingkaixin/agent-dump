@@ -222,20 +222,14 @@ fn find(
     zh: bool,
     warnings: &mut impl Write,
 ) -> crate::Result<Option<(Box<dyn Provider>, Session)>> {
-    let found = (registration.open)().and_then(|mut provider| {
-        let lookup = provider.find(id, &mut |diagnostic| {
-            *incomplete = true;
-            writeln!(
-                warnings,
-                "{}",
-                diagnostics::record_warning(&diagnostic, zh)
-            )?;
-            Ok(())
-        })?;
-        Ok((provider, lookup))
+    let mut provider = (registration.open)();
+    let found = provider.find(id, &mut |diagnostic| {
+        *incomplete = true;
+        writeln!(warnings, "{}", diagnostics::record_warning(&diagnostic, zh))?;
+        Ok(())
     });
     match found {
-        Ok((provider, lookup)) => {
+        Ok(lookup) => {
             if lookup.session.is_none() && !lookup.failures.is_empty() {
                 *lookup_failed = true;
             }

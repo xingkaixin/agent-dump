@@ -131,13 +131,13 @@ fn scan_provider(
     window: Window,
 ) -> ProviderScan {
     let mut diagnostics = Vec::new();
-    let result = (registration.open)().and_then(|mut provider| {
-        let discovery = provider.discover(window, &mut |diagnostic| {
+    let mut provider = (registration.open)();
+    let result = provider
+        .discover(window, &mut |diagnostic| {
             diagnostics.push(diagnostic);
             Ok(())
-        })?;
-        Ok((provider, discovery))
-    });
+        })
+        .map(|discovery| (provider, discovery));
     ProviderScan {
         info: &registration.info,
         diagnostics,
@@ -341,7 +341,7 @@ mod tests {
             Registration {
                 info: info("alpha", "Alpha"),
                 open: || {
-                    Ok(stub_provider(|_window, diagnostics| {
+                    stub_provider(|_window, diagnostics| {
                         wait_for_stage(2);
                         diagnostics(
                             RecoverableDiagnostic::MessageConvertFailed(
@@ -360,13 +360,13 @@ mod tests {
                                 error: "bad alpha".into(),
                             }],
                         })
-                    }))
+                    })
                 },
             },
             Registration {
                 info: info("beta", "Beta"),
                 open: || {
-                    Ok(stub_provider(|_window, diagnostics| {
+                    stub_provider(|_window, diagnostics| {
                         wait_for_stage(1);
                         diagnostics(
                             RecoverableDiagnostic::MessageDataParseFailed(
@@ -375,30 +375,30 @@ mod tests {
                         )?;
                         advance_stage();
                         Err("discover boom".into())
-                    }))
+                    })
                 },
             },
             Registration {
                 info: info("gamma", "Gamma"),
-                open: || Err("open boom".into()),
+                open: || stub_provider(|_, _| Err("gamma boom".into())),
             },
             Registration {
                 info: info("delta", "Delta"),
                 open: || {
-                    Ok(stub_provider(|_window, diagnostics| {
+                    stub_provider(|_window, diagnostics| {
                         diagnostics(
                             RecoverableDiagnostic::PartDataParseFailed(
                                 "delta-1".into(),
                             ),
                         )?;
                         Ok(Discovery::default())
-                    }))
+                    })
                 },
             },
             Registration {
                 info: info("epsilon", "Epsilon"),
                 open: || {
-                    Ok(stub_provider(|_window, diagnostics| {
+                    stub_provider(|_window, diagnostics| {
                         diagnostics(
                             RecoverableDiagnostic::MessageConvertFailed(
                                 "epsilon-1".into(),
@@ -407,7 +407,7 @@ mod tests {
                         advance_stage();
                         let now = Timestamp::now();
                         Ok(Discovery::available(vec![session("e-1", now, now)]))
-                    }))
+                    })
                 },
             },
         ];
@@ -441,7 +441,7 @@ mod tests {
                 "⚠️  Failed to parse session file /stub/a-bad.jsonl: bad alpha",
                 "⚠️  Failed to parse message data message=beta-1",
                 "⚠️  Beta provider operation failed: discover boom",
-                "⚠️  Gamma provider operation failed: open boom",
+                "⚠️  Gamma provider operation failed: gamma boom",
                 "⚠️  Failed to parse message part data part=delta-1",
                 "⚠️  Failed to convert message format: epsilon-1",
             ]
@@ -461,7 +461,7 @@ mod tests {
                         .lock()
                         .unwrap()
                         .push(("alpha", thread::current().id()));
-                    Ok(stub_provider(|_, _| Ok(Discovery::default())))
+                    stub_provider(|_, _| Ok(Discovery::default()))
                 },
             },
             Registration {
@@ -471,7 +471,7 @@ mod tests {
                         .lock()
                         .unwrap()
                         .push(("beta-open", thread::current().id()));
-                    Ok(stub_provider(|_, diagnostics| {
+                    stub_provider(|_, diagnostics| {
                         CALLS
                             .lock()
                             .unwrap()
@@ -481,7 +481,7 @@ mod tests {
                         ))?;
                         let now = Timestamp::now();
                         Ok(Discovery::available(vec![session("b-1", now, now)]))
-                    }))
+                    })
                 },
             },
         ];
@@ -524,7 +524,7 @@ mod tests {
             info: info("alpha", "Alpha"),
             open: || {
                 *OPENED.lock().unwrap() += 1;
-                Ok(stub_provider(|_, _| Ok(Discovery::default())))
+                stub_provider(|_, _| Ok(Discovery::default()))
             },
         }];
 
@@ -556,7 +556,7 @@ mod tests {
             Registration {
                 info: info("alpha", "Alpha"),
                 open: || {
-                    Ok(stub_provider(|window, _| {
+                    stub_provider(|window, _| {
                         assert_eq!(window, Window::Updated(7));
                         let now = Timestamp::now();
                         let stale = Timestamp::days_ago(30)?;
@@ -564,19 +564,19 @@ mod tests {
                             session("fresh", now, now),
                             session("stale", stale, stale),
                         ]))
-                    }))
+                    })
                 },
             },
             Registration {
                 info: info("beta", "Beta"),
                 open: || {
-                    Ok(stub_provider(|window, _| {
+                    stub_provider(|window, _| {
                         assert_eq!(window, Window::Updated(7));
                         let stale = Timestamp::days_ago(30)?;
                         Ok(Discovery::available(vec![session(
                             "old-only", stale, stale,
                         )]))
-                    }))
+                    })
                 },
             },
         ];

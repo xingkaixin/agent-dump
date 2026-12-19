@@ -116,13 +116,8 @@ fn timestamp(milliseconds: i64) -> crate::Result<Timestamp> {
 }
 
 impl Droid {
-    #[allow(
-        clippy::unnecessary_wraps,
-        reason = "Provider factories share the fallible registry interface; \
-                  source access is deferred"
-    )]
-    pub fn open() -> crate::Result<Self> {
-        Ok(Self {
+    pub fn open() -> Self {
+        Self {
             roots: SourceRoots::new(
                 || {
                     let home = file_sessions::environment_path(
@@ -137,7 +132,7 @@ impl Droid {
                 "FACTORY_HOME_OVERRIDE/.factory/sessions",
             ),
             models: None,
-        })
+        }
     }
 
     fn files(&mut self) -> crate::Result<SourceFiles> {

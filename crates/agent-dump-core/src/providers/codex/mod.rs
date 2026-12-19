@@ -1012,18 +1012,13 @@ fn recent(
 }
 
 impl Codex {
-    #[allow(
-        clippy::unnecessary_wraps,
-        reason = "Provider factories share the fallible registry interface; \
-                  source access is deferred"
-    )]
-    pub fn open() -> crate::Result<Self> {
-        Ok(Self::new(SourceRoots::new(
+    pub fn open() -> Self {
+        Self::new(SourceRoots::new(
             || file_sessions::environment_root("CODEX_HOME", ".codex"),
             "sessions",
             "data/codex",
             "CODEX_HOME/sessions",
-        )))
+        ))
     }
 
     const fn new(roots: SourceRoots) -> Self {

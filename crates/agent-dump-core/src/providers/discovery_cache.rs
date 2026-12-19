@@ -117,20 +117,19 @@ fn inside_selected_sources(
         }
     }
     for registration in crate::providers::registry::all() {
-        if let Ok(mut provider) = (registration.open)() {
-            if let Ok(search_roots) = provider.search_roots() {
-                for (_, root) in search_roots {
-                    if root.exists() {
-                        roots.insert(root);
-                    }
+        let mut provider = (registration.open)();
+        if let Ok(search_roots) = provider.search_roots() {
+            for (_, root) in search_roots {
+                if root.exists() {
+                    roots.insert(root);
                 }
             }
-            if let Ok(protected) = provider.protected_roots() {
-                for root in protected {
-                    let archive = root.join("archived_sessions");
-                    if archive.exists() {
-                        roots.insert(archive);
-                    }
+        }
+        if let Ok(protected) = provider.protected_roots() {
+            for root in protected {
+                let archive = root.join("archived_sessions");
+                if archive.exists() {
+                    roots.insert(archive);
                 }
             }
         }
