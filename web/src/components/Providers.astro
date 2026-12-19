@@ -3,6 +3,7 @@ import { codexGuideLinks, guideUi, providerGuideMap } from "../lib/guides";
 import { site, ui, providers, type Locale } from "../lib/i18n";
 import { landing } from "../lib/landing";
 import Icon from "./Icon.astro";
+import MotionToggle from "./MotionToggle.astro";
 
 interface Props {
   locale: Locale;
@@ -59,12 +60,26 @@ const [headLead, headTail] = t.providersHeading.split(/(?<=[，、,])\s*/);
           </a>
         </div>
       </div>
-      <figure class="uri-box dots" aria-label={l.uri.label} data-reveal>
+      <figure
+        class="uri-box dots"
+        aria-label={l.uri.label}
+        data-reveal
+        data-uri-ticker
+        data-motion-state="playing"
+      >
         <div class="uri" aria-hidden="true">
           <span class="tick sch"><ul>{ticker.map(([scheme]) => <li>{scheme}</li>)}</ul></span>
           <span class="sep">://</span>
           <span class="tick sid"><ul>{ticker.map(([, id]) => <li>{id}</li>)}</ul></span>
         </div>
+        <MotionToggle
+          variant="light"
+          class="uri-motion-toggle"
+          pauseLabel={l.motion.pause}
+          playLabel={l.motion.play}
+          pauseAriaLabel={l.uri.pauseLabel}
+          playAriaLabel={l.uri.playLabel}
+        />
       </figure>
     </div>
     <ul class="ptiles" data-reveal>
@@ -113,3 +128,11 @@ const [headLead, headTail] = t.providersHeading.split(/(?<=[，、,])\s*/);
     </ul>
   </div>
 </section>
+
+<script>
+  import { createMotionController } from "../lib/motion-controller";
+
+  for (const root of document.querySelectorAll<HTMLElement>("[data-uri-ticker]")) {
+    createMotionController(root, { observeVisibility: false });
+  }
+</script>

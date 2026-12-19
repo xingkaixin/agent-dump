@@ -1,0 +1,234 @@
+import { expect, test } from "@playwright/test";
+
+const locales = [
+  {
+    name: "English",
+    path: "/",
+    pauseText: "Pause",
+    playText: "Play",
+    uriPauseAria: "Pause session URI ticker",
+    uriPlayAria: "Play session URI ticker",
+    capPauseAria: "Pause capability walkthrough",
+    capPlayAria: "Play capability walkthrough",
+    browsePauseAria: "Pause terminal demo",
+    browsePlayAria: "Play terminal demo",
+    sessionsLabel: "Demo sessions",
+    paneBodyPrefix: "Transcript pane:",
+    paneListPrefix: "Sessions pane:",
+  },
+  {
+    name: "Chinese",
+    path: "/zh/",
+    pauseText: "暂停",
+    playText: "播放",
+    uriPauseAria: "暂停会话 URI 滚动演示",
+    uriPlayAria: "播放会话 URI 滚动演示",
+    capPauseAria: "暂停功能演示自动切换",
+    capPlayAria: "播放功能演示自动切换",
+    browsePauseAria: "暂停终端演示",
+    browsePlayAria: "播放终端演示",
+    sessionsLabel: "演示会话列表",
+    paneBodyPrefix: "正文栏：",
+    paneListPrefix: "会话栏：",
+  },
+  {
+    name: "Japanese",
+    path: "/ja/",
+    pauseText: "一時停止",
+    playText: "再生",
+    uriPauseAria: "セッション URI ティッカーを一時停止",
+    uriPlayAria: "セッション URI ティッカーを再生",
+    capPauseAria: "機能デモの自動切替を一時停止",
+    capPlayAria: "機能デモの自動切替を再生",
+    browsePauseAria: "ターミナルデモを一時停止",
+    browsePlayAria: "ターミナルデモを再生",
+    sessionsLabel: "デモセッション一覧",
+    paneBodyPrefix: "本文ペイン：",
+    paneListPrefix: "セッションペイン：",
+  },
+] as const;
+
+test.beforeEach(async ({ page }) => {
+  await page.route("https://umami.xingkaixin.me/**", (route) => route.abort());
+});
+
+for (const locale of locales) {
+  test(`${locale.name} landing page exposes accessible Pause/Play controls and BrowseDemo ARIA semantics`, async ({
+    page,
+  }) => {
+    await page.goto(locale.path);
+
+    // 1. Providers URI ticker pause/play control
+    const uriBox = page.locator("[data-uri-ticker]");
+    await uriBox.scrollIntoViewIfNeeded();
+    const uriToggle = uriBox.locator("[data-motion-toggle]");
+    await expect(uriToggle).toBeVisible();
+    await expect(uriToggle).toHaveAttribute("type", "button");
+    await expect(uriToggle).toHaveAttribute("aria-label", locale.uriPauseAria);
+    await expect(uriToggle).toContainText(locale.pauseText);
+    await expect(uriBox).toHaveAttribute("data-motion-state", "playing");
+
+    const uriBoxRect = await uriToggle.boundingBox();
+    expect(Math.round(uriBoxRect?.width ?? 0)).toBeGreaterThanOrEqual(44);
+    expect(Math.round(uriBoxRect?.height ?? 0)).toBeGreaterThanOrEqual(44);
+
+    await uriToggle.click();
+    await expect(uriBox).toHaveAttribute("data-motion-state", "paused");
+    await expect(uriToggle).toHaveAttribute("aria-label", locale.uriPlayAria);
+    await expect(uriToggle).toContainText(locale.playText);
+    const pausedPlayState = await uriBox
+      .locator(".tick ul")
+      .first()
+      .evaluate((el) => getComputedStyle(el).animationPlayState);
+    expect(pausedPlayState).toBe("paused");
+
+    await uriToggle.click();
+    await expect(uriBox).toHaveAttribute("data-motion-state", "playing");
+    await expect(uriToggle).toHaveAttribute("aria-label", locale.uriPauseAria);
+    const resumedPlayState = await uriBox
+      .locator(".tick ul")
+      .first()
+      .evaluate((el) => getComputedStyle(el).animationPlayState);
+    expect(resumedPlayState).toBe("running");
+
+    // 2. CapabilityDemo pause/play control
+    const capBox = page.locator("[data-cap-demo]");
+    await capBox.scrollIntoViewIfNeeded();
+    const capToggle = capBox.locator("[data-motion-toggle]");
+    await expect(capToggle).toBeVisible();
+    await expect(capToggle).toHaveAttribute("aria-label", locale.capPauseAria);
+    const capRect = await capToggle.boundingBox();
+    expect(Math.round(capRect?.width ?? 0)).toBeGreaterThanOrEqual(44);
+    expect(Math.round(capRect?.height ?? 0)).toBeGreaterThanOrEqual(44);
+
+    await capToggle.click();
+    await expect(capBox).toHaveAttribute("data-motion-state", "paused");
+    await expect(capToggle).toHaveAttribute("aria-label", locale.capPlayAria);
+    await expect(capBox.locator('[data-cap-tab="0"]')).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    const capProgState = await capBox
+      .locator('[data-cap-tab="0"] .prog i')
+      .evaluate((el) => getComputedStyle(el).animationPlayState);
+    expect(capProgState).toBe("paused");
+
+    await capToggle.click();
+    await expect(capBox).toHaveAttribute("data-motion-state", "playing");
+    await expect(capToggle).toHaveAttribute("aria-label", locale.capPauseAria);
+
+    // 3. BrowseDemo pause/play, live-region gating, and listbox/option ARIA
+    const browse = page.locator("[data-browse-demo]");
+    await browse.scrollIntoViewIfNeeded();
+    const browseToggle = browse.locator("[data-motion-toggle]");
+    const statusEl = browse.locator("[data-bd-status]");
+    const screen = browse.locator("[data-bd-screen]");
+    const listbox = browse.locator('[role="listbox"]');
+
+    await expect(browseToggle).toBeVisible();
+    await expect(browseToggle).toHaveAttribute("aria-label", locale.browsePauseAria);
+    const browseRect = await browseToggle.boundingBox();
+    expect(Math.round(browseRect?.width ?? 0)).toBeGreaterThanOrEqual(44);
+    expect(Math.round(browseRect?.height ?? 0)).toBeGreaterThanOrEqual(44);
+
+    // During autoplay, aria-live must stay "off"
+    await expect(statusEl).toHaveAttribute("aria-live", "off");
+    await expect(listbox).toHaveAttribute("aria-label", locale.sessionsLabel);
+
+    // Pause autoplay via button
+    await browseToggle.click();
+    await expect(browse).toHaveAttribute("data-motion-state", "paused");
+    await expect(browseToggle).toHaveAttribute("aria-label", locale.browsePlayAria);
+
+    // Reset via Replay, then pause immediately so we test from option 0 deterministically
+    await browse.locator("[data-bd-replay]").click();
+    await expect(browse).toHaveAttribute("data-motion-state", "playing");
+    await expect(statusEl).toHaveAttribute("aria-live", "off");
+    await browseToggle.click();
+    await expect(browse).toHaveAttribute("data-motion-state", "paused");
+
+    // Keyboard navigation updates aria-selected, aria-activedescendant, and polite live region
+    await screen.focus();
+    await expect(screen).toHaveAttribute("aria-activedescendant", "bd-opt-0");
+    await expect(browse.locator("#bd-opt-0")).toHaveAttribute("role", "option");
+    await expect(browse.locator("#bd-opt-0")).toHaveAttribute("aria-selected", "true");
+
+    await page.keyboard.press("ArrowDown");
+    await expect(screen).toHaveAttribute("aria-activedescendant", "bd-opt-1");
+    await expect(browse.locator("#bd-opt-0")).toHaveAttribute("aria-selected", "false");
+    await expect(browse.locator("#bd-opt-1")).toHaveAttribute("aria-selected", "true");
+    await expect(statusEl).toHaveAttribute("aria-live", "polite");
+    await expect(statusEl).toContainText("2/");
+
+    // Pane switch announces transcript pane and clears activedescendant
+    await page.keyboard.press("ArrowRight");
+    await expect(screen).not.toHaveAttribute("aria-activedescendant");
+    await expect(statusEl).toHaveAttribute("aria-live", "polite");
+    await expect(statusEl).toContainText(locale.paneBodyPrefix);
+
+    // Switch back to sessions pane
+    await page.keyboard.press("ArrowLeft");
+    await expect(screen).toHaveAttribute("aria-activedescendant", "bd-opt-1");
+    await expect(statusEl).toHaveAttribute("aria-live", "polite");
+    await expect(statusEl).toContainText(locale.paneListPrefix);
+
+    // Resume autoplay from paused state switches aria-live back to "off"
+    await browseToggle.click();
+    await expect(browse).toHaveAttribute("data-motion-state", "playing");
+    await expect(statusEl).toHaveAttribute("aria-live", "off");
+  });
+}
+
+test("prefers-reduced-motion: reduce loads all three widgets paused with functional Play buttons", async ({
+  page,
+}) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.goto("/");
+
+  const uriBox = page.locator("[data-uri-ticker]");
+  const capBox = page.locator("[data-cap-demo]");
+  const browse = page.locator("[data-browse-demo]");
+
+  // All three start paused
+  await expect(uriBox).toHaveAttribute("data-motion-state", "paused");
+  await expect(uriBox.locator("[data-motion-toggle]")).toHaveAttribute(
+    "aria-label",
+    "Play session URI ticker",
+  );
+
+  await expect(capBox).toHaveAttribute("data-motion-state", "paused");
+  await expect(capBox.locator("[data-motion-toggle]")).toHaveAttribute(
+    "aria-label",
+    "Play capability walkthrough",
+  );
+
+  await expect(browse).toHaveAttribute("data-motion-state", "paused");
+  await expect(browse.locator("[data-motion-toggle]")).toHaveAttribute(
+    "aria-label",
+    "Play terminal demo",
+  );
+
+  // Clicking Play activates each widget on demand
+  await uriBox.scrollIntoViewIfNeeded();
+  await uriBox.locator("[data-motion-toggle]").click();
+  await expect(uriBox).toHaveAttribute("data-motion-state", "playing");
+  const uriAnim = await uriBox
+    .locator(".tick ul")
+    .first()
+    .evaluate((el) => ({
+      name: getComputedStyle(el).animationName,
+      state: getComputedStyle(el).animationPlayState,
+    }));
+  expect(uriAnim.name).toBe("roll");
+  expect(uriAnim.state).toBe("running");
+
+  await capBox.scrollIntoViewIfNeeded();
+  await capBox.locator("[data-motion-toggle]").click();
+  await expect(capBox).toHaveAttribute("data-motion-state", "playing");
+  await expect(capBox.locator('[data-cap-tab="0"] .prog')).toBeVisible();
+
+  await browse.scrollIntoViewIfNeeded();
+  await browse.locator("[data-motion-toggle]").click();
+  await expect(browse).toHaveAttribute("data-motion-state", "playing");
+  await expect(browse.locator("[data-bd-status]")).toHaveAttribute("aria-live", "off");
+});

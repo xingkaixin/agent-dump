@@ -55,7 +55,8 @@ export type LandingCopy = {
   sample: { s1: string; s2: string; s3: string; q1: string; q2: string };
   notes: { scan: string; chunk: string };
   codexGuide: string;
-  uri: { label: string };
+  motion: { pause: string; play: string };
+  uri: { label: string; pauseLabel: string; playLabel: string };
   demo: {
     days: string;
     provider: string;
@@ -67,13 +68,22 @@ export type LandingCopy = {
   };
   capabilities: {
     heading: string;
+    pauseLabel: string;
+    playLabel: string;
     items: [CapabilityCopy, CapabilityCopy, CapabilityCopy, CapabilityCopy];
   };
   browse: {
     heading: string;
     autoplay: string;
     replay: string;
+    pauseLabel: string;
+    playLabel: string;
     label: string;
+    sessionsLabel: string;
+    transcriptLabel: string;
+    sessionSelected: string;
+    paneBody: string;
+    paneList: string;
     keysLabel: string;
     space: string;
     keys: string[];
@@ -200,8 +210,11 @@ export const landing: Record<Locale, LandingCopy> = {
       chunk: "user / assistant text, read in chunks",
     },
     codexGuide: "Export a Codex session to Markdown",
+    motion: { pause: "Pause", play: "Play" },
     uri: {
       label: "A session URI combines the source tool scheme and the session ID",
+      pauseLabel: "Pause session URI ticker",
+      playLabel: "Play session URI ticker",
     },
     demo: {
       days: "last 30 days",
@@ -214,6 +227,8 @@ export const landing: Record<Locale, LandingCopy> = {
     },
     capabilities: {
       heading: "Four moves for everything after the chat ends.",
+      pauseLabel: "Pause capability walkthrough",
+      playLabel: "Play capability walkthrough",
       items: [
         {
           verb: "Find",
@@ -237,7 +252,14 @@ export const landing: Record<Locale, LandingCopy> = {
       heading: "A session reader in your terminal.",
       autoplay: "Auto demo · click the terminal to take over",
       replay: "Replay demo",
+      pauseLabel: "Pause terminal demo",
+      playLabel: "Play terminal demo",
       label: "Interactive agent-dump --browse demo, keyboard operable",
+      sessionsLabel: "Demo sessions",
+      transcriptLabel: "Session transcript",
+      sessionSelected: "{index}/{total}: {title} ({provider})",
+      paneBody: "Transcript pane: {title}",
+      paneList: "Sessions pane: {count} sessions",
       keysLabel: "Demo keys",
       space: "Space",
       keys: [
@@ -386,8 +408,11 @@ export const landing: Record<Locale, LandingCopy> = {
       chunk: "user / assistant 正文，按块读取",
     },
     codexGuide: "将 Codex 会话导出为 Markdown",
+    motion: { pause: "暂停", play: "播放" },
     uri: {
       label: "会话 URI 由来源工具 scheme 与会话 ID 组成",
+      pauseLabel: "暂停会话 URI 滚动演示",
+      playLabel: "播放会话 URI 滚动演示",
     },
     demo: {
       days: "近 30 天",
@@ -400,6 +425,8 @@ export const landing: Record<Locale, LandingCopy> = {
     },
     capabilities: {
       heading: "四个动作，覆盖一段对话的后半生。",
+      pauseLabel: "暂停功能演示自动切换",
+      playLabel: "播放功能演示自动切换",
       items: [
         {
           verb: "查找",
@@ -423,7 +450,14 @@ export const landing: Record<Locale, LandingCopy> = {
       heading: "终端里的会话阅读器。",
       autoplay: "自动演示中 · 点击终端接管",
       replay: "重播演示",
+      pauseLabel: "暂停终端演示",
+      playLabel: "播放终端演示",
       label: "agent-dump --browse 交互演示，可用键盘操作",
+      sessionsLabel: "演示会话列表",
+      transcriptLabel: "会话正文",
+      sessionSelected: "第 {index}/{total} 个会话：{title}（{provider}）",
+      paneBody: "正文栏：{title}",
+      paneList: "会话栏：{count} 个会话",
       keysLabel: "演示按键",
       space: "空格",
       keys: [
@@ -568,8 +602,11 @@ export const landing: Record<Locale, LandingCopy> = {
       chunk: "user / assistant 本文を分割して読み取り",
     },
     codexGuide: "Codex セッションを Markdown にエクスポート",
+    motion: { pause: "一時停止", play: "再生" },
     uri: {
       label: "セッション URI はツールの scheme とセッション ID で構成されます",
+      pauseLabel: "セッション URI ティッカーを一時停止",
+      playLabel: "セッション URI ティッカーを再生",
     },
     demo: {
       days: "直近 30 日",
@@ -582,6 +619,8 @@ export const landing: Record<Locale, LandingCopy> = {
     },
     capabilities: {
       heading: "対話が終わったあとの、4つの使い方。",
+      pauseLabel: "機能デモの自動切替を一時停止",
+      playLabel: "機能デモの自動切替を再生",
       items: [
         {
           verb: "検索",
@@ -605,7 +644,14 @@ export const landing: Record<Locale, LandingCopy> = {
       heading: "ターミナルで動くセッションリーダー。",
       autoplay: "自動デモ中 · クリックで操作",
       replay: "デモを再生",
+      pauseLabel: "ターミナルデモを一時停止",
+      playLabel: "ターミナルデモを再生",
       label: "agent-dump --browse の操作できるデモ（キーボード対応）",
+      sessionsLabel: "デモセッション一覧",
+      transcriptLabel: "セッション本文",
+      sessionSelected: "{index}/{total}: {title} ({provider})",
+      paneBody: "本文ペイン：{title}",
+      paneList: "セッションペイン：{count} 件",
       keysLabel: "デモのキー",
       space: "Space",
       keys: [
