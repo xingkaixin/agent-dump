@@ -50,6 +50,100 @@ pub fn read(
     Ok(data)
 }
 
+pub struct Summary {
+    pub message_count: usize,
+    pub fallback_title: Option<String>,
+    pub first_model: Option<String>,
+}
+
+pub struct SummaryBuilder {
+    active_model: Option<String>,
+    message_count: usize,
+    fallback_title: Option<String>,
+    needs_title: bool,
+    first_model: Option<String>,
+}
+
+impl SummaryBuilder {
+    pub fn new(model: Option<&str>, needs_title: bool) -> Self {
+        Self {
+            active_model: model.map(str::to_owned),
+            message_count: 0,
+            fallback_title: None,
+            needs_title,
+            first_model: None,
+        }
+    }
+
+    pub fn push(&mut self, bubble: &Value) {
+        if ["eventType", "kind", "subtype", "name"]
+            .iter()
+            .any(|field| internal(&bubble[field]))
+        {
+            return;
+        }
+        let bubble_model = text(&bubble["modelInfo"]["modelName"]);
+        if !bubble_model.is_empty() {
+            self.active_model = Some(bubble_model.to_owned());
+        }
+        let body = clean(text(&bubble["text"]));
+        let has_text = !body.is_empty();
+        if !has_text && !has_tool(&bubble["toolFormerData"]) {
+            return;
+        }
+        self.message_count += 1;
+        if self.first_model.is_none()
+            && let Some(active) = &self.active_model
+        {
+            self.first_model = Some(active.clone());
+        }
+        if self.needs_title
+            && self.fallback_title.is_none()
+            && has_text
+            && bubble["type"].as_f64() != Some(2.0)
+            && let Some(title) = super::title_line(&body)
+        {
+            self.fallback_title = Some(title);
+        }
+    }
+
+    pub fn finish(self) -> Summary {
+        Summary {
+            message_count: self.message_count,
+            fallback_title: self.fallback_title,
+            first_model: self.first_model,
+        }
+    }
+}
+
+fn has_tool(data: &Value) -> bool {
+    let name = text(&data["name"]);
+    if name.is_empty() {
+        return false;
+    }
+    if name != "create_plan" {
+        return true;
+    }
+    let params = &data["params"];
+    let parsed;
+    let plan_value = match params.as_str() {
+        _ if !truthy(params) => &Value::Null,
+        Some(raw) => match crate::compat::json::from_str(raw) {
+            Ok(value) => {
+                parsed = value;
+                &parsed["plan"]
+            }
+            Err(_) => &Value::Null,
+        },
+        None => &params["plan"],
+    };
+    let plan = js_string(plan_value);
+    if !plan.trim().is_empty() {
+        return !clean(plan.trim()).is_empty();
+    }
+    true
+}
+
 pub fn messages(
     bubbles: &[(String, Value)],
     model: Option<&str>,

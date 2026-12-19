@@ -5,13 +5,20 @@ use crate::compat::value::{text, truthy};
 use crate::output::formats::OutputFormat;
 use crate::providers::contract::{Provider, Window};
 use crate::session::timestamp::Timestamp;
-use crate::session::{
-    Message, Part, Session, SessionData, epoch_seconds, parse_timestamp,
-};
-use rusqlite::{Connection, ToSql, types::ValueRef};
+use crate::session::{Session, SessionData, epoch_seconds, parse_timestamp};
+use rusqlite::{Connection, Statement, ToSql, types::ValueRef};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+
+const BUBBLE_VALUES_SQL: &str = "SELECT value FROM cursorDiskKV \
+     WHERE key >= ? AND key < ? ORDER BY rowid";
+
+#[derive(Clone, Copy)]
+enum Cutoff {
+    Created(Timestamp),
+    Updated(Timestamp),
+}
 
 pub struct Cursor {
     database: PathBuf,
@@ -26,20 +33,23 @@ impl Cursor {
         }
     }
 
-    fn directories(&self) -> HashMap<String, String> {
+    fn directories(
+        &self,
+        target_ids: &HashSet<&str>,
+    ) -> HashMap<String, String> {
         self.database
             .parent()
             .and_then(Path::parent)
-            .map(workspace::directories)
+            .map(|user| workspace::directories(user, target_ids))
             .unwrap_or_default()
     }
 
     fn sessions(
         &self,
         connection: &Connection,
-        cutoff: Option<Timestamp>,
+        cutoff: Option<Cutoff>,
     ) -> crate::Result<Vec<Session>> {
-        let directories = self.directories();
+        let mut bubble_stmt = connection.prepare(BUBBLE_VALUES_SQL)?;
         let mut sessions = Vec::new();
         for (_, data) in records(
             connection,
@@ -50,9 +60,19 @@ impl Cursor {
         )? {
             if let Some(data) = data
                 && let Some(session) =
-                    self.session(connection, &data, &directories, cutoff)?
+                    self.session(&mut bubble_stmt, &data, cutoff)?
             {
                 sessions.push(session);
+            }
+        }
+        if !sessions.is_empty() {
+            let target_ids: HashSet<&str> =
+                sessions.iter().map(|session| session.id.as_str()).collect();
+            let directories = self.directories(&target_ids);
+            for session in &mut sessions {
+                if let Some(directory) = directories.get(&session.id) {
+                    session.directory.clone_from(directory);
+                }
             }
         }
         Ok(sessions)
@@ -60,10 +80,9 @@ impl Cursor {
 
     fn session(
         &self,
-        connection: &Connection,
+        bubble_stmt: &mut Statement<'_>,
         composer: &Value,
-        directories: &HashMap<String, String>,
-        cutoff: Option<Timestamp>,
+        cutoff: Option<Cutoff>,
     ) -> crate::Result<Option<Session>> {
         let Some(id) = composer_id(composer) else {
             return Ok(None);
@@ -76,38 +95,44 @@ impl Cursor {
         let created = cursor_time(&composer["createdAt"])
             .or(updated)
             .unwrap_or(Timestamp::UNIX_EPOCH);
-        if cutoff.is_some_and(|cutoff| created < cutoff) {
+        let updated_at = updated.unwrap_or(created);
+        if cutoff.is_some_and(|cutoff| match cutoff {
+            Cutoff::Created(cutoff) => created < cutoff,
+            Cutoff::Updated(cutoff) => updated_at < cutoff,
+        }) {
             return Ok(None);
         }
-        let messages = transcript::messages(
-            &bubbles(connection, id)?,
-            model(composer),
-            created.as_millisecond(),
-        );
+        let composer_model = model(composer);
+        let explicit_title = explicit_title(composer);
+        let summary = summarize_bubbles(
+            bubble_stmt,
+            id,
+            composer_model,
+            explicit_title.is_none(),
+        )?;
         let subagents = composer["subagentInfos"].as_array();
-        if messages.is_empty()
+        if summary.message_count == 0
             && !subagents
                 .is_some_and(|infos| infos.iter().any(Value::is_object))
         {
             return Ok(None);
         }
+        let title = explicit_title
+            .or(summary.fallback_title)
+            .or_else(|| title_line(text(&composer["text"])))
+            .unwrap_or_else(|| "Untitled Session".into());
         let mut session = Session::new(
             id.into(),
-            title(composer, &messages),
+            title,
             self.database.clone(),
             created,
-            updated.unwrap_or(created),
+            updated_at,
         );
-        session.model = model(composer)
-            .or_else(|| {
-                messages
-                    .iter()
-                    .find_map(|message| message.model.as_ref()?.as_str())
-            })
-            .unwrap_or_default()
-            .into();
-        session.message_count = Some(messages.len());
-        session.directory = directories.get(id).cloned().unwrap_or_default();
+        session.model = composer_model
+            .map(str::to_owned)
+            .or(summary.first_model)
+            .unwrap_or_default();
+        session.message_count = Some(summary.message_count);
         session.subtargets = subagents
             .into_iter()
             .flatten()
@@ -131,8 +156,15 @@ impl Provider for Cursor {
         if !self.database.exists() {
             return Ok(crate::providers::contract::Discovery::default());
         }
-        let cutoff =
-            window.created_days().map(Timestamp::days_ago).transpose()?;
+        let cutoff = match window {
+            Window::All => None,
+            Window::Created(days) => {
+                Some(Cutoff::Created(Timestamp::days_ago(days)?))
+            }
+            Window::Updated(days) => {
+                Some(Cutoff::Updated(Timestamp::days_ago(days)?))
+            }
+        };
         self.sessions(
             &crate::providers::sqlite::connection::connect(&self.database)?,
             cutoff,
@@ -166,12 +198,21 @@ impl Provider for Cursor {
             .filter_map(|(_, value)| value)
             .find(|composer| composer_id(composer) == Some(id));
         }
-        let session = match composer {
+        let mut session = match composer {
             Some(composer) => {
-                self.session(&connection, &composer, &self.directories(), None)?
+                let mut bubble_stmt = connection.prepare(BUBBLE_VALUES_SQL)?;
+                self.session(&mut bubble_stmt, &composer, None)?
             }
             None => None,
         };
+        if let Some(session) = &mut session {
+            let target_ids = HashSet::from([session.id.as_str()]);
+            if let Some(directory) =
+                self.directories(&target_ids).remove(&session.id)
+            {
+                session.directory = directory;
+            }
+        }
         Ok(crate::providers::contract::Lookup::new(session))
     }
     fn read(
@@ -280,6 +321,33 @@ pub fn composer(
     .and_then(|(_, value)| value))
 }
 
+fn summarize_bubbles(
+    statement: &mut Statement<'_>,
+    id: &str,
+    composer_model: Option<&str>,
+    needs_title: bool,
+) -> crate::Result<transcript::Summary> {
+    let start = format!("bubbleId:{id}:");
+    let end = format!("bubbleId:{id};");
+    let mut rows = statement.query([&start, &end])?;
+    let mut summary =
+        transcript::SummaryBuilder::new(composer_model, needs_title);
+    while let Some(row) = rows.next()? {
+        let value = match row.get_ref(0)? {
+            ValueRef::Text(bytes) | ValueRef::Blob(bytes) => {
+                crate::compat::json::from_slice(bytes)
+                    .ok()
+                    .filter(Value::is_object)
+            }
+            _ => None,
+        };
+        if let Some(bubble) = value {
+            summary.push(&bubble);
+        }
+    }
+    Ok(summary.finish())
+}
+
 pub fn bubbles(
     connection: &Connection,
     id: &str,
@@ -328,27 +396,15 @@ pub fn model(composer: &Value) -> Option<&str> {
         .find(|model| !model.is_empty())
 }
 
-fn title(composer: &Value, messages: &[Message]) -> String {
+fn explicit_title(composer: &Value) -> Option<String> {
     [&composer["name"], &composer["title"]]
         .into_iter()
         .map(text)
         .find(|title| !title.is_empty())
         .and_then(title_line)
-        .or_else(|| {
-            messages
-                .iter()
-                .filter(|message| message.role == "user")
-                .flat_map(|message| &message.parts)
-                .find_map(|part| match part {
-                    Part::Text(part) => title_line(&part.text),
-                    _ => None,
-                })
-        })
-        .or_else(|| title_line(text(&composer["text"])))
-        .unwrap_or_else(|| "Untitled Session".into())
 }
 
-fn title_line(value: &str) -> Option<String> {
+pub(super) fn title_line(value: &str) -> Option<String> {
     crate::providers::text::clean(value)
         .lines()
         .find(|line| !line.trim().is_empty())
@@ -379,4 +435,429 @@ fn cursor_time(value: &Value) -> Option<Timestamp> {
     } else {
         number
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::contract::DiagnosticSink;
+
+    fn test_cursor(db_path: PathBuf) -> Cursor {
+        Cursor {
+            database: db_path.clone(),
+            resolve_database: Box::new(move || Ok(db_path.clone())),
+        }
+    }
+
+    fn init_global_db(user: &Path) -> (PathBuf, Connection) {
+        let db_path = user.join("globalStorage/state.vscdb");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT)",
+            [],
+        )
+        .unwrap();
+        (db_path, conn)
+    }
+
+    fn put_kv(conn: &Connection, key: &str, value: &Value) {
+        conn.execute(
+            "INSERT OR REPLACE INTO cursorDiskKV VALUES (?, ?)",
+            (key, serde_json::to_string(value).unwrap()),
+        )
+        .unwrap();
+    }
+
+    fn init_workspace(
+        user: &Path,
+        folder_name: &str,
+        uri: &str,
+        composer_ids: &[&str],
+    ) -> PathBuf {
+        let dir = user.join("workspaceStorage").join(folder_name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("workspace.json"),
+            serde_json::to_string(&json!({ "folder": uri })).unwrap(),
+        )
+        .unwrap();
+        let db_path = dir.join("state.vscdb");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)",
+            [],
+        )
+        .unwrap();
+        let composers: Vec<Value> = composer_ids
+            .iter()
+            .map(|id| json!({ "composerId": id }))
+            .collect();
+        conn.execute(
+            "INSERT OR REPLACE INTO ItemTable VALUES (?, ?)",
+            (
+                "composer.composerData",
+                serde_json::to_string(&json!({ "allComposers": composers }))
+                    .unwrap(),
+            ),
+        )
+        .unwrap();
+        dir
+    }
+
+    fn noop_diagnostics() -> Box<DiagnosticSink<'static>> {
+        Box::new(|_| Ok(()))
+    }
+
+    #[test]
+    fn discover_filters_by_updated_and_created_windows() {
+        let temp = tempfile::tempdir().unwrap();
+        let (db_path, conn) = init_global_db(temp.path());
+        let recent = Timestamp::days_ago(1).unwrap().as_millisecond();
+        let stale = Timestamp::days_ago(30).unwrap().as_millisecond();
+
+        put_kv(
+            &conn,
+            "composerData:old-created-recent-updated",
+            &json!({
+                "composerId": "old-created-recent-updated",
+                "name": "Old Created Recent Updated",
+                "createdAt": stale,
+                "updatedAt": recent,
+            }),
+        );
+        put_kv(
+            &conn,
+            "bubbleId:old-created-recent-updated:1",
+            &json!({ "type": 1, "text": "hello" }),
+        );
+
+        put_kv(
+            &conn,
+            "composerData:recent-created-no-updated",
+            &json!({
+                "composerId": "recent-created-no-updated",
+                "name": "Recent Created Only",
+                "createdAt": recent,
+            }),
+        );
+        put_kv(
+            &conn,
+            "bubbleId:recent-created-no-updated:1",
+            &json!({ "type": 1, "text": "hi" }),
+        );
+
+        put_kv(
+            &conn,
+            "composerData:stale-both",
+            &json!({
+                "composerId": "stale-both",
+                "name": "Stale Both",
+                "createdAt": stale,
+                "updatedAt": stale,
+            }),
+        );
+        put_kv(
+            &conn,
+            "bubbleId:stale-both:1",
+            &json!({ "type": 1, "text": "old" }),
+        );
+        drop(conn);
+
+        let mut provider = test_cursor(db_path);
+        let mut sink = noop_diagnostics();
+
+        let updated =
+            provider.discover(Window::Updated(7), &mut *sink).unwrap();
+        let updated_ids: Vec<&str> =
+            updated.sessions.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(
+            updated_ids,
+            vec!["recent-created-no-updated", "old-created-recent-updated"]
+        );
+
+        let created =
+            provider.discover(Window::Created(7), &mut *sink).unwrap();
+        let created_ids: Vec<&str> =
+            created.sessions.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(created_ids, vec!["recent-created-no-updated"]);
+
+        let all = provider.discover(Window::All, &mut *sink).unwrap();
+        assert_eq!(all.sessions.len(), 3);
+    }
+
+    #[test]
+    fn summary_matches_full_transcript_title_model_and_create_plan_emptiness() {
+        let temp = tempfile::tempdir().unwrap();
+        let (db_path, conn) = init_global_db(temp.path());
+        let recent = Timestamp::days_ago(1).unwrap().as_millisecond();
+
+        // Session with fallback title, inherited model from an empty bubble,
+        // internal event, and tool-only user bubble before text user bubble.
+        put_kv(
+            &conn,
+            "composerData:parity",
+            &json!({
+                "composerId": "parity",
+                "createdAt": recent,
+                "updatedAt": recent,
+            }),
+        );
+        put_kv(
+            &conn,
+            "bubbleId:parity:01",
+            &json!({
+                "type": 1,
+                "eventType": "progress",
+                "text": "Should be ignored",
+                "modelInfo": { "modelName": "ignored-model" },
+            }),
+        );
+        put_kv(
+            &conn,
+            "bubbleId:parity:02",
+            &json!({
+                "type": 2,
+                "text": "",
+                "modelInfo": { "modelName": "claude-3-7-sonnet" },
+            }),
+        );
+        put_kv(
+            &conn,
+            "bubbleId:parity:03",
+            &json!({
+                "type": 1,
+                "text": "   ",
+                "toolFormerData": {
+                    "name": "read_file_v2",
+                    "params": "{\"path\":\"src/lib.rs\"}",
+                },
+            }),
+        );
+        put_kv(
+            &conn,
+            "bubbleId:parity:04",
+            &json!({
+                "type": 2,
+                "text": "Assistant reply should not be title",
+            }),
+        );
+        put_kv(
+            &conn,
+            "bubbleId:parity:05",
+            &json!({
+                "type": 1,
+                "text": "<system-reminder>strip me</system-reminder>\nFallback User Title\nSecond line",
+            }),
+        );
+
+        // create_plan with non-empty raw plan that cleans to empty -> dropped.
+        put_kv(
+            &conn,
+            "composerData:empty-plan",
+            &json!({
+                "composerId": "empty-plan",
+                "createdAt": recent,
+            }),
+        );
+        put_kv(
+            &conn,
+            "bubbleId:empty-plan:01",
+            &json!({
+                "type": 2,
+                "text": "",
+                "toolFormerData": {
+                    "name": "create_plan",
+                    "params": "{\"plan\":\"<system-reminder>only tag</system-reminder>\"}",
+                },
+            }),
+        );
+
+        // create_plan with whitespace-only raw plan -> falls back to Part::Tool -> kept.
+        put_kv(
+            &conn,
+            "composerData:blank-plan-tool",
+            &json!({
+                "composerId": "blank-plan-tool",
+                "createdAt": recent,
+            }),
+        );
+        put_kv(
+            &conn,
+            "bubbleId:blank-plan-tool:01",
+            &json!({
+                "type": 2,
+                "text": "",
+                "toolFormerData": {
+                    "name": "create_plan",
+                    "params": "{\"plan\":\"   \"}",
+                },
+            }),
+        );
+
+        // Compare against full transcript::messages.
+        let full_parity = transcript::messages(
+            &bubbles(&conn, "parity").unwrap(),
+            None,
+            recent,
+        );
+        let full_empty_plan = transcript::messages(
+            &bubbles(&conn, "empty-plan").unwrap(),
+            None,
+            recent,
+        );
+        let full_blank_plan = transcript::messages(
+            &bubbles(&conn, "blank-plan-tool").unwrap(),
+            None,
+            recent,
+        );
+        drop(conn);
+
+        assert_eq!(full_parity.len(), 3);
+        assert!(full_empty_plan.is_empty());
+        assert_eq!(full_blank_plan.len(), 1);
+
+        let mut provider = test_cursor(db_path);
+        let mut sink = noop_diagnostics();
+        let discovered =
+            provider.discover(Window::Updated(7), &mut *sink).unwrap();
+        let by_id: HashMap<&str, &Session> = discovered
+            .sessions
+            .iter()
+            .map(|s| (s.id.as_str(), s))
+            .collect();
+
+        assert!(!by_id.contains_key("empty-plan"));
+        assert_eq!(by_id["blank-plan-tool"].message_count, Some(1));
+        assert_eq!(by_id["blank-plan-tool"].title, "Untitled Session");
+
+        let parity = by_id["parity"];
+        assert_eq!(parity.message_count, Some(full_parity.len()));
+        assert_eq!(parity.title, "Fallback User Title");
+        assert_eq!(parity.model, "claude-3-7-sonnet");
+    }
+
+    #[test]
+    fn empty_session_with_subagent_infos_is_kept() {
+        let temp = tempfile::tempdir().unwrap();
+        let (db_path, conn) = init_global_db(temp.path());
+        let recent = Timestamp::days_ago(1).unwrap().as_millisecond();
+
+        put_kv(
+            &conn,
+            "composerData:subagent-only",
+            &json!({
+                "composerId": "subagent-only",
+                "name": "Subagent Host",
+                "createdAt": recent,
+                "subagentInfos": [{ "id": "sub-1", "nickname": "worker" }],
+            }),
+        );
+        // Empty bubble with modelInfo should NOT leak model when 0 valid messages.
+        put_kv(
+            &conn,
+            "bubbleId:subagent-only:01",
+            &json!({
+                "type": 2,
+                "text": "",
+                "modelInfo": { "modelName": "phantom-model" },
+            }),
+        );
+
+        put_kv(
+            &conn,
+            "composerData:non-object-subagent",
+            &json!({
+                "composerId": "non-object-subagent",
+                "name": "Drop Me",
+                "createdAt": recent,
+                "subagentInfos": ["not-an-object"],
+            }),
+        );
+        drop(conn);
+
+        let mut provider = test_cursor(db_path);
+        let mut sink = noop_diagnostics();
+        let discovered =
+            provider.discover(Window::Updated(7), &mut *sink).unwrap();
+
+        assert_eq!(discovered.sessions.len(), 1);
+        let session = &discovered.sessions[0];
+        assert_eq!(session.id, "subagent-only");
+        assert_eq!(session.message_count, Some(0));
+        assert_eq!(session.model, "");
+        assert_eq!(session.subtargets, vec!["sub-1"]);
+    }
+
+    #[test]
+    fn workspace_precedence_and_cache_invalidation() {
+        let temp = tempfile::tempdir().unwrap();
+        let (db_path, conn) = init_global_db(temp.path());
+        let recent = Timestamp::days_ago(1).unwrap().as_millisecond();
+
+        for id in ["shared", "only-a"] {
+            put_kv(
+                &conn,
+                &format!("composerData:{id}"),
+                &json!({
+                    "composerId": id,
+                    "name": id,
+                    "createdAt": recent,
+                    "updatedAt": recent,
+                }),
+            );
+            put_kv(
+                &conn,
+                &format!("bubbleId:{id}:01"),
+                &json!({ "type": 1, "text": "hello" }),
+            );
+        }
+        drop(conn);
+
+        init_workspace(
+            temp.path(),
+            "a-older",
+            "file:///project/older",
+            &["shared", "only-a"],
+        );
+        let newer_dir = init_workspace(
+            temp.path(),
+            "b-newer",
+            "file:///project/newer",
+            &["shared"],
+        );
+
+        let mut provider = test_cursor(db_path);
+        let mut sink = noop_diagnostics();
+        let first = provider.discover(Window::Updated(7), &mut *sink).unwrap();
+        let dirs: HashMap<&str, &str> = first
+            .sessions
+            .iter()
+            .map(|s| (s.id.as_str(), s.directory.as_str()))
+            .collect();
+        assert_eq!(Path::new(dirs["shared"]), Path::new("/project/newer"));
+        assert_eq!(Path::new(dirs["only-a"]), Path::new("/project/older"));
+
+        // Update workspace.json in b-newer and ensure the cache invalidates.
+        std::fs::write(
+            newer_dir.join("workspace.json"),
+            serde_json::to_string(&json!({
+                "folder": "file:///project/updated-newer"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let second = provider.discover(Window::Updated(7), &mut *sink).unwrap();
+        let dirs: HashMap<&str, &str> = second
+            .sessions
+            .iter()
+            .map(|s| (s.id.as_str(), s.directory.as_str()))
+            .collect();
+        assert_eq!(
+            Path::new(dirs["shared"]),
+            Path::new("/project/updated-newer")
+        );
+        assert_eq!(Path::new(dirs["only-a"]), Path::new("/project/older"));
+    }
 }

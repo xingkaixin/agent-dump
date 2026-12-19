@@ -1,32 +1,135 @@
 use crate::compat::value::text;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::SystemTime;
 
-pub fn directories(user: &Path) -> HashMap<String, String> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl FileStamp {
+    fn from_path(path: &Path) -> Option<Self> {
+        let metadata = std::fs::metadata(path).ok()?;
+        #[cfg(unix)]
+        let (dev, ino) = {
+            use std::os::unix::fs::MetadataExt;
+            (metadata.dev(), metadata.ino())
+        };
+        Some(Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            dev,
+            #[cfg(unix)]
+            ino,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WorkspaceMetadata {
+    workspace_json: FileStamp,
+    state_db: Option<FileStamp>,
+    state_wal: Option<FileStamp>,
+}
+
+#[derive(Clone)]
+struct CachedWorkspace {
+    metadata: WorkspaceMetadata,
+    entry: Option<(String, HashSet<String>)>,
+}
+
+static CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedWorkspace>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub fn directories(
+    user: &Path,
+    target_ids: &HashSet<&str>,
+) -> HashMap<String, String> {
     let mut result = HashMap::new();
+    if target_ids.is_empty() {
+        return result;
+    }
     let Ok(entries) = std::fs::read_dir(user.join("workspaceStorage")) else {
         return result;
     };
     let mut entries: Vec<_> = entries.flatten().collect();
-    entries.sort_by_key(std::fs::DirEntry::file_name);
+    entries.sort_by_key(|entry| std::cmp::Reverse(entry.file_name()));
+    let mut remaining: HashSet<&str> = target_ids.iter().copied().collect();
     for entry in entries {
         if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
-        let path = entry.path();
-        let Some(directory) = std::fs::read(path.join("workspace.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .and_then(|value| folder(&value))
-        else {
+        let Some((directory, ids)) = load_workspace(&entry.path()) else {
             continue;
         };
-        for id in composer_ids(&path.join("state.vscdb")) {
-            result.insert(id, directory.clone());
+        let mut matched = Vec::new();
+        for &id in &remaining {
+            if ids.contains(id) {
+                matched.push(id);
+            }
+        }
+        for id in matched {
+            remaining.remove(id);
+            result.insert(id.to_owned(), directory.clone());
+        }
+        if remaining.is_empty() {
+            break;
         }
     }
     result
+}
+
+fn load_workspace(path: &Path) -> Option<(String, HashSet<String>)> {
+    let workspace_json_path = path.join("workspace.json");
+    let workspace_json = FileStamp::from_path(&workspace_json_path)?;
+    let state_db_path = path.join("state.vscdb");
+    let state_db = FileStamp::from_path(&state_db_path);
+    let mut wal_os = state_db_path.as_os_str().to_owned();
+    wal_os.push("-wal");
+    let state_wal = FileStamp::from_path(Path::new(&wal_os));
+    let metadata = WorkspaceMetadata {
+        workspace_json,
+        state_db,
+        state_wal,
+    };
+    if let Some(cached) = {
+        let cache = CACHE.lock().unwrap();
+        cache
+            .get(path)
+            .filter(|cached| cached.metadata == metadata)
+            .map(|cached| cached.entry.clone())
+    } {
+        return cached;
+    }
+    let entry = std::fs::read(&workspace_json_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|value| folder(&value))
+        .map(|directory| {
+            let ids = if metadata.state_db.is_some() {
+                composer_ids(&state_db_path)
+            } else {
+                HashSet::new()
+            };
+            (directory, ids)
+        });
+    CACHE.lock().unwrap().insert(
+        path.to_path_buf(),
+        CachedWorkspace {
+            metadata,
+            entry: entry.clone(),
+        },
+    );
+    entry
 }
 
 fn folder(workspace: &Value) -> Option<String> {
@@ -38,21 +141,21 @@ fn folder(workspace: &Value) -> Option<String> {
         .map(|path| normalize(&path))
 }
 
-fn composer_ids(database: &Path) -> Vec<String> {
+fn composer_ids(database: &Path) -> HashSet<String> {
     let Ok(connection) =
         crate::providers::sqlite::connection::connect(database)
     else {
-        return Vec::new();
+        return HashSet::new();
     };
     let Ok(raw) = connection.query_row(
         "SELECT value FROM ItemTable WHERE key = 'composer.composerData'",
         [],
         |row| row.get::<_, String>(0),
     ) else {
-        return Vec::new();
+        return HashSet::new();
     };
     let Ok(data) = serde_json::from_str::<Value>(&raw) else {
-        return Vec::new();
+        return HashSet::new();
     };
     data["allComposers"]
         .as_array()
