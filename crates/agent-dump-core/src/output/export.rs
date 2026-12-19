@@ -280,17 +280,22 @@ pub fn raw(
     output: &Path,
 ) -> crate::Result<PathBuf> {
     write(output, session_id, ".raw.jsonl", |file| {
-        if !crate::storage::zstd::compressed(source) {
-            io::copy(&mut fs::File::open(source)?, file)?;
-            return Ok(());
-        }
-        let (frames, _) = crate::storage::zstd::frames(&fs::read(source)?)
-            .map_err(|error| format!("{}: {error}", source.display()))?;
-        for frame in frames {
-            file.write_all(&frame)?;
-        }
-        Ok(())
+        copy_raw_source(source, file)
     })
+}
+
+fn copy_raw_source(source: &Path, file: &mut fs::File) -> crate::Result<()> {
+    if !crate::storage::zstd::compressed(source) {
+        io::copy(&mut fs::File::open(source)?, file)?;
+        return Ok(());
+    }
+    let reader =
+        io::BufReader::with_capacity(64 * 1024, fs::File::open(source)?);
+    let mut writer = io::BufWriter::with_capacity(64 * 1024, file);
+    crate::storage::zstd::copy_frames(reader, &mut writer)
+        .map_err(|error| format!("{}: {error}", source.display()))?;
+    writer.flush()?;
+    Ok(())
 }
 
 pub struct Excerpt<'a> {
@@ -403,19 +408,7 @@ impl SessionExport<'_> {
             OutputFormat::Raw => match self.raw.as_ref().unwrap() {
                 RawExport::File(source) => {
                     write_stem_in(dir, &stem, ".raw.jsonl", |file| {
-                        if !crate::storage::zstd::compressed(source) {
-                            io::copy(&mut fs::File::open(source)?, file)?;
-                            return Ok(());
-                        }
-                        let (frames, _) =
-                            crate::storage::zstd::frames(&fs::read(source)?)
-                                .map_err(|error| {
-                                    format!("{}: {error}", source.display())
-                                })?;
-                        for frame in frames {
-                            file.write_all(&frame)?;
-                        }
-                        Ok(())
+                        copy_raw_source(source, file)
                     })
                 }
                 RawExport::Session => {
@@ -620,5 +613,39 @@ mod tests {
 
         let control = make_session("bad\x07id", "Control");
         assert!(readable_stem(&control).is_err());
+    }
+
+    #[test]
+    fn raw_export_streams_zstd_and_rejects_bomb() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("exports");
+
+        let valid_source = dir.path().join("session.jsonl.zstd");
+        let mut valid_bytes =
+            crate::storage::zstd::test_helpers::raw_frame(b"{\"a\":1}\n");
+        valid_bytes.extend_from_slice(
+            &crate::storage::zstd::test_helpers::raw_frame(b"{\"b\":2}\n"),
+        );
+        fs::write(&valid_source, valid_bytes).unwrap();
+
+        let exported = raw("valid-session", &valid_source, &output).unwrap();
+        assert_eq!(
+            fs::read_to_string(&exported).unwrap(),
+            "{\"a\":1}\n{\"b\":2}\n"
+        );
+
+        let bomb_source = dir.path().join("bomb.jsonl.zstd");
+        fs::write(
+            &bomb_source,
+            crate::storage::zstd::test_helpers::rle_bomb(3072, b' '),
+        )
+        .unwrap();
+
+        let err = raw("bomb-session", &bomb_source, &output).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeded maximum"),
+            "unexpected error: {err}"
+        );
+        assert!(!output.join("bomb-session.raw.jsonl").exists());
     }
 }

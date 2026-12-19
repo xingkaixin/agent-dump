@@ -196,3 +196,21 @@ fn decode<'a>(mut lines: impl Iterator<Item = &'a str>) -> Option<Log> {
     }
     (integer(&header["seedLength"]) <= next).then_some(Log { header, events })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_skips_oversized_zstd_bomb() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl.zstd");
+        std::fs::write(
+            &path,
+            crate::storage::zstd::test_helpers::rle_bomb(3072, b' '),
+        )
+        .unwrap();
+
+        assert!(read(&path).unwrap().is_none());
+    }
+}

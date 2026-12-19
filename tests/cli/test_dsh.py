@@ -176,3 +176,24 @@ def test_list_head_and_export(cli):
     )
     assert [part["text"] for part in streamed["parts"]] == ["Done now"]
     assert (streamed["tokens"]["input"], streamed["tokens"]["output"]) == (4, 5)
+
+
+def test_list_skips_oversized_zstd_bomb(cli):
+    create(
+        cli,
+        [header(), user(0, "Healthy session")],
+        name="session.jsonl.zstd",
+    )
+    bomb_path = cli.root / "sources/dsh/sessions/--workspace-dsh--/bomb-test/session.jsonl.zstd"
+    bomb_path.parent.mkdir(parents=True, exist_ok=True)
+    buf = bytearray(b"\x28\xb5\x2f\xfd\x00\x38")
+    for i in range(3072):
+        last = 1 if i == 3071 else 0
+        buf.extend((last | (1 << 1) | (131072 << 3)).to_bytes(3, "little"))
+        buf.append(0x20)
+    bomb_path.write_bytes(buf)
+    os.utime(bomb_path, (STAMP, STAMP))
+
+    records = listed(cli)
+    assert list(records) == [IDENTITY]
+    assert records[IDENTITY]["title"] == "Healthy session"
