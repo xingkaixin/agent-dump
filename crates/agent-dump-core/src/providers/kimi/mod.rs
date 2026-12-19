@@ -150,13 +150,8 @@ fn subagent_wires(session: &Path) -> Vec<PathBuf> {
 }
 
 impl Kimi {
-    #[allow(
-        clippy::unnecessary_wraps,
-        reason = "Provider factories share the fallible registry interface; \
-                  source access is deferred"
-    )]
-    pub fn open() -> crate::Result<Self> {
-        Ok(Self {
+    pub fn open() -> Self {
+        Self {
             roots: SourceRoots::new(
                 || file_sessions::environment_root("KIMI_SHARE_DIR", ".kimi"),
                 "sessions",
@@ -164,7 +159,7 @@ impl Kimi {
                 "KIMI_SHARE_DIR/sessions",
             ),
             settings: None,
-        })
+        }
     }
 
     fn files(&mut self) -> crate::Result<SourceFiles> {

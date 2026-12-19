@@ -26,7 +26,7 @@ pub fn providers(
     let mut roots = Vec::new();
     let mut records = Vec::new();
     for registration in registry::all() {
-        let provider = (registration.open)()?;
+        let provider = (registration.open)();
         let search_roots = provider.search_roots()?;
         let states: Vec<_> = search_roots
             .into_iter()

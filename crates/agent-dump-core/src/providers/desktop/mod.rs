@@ -58,17 +58,12 @@ pub struct Desktop {
 }
 
 impl Desktop {
-    #[allow(
-        clippy::unnecessary_wraps,
-        reason = "Provider factories share the fallible registry interface; \
-                  source access is deferred"
-    )]
-    pub fn open(kind: Kind) -> crate::Result<Self> {
-        Ok(Self {
+    pub fn open(kind: Kind) -> Self {
+        Self {
             kind,
             database: PathBuf::from("."),
             search_roots: Box::new(move || search_roots(kind)),
-        })
+        }
     }
 
     fn select_database(&mut self) -> crate::Result<bool> {

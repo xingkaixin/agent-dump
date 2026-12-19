@@ -19,16 +19,11 @@ pub struct Cursor {
 }
 
 impl Cursor {
-    #[allow(
-        clippy::unnecessary_wraps,
-        reason = "Provider factories share the fallible registry interface; \
-                  source access is deferred"
-    )]
-    pub fn open() -> crate::Result<Self> {
-        Ok(Self {
+    pub fn open() -> Self {
+        Self {
             database: PathBuf::from("."),
             resolve_database: Box::new(database_path),
-        })
+        }
     }
 
     fn directories(&self) -> HashMap<String, String> {
