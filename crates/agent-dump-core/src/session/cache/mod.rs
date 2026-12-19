@@ -3,7 +3,7 @@ use crate::session::{Session, SessionData};
 use std::collections::VecDeque;
 use std::fmt;
 use std::ops::{Deref, DerefMut};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::SystemTime;
 
@@ -131,14 +131,7 @@ impl SessionSignal {
                 if let Some(&cached) = stat_cache.get(&path) {
                     cached
                 } else {
-                    let metadata = path.metadata().ok();
-                    let entry = (
-                        metadata
-                            .as_ref()
-                            .and_then(|metadata| metadata.modified().ok()),
-                        metadata.as_ref().and_then(changed_time),
-                        metadata.map(|metadata| metadata.len()),
-                    );
+                    let entry = stat_path(&path);
                     stat_cache.insert(path.clone(), entry);
                     entry
                 };
@@ -155,6 +148,17 @@ impl SessionSignal {
             sources,
         }
     }
+}
+
+pub fn stat_path(path: &Path) -> StatEntry {
+    let metadata = path.metadata().ok();
+    (
+        metadata
+            .as_ref()
+            .and_then(|metadata| metadata.modified().ok()),
+        metadata.as_ref().and_then(changed_time),
+        metadata.map(|metadata| metadata.len()),
+    )
 }
 
 #[allow(
@@ -202,7 +206,8 @@ type Outcome = std::result::Result<Arc<SessionData>, SharedReadError>;
 
 // Serialized JSON bytes: dozens of ordinary sessions fit, while one
 // oversized transcript stays with its current consumer only.
-const RETAINED_BYTES: usize = 128 << 20;
+pub const DEFAULT_ENTRY_LIMIT: usize = 32;
+pub const RETAINED_BYTES: usize = 128 << 20;
 
 struct Load {
     identity: (String, String),
@@ -240,7 +245,7 @@ impl std::io::Write for ByteCount {
     }
 }
 
-fn serialized_len(data: &SessionData) -> usize {
+pub fn serialized_len(data: &SessionData) -> usize {
     let mut count = ByteCount(0);
     serde_json::to_writer(&mut count, data).map_or(usize::MAX, |()| count.0)
 }
@@ -254,7 +259,7 @@ pub struct SessionDataCache {
 
 impl Default for SessionDataCache {
     fn default() -> Self {
-        Self::new(32, RETAINED_BYTES)
+        Self::new(DEFAULT_ENTRY_LIMIT, RETAINED_BYTES)
     }
 }
 

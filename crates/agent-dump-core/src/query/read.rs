@@ -175,10 +175,20 @@ pub fn page(
     zh: bool,
 ) -> crate::Result<Page> {
     let revision = context::revision(data)?;
+    page_with_revision(uri, data, &revision, request, zh)
+}
+
+pub fn page_with_revision(
+    uri: &str,
+    data: &SessionData,
+    revision: &str,
+    request: &Request,
+    zh: bool,
+) -> crate::Result<Page> {
     let mut cursor = match request {
         Request::Start(options) => Cursor {
             uri: uri.into(),
-            revision: revision.clone(),
+            revision: revision.to_owned(),
             position: match options.order {
                 Order::Asc => 1,
                 Order::Desc => data.messages.len(),
@@ -315,7 +325,7 @@ pub fn page(
     }
     Ok(Page {
         uri: cursor.uri,
-        revision,
+        revision: revision.to_owned(),
         total_messages: data.messages.len(),
         options: cursor.options,
         messages,
@@ -478,5 +488,46 @@ mod tests {
             ..Options::default()
         };
         assert!(!bad_format.valid());
+    }
+
+    #[test]
+    fn page_with_revision_matches_page_and_detects_stale_cursor() {
+        let data = session(vec![
+            Message::new(
+                "m1".into(),
+                "user",
+                1,
+                vec![Part::text("first".into(), 1)],
+            ),
+            Message::new(
+                "m2".into(),
+                "assistant",
+                2,
+                vec![Part::text("second".into(), 2)],
+            ),
+        ]);
+        let rev = context::revision(&data).unwrap();
+        let req = Request::Start(Options {
+            limit: 1,
+            order: Order::Asc,
+            ..Options::default()
+        });
+        let direct = page("codex://s1", &data, &req, false).unwrap();
+        let cached =
+            page_with_revision("codex://s1", &data, &rev, &req, false).unwrap();
+        assert_eq!(
+            serde_json::to_value(&direct).unwrap(),
+            serde_json::to_value(&cached).unwrap()
+        );
+        let err = page_with_revision(
+            "codex://s1",
+            &data,
+            "different-rev",
+            &Request::Continue(cached.next_cursor.unwrap()),
+            false,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err.to_string(), t("READ_CURSOR_STALE", false, &[]));
     }
 }

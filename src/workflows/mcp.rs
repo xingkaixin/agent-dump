@@ -43,6 +43,7 @@ pub fn run(
     out: &mut impl Write,
     warnings: &mut impl Write,
 ) -> crate::Result<bool> {
+    let mut cache = uri_workflow::SessionCache::default();
     let mut line = String::new();
     loop {
         line.clear();
@@ -54,7 +55,7 @@ pub fn run(
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(response) = handle_line(trimmed, zh, warnings)
+        if let Some(response) = handle_line(trimmed, &mut cache, zh, warnings)
             && let Err(error) = write_response(out, &response)
         {
             if error.kind() == io::ErrorKind::BrokenPipe {
@@ -73,6 +74,7 @@ fn write_response(out: &mut impl Write, response: &Value) -> io::Result<()> {
 
 fn handle_line(
     line: &str,
+    cache: &mut uri_workflow::SessionCache,
     zh: bool,
     warnings: &mut impl Write,
 ) -> Option<Value> {
@@ -123,7 +125,7 @@ fn handle_line(
     }
     let id = id?;
     let params = object.get("params");
-    match dispatch_method(method, params, zh, warnings) {
+    match dispatch_method(method, params, cache, zh, warnings) {
         Ok(result) => Some(json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -151,6 +153,7 @@ fn error_response(id: &Value, code: i64, message: &str) -> Value {
 fn dispatch_method(
     method: &str,
     params: Option<&Value>,
+    cache: &mut uri_workflow::SessionCache,
     zh: bool,
     warnings: &mut impl Write,
 ) -> std::result::Result<Value, RpcError> {
@@ -164,7 +167,7 @@ fn dispatch_method(
             optional_object_params(params)?;
             Ok(json!({ "tools": tool_definitions() }))
         }
-        "tools/call" => handle_tool_call(params, zh, warnings),
+        "tools/call" => handle_tool_call(params, cache, zh, warnings),
         _ => Err(RpcError::new(
             JSONRPC_METHOD_NOT_FOUND,
             format!("Method not found: {method}"),
@@ -216,6 +219,7 @@ fn handle_initialize(
 
 fn handle_tool_call(
     params: Option<&Value>,
+    cache: &mut uri_workflow::SessionCache,
     zh: bool,
     warnings: &mut impl Write,
 ) -> std::result::Result<Value, RpcError> {
@@ -239,10 +243,10 @@ fn handle_tool_call(
         "search_sessions" => Ok(call_search_sessions(arguments, zh, warnings)),
         "head_session" => Ok(call_head_session(arguments, zh, warnings)),
         "read_session_page" => {
-            Ok(call_read_session_page(arguments, zh, warnings))
+            Ok(call_read_session_page(arguments, cache, zh, warnings))
         }
         "get_message_context" => {
-            Ok(call_get_message_context(arguments, zh, warnings))
+            Ok(call_get_message_context(arguments, cache, zh, warnings))
         }
         _ => Err(RpcError::invalid_params(format!("Unknown tool: {name}"))),
     }
@@ -795,11 +799,12 @@ fn call_head_session(
         output: None,
         export: agent_dump_core::output::export::ExportOptions::default(),
     };
-    run_uri_tool("head", &operation, zh, warnings)
+    run_uri_tool("head", &operation, None, zh, warnings)
 }
 
 fn call_read_session_page(
     arguments: Value,
+    cache: &mut uri_workflow::SessionCache,
     zh: bool,
     warnings: &mut impl Write,
 ) -> Value {
@@ -826,7 +831,7 @@ fn call_read_session_page(
         output: None,
         export: agent_dump_core::output::export::ExportOptions::default(),
     };
-    run_uri_tool("read", &operation, zh, warnings)
+    run_uri_tool("read", &operation, Some(cache), zh, warnings)
 }
 
 fn build_read_request(
@@ -915,6 +920,7 @@ fn build_read_request(
 
 fn call_get_message_context(
     arguments: Value,
+    cache: &mut uri_workflow::SessionCache,
     zh: bool,
     warnings: &mut impl Write,
 ) -> Value {
@@ -949,7 +955,7 @@ fn call_get_message_context(
         output: None,
         export: agent_dump_core::output::export::ExportOptions::default(),
     };
-    run_uri_tool("context", &operation, zh, warnings)
+    run_uri_tool("context", &operation, Some(cache), zh, warnings)
 }
 
 fn parse_context_count(
@@ -969,17 +975,28 @@ fn parse_context_count(
 fn run_uri_tool(
     kind: &str,
     operation: &uri_workflow::UriOperation,
+    cache: Option<&mut uri_workflow::SessionCache>,
     zh: bool,
     warnings: &mut impl Write,
 ) -> Value {
     let mut output = Vec::new();
     let mut diagnostics = Vec::new();
-    match uri_workflow::run_classified(
-        operation,
-        zh,
-        &mut output,
-        &mut diagnostics,
-    ) {
+    let result = match cache {
+        Some(cache) => uri_workflow::run_classified_with_cache(
+            operation,
+            cache,
+            zh,
+            &mut output,
+            &mut diagnostics,
+        ),
+        None => uri_workflow::run_classified(
+            operation,
+            zh,
+            &mut output,
+            &mut diagnostics,
+        ),
+    };
+    match result {
         Ok(uri_workflow::RunOutcome::Succeeded) => {
             let _ = warnings.write_all(&diagnostics);
             match serde_json::from_slice::<Value>(&output) {
@@ -1172,6 +1189,7 @@ mod tests {
 
     #[test]
     fn enforces_read_cursor_exclusivity_and_argument_validation() {
+        let mut cache = uri_workflow::SessionCache::default();
         let mut warnings = Vec::new();
         let res = handle_tool_call(
             Some(&json!({
@@ -1183,6 +1201,7 @@ mod tests {
                     "details": false
                 }
             })),
+            &mut cache,
             false,
             &mut warnings,
         )
@@ -1204,6 +1223,7 @@ mod tests {
                     "limit": 1.5
                 }
             })),
+            &mut cache,
             false,
             &mut warnings,
         )
@@ -1223,6 +1243,7 @@ mod tests {
                     "since": "2026-01-15"
                 }
             })),
+            &mut cache,
             false,
             &mut warnings,
         )
@@ -1237,6 +1258,7 @@ mod tests {
                     "extra": true
                 }
             })),
+            &mut cache,
             false,
             &mut warnings,
         )
@@ -1252,6 +1274,7 @@ mod tests {
                     "before": -1
                 }
             })),
+            &mut cache,
             false,
             &mut warnings,
         )
@@ -1263,6 +1286,7 @@ mod tests {
                 "name": "search_sessions",
                 "arguments": { "terms": "   " }
             })),
+            &mut cache,
             false,
             &mut warnings,
         )
@@ -1274,6 +1298,7 @@ mod tests {
                 "name": "list_sessions",
                 "arguments": { "days": 0 }
             })),
+            &mut cache,
             false,
             &mut warnings,
         )
