@@ -158,6 +158,7 @@ const chips: [string, string][] = [
     type TuiStrings,
   } from "../lib/browse-demo";
   import { createMotionController } from "../lib/motion-controller";
+  import { playSound } from "../lib/sound";
 
   type Status =
     | { key: keyof TuiStrings; args?: Record<string, number> }
@@ -513,11 +514,62 @@ const chips: [string, string][] = [
       helpEl.hidden = !state.help;
     };
 
+    const playTuiSound = (prev: State, next: State, key: string) => {
+      if (prev.help) {
+        if (!next.help) playSound("tuiToggle", "off");
+        return;
+      }
+      if (prev.editing) {
+        if (key === "Escape") playSound("tuiToggle", "off");
+        else if (key === "Enter") playSound("tuiConfirm");
+        else if (key === "Backspace" || key.length === 1) playSound("tuiStep", "down");
+        return;
+      }
+      if (next.status && "key" in next.status && (next.status.key === "needHit" || next.status.key === "quit")) {
+        playSound("tuiBoundary");
+        return;
+      }
+      if (next === prev) {
+        if (
+          prev.focus === "list" &&
+          (key === "j" || key === "ArrowDown" || key === "k" || key === "ArrowUp")
+        ) {
+          playSound("tuiBoundary");
+        }
+        return;
+      }
+      if (next.focus !== prev.focus) {
+        playSound("tuiPane", next.focus);
+      } else if (next.selected !== prev.selected) {
+        playSound("tuiStep", next.selected < prev.selected ? "up" : "down");
+      } else if (next.scroll !== prev.scroll) {
+        playSound("tuiStep", next.scroll < prev.scroll ? "up" : "down");
+      } else if (key === " " && next.marked.length !== prev.marked.length) {
+        playSound("tuiToggle", next.marked.length > prev.marked.length ? "on" : "off");
+      } else if (next.details !== prev.details) {
+        playSound("tuiToggle", next.details ? "on" : "off");
+      } else if (next.excerpt !== prev.excerpt) {
+        playSound("tuiToggle", next.excerpt ? "on" : "off");
+      } else if (next.radius !== prev.radius) {
+        playSound("tuiToggle", next.radius > prev.radius ? "on" : "off");
+      } else if (next.help !== prev.help) {
+        playSound("tuiToggle", next.help ? "on" : "off");
+      } else if (next.editing !== prev.editing) {
+        playSound("tuiToggle", "on");
+      } else if (key === "e" || key === "y" || key === "n" || key === "N") {
+        playSound("tuiConfirm");
+      } else if (key === "c" && (prev.sessionQuery || prev.messageQuery || prev.excerpt)) {
+        playSound("tuiConfirm");
+      }
+    };
+
     const apply = (key: string, source: "auto" | "user") => {
-      const next = press(state, key, sessions, labels);
+      const prev = state;
+      const next = press(prev, key, sessions, labels);
       if (!next) return false;
       state = next;
       render(source);
+      if (source === "user") playTuiSound(prev, next, key);
       return true;
     };
 
@@ -563,12 +615,14 @@ const chips: [string, string][] = [
 
     screen.addEventListener("keydown", (event) => {
       if (event.metaKey || event.ctrlKey || event.altKey) return;
-      const next = press(state, event.key, sessions, labels);
+      const prev = state;
+      const next = press(prev, event.key, sessions, labels);
       if (next) {
         event.preventDefault();
         controller.pause("user");
         state = next;
         render("user");
+        playTuiSound(prev, next, event.key);
       }
     });
     screen.addEventListener("mousedown", () => {
@@ -583,6 +637,8 @@ const chips: [string, string][] = [
       const v = computeView(state, sessions);
       const target = v.rows[idx];
       if (!target) return;
+      const prevSelected = v.selected;
+      const prevFocus = state.focus;
       state = {
         ...state,
         focus: "list",
@@ -601,6 +657,11 @@ const chips: [string, string][] = [
         },
       };
       render("user");
+      if (idx !== prevSelected) {
+        playSound("tuiStep", idx < prevSelected ? "up" : "down");
+      } else if (prevFocus !== "list") {
+        playSound("tuiPane", "list");
+      }
       screen.focus();
     });
 

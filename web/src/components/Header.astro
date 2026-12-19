@@ -75,6 +75,19 @@ const links = [
       </div>
       <button
         type="button"
+        data-sound-toggle
+        data-mute-label={t.soundMute}
+        data-unmute-label={t.soundUnmute}
+        aria-label={t.soundMute}
+        title={t.soundMute}
+        aria-pressed="true"
+        class="ibtn"
+      >
+        <Icon name="volume2" class="sound-on" />
+        <Icon name="volumeX" class="sound-off" />
+      </button>
+      <button
+        type="button"
         data-theme-toggle
         aria-label={t.themeLabel}
         title={t.themeLabel}
@@ -138,5 +151,41 @@ const links = [
         localStorage.setItem("agent-dump-theme", next);
       } catch (e) {}
     });
+  });
+</script>
+
+<script>
+  import {
+    isSoundEnabled,
+    playSound,
+    setSoundEnabled,
+    syncSoundToggle,
+  } from "../lib/sound";
+
+  document
+    .querySelectorAll<HTMLButtonElement>("[data-sound-toggle]")
+    .forEach((button) => {
+      syncSoundToggle(button);
+      button.addEventListener("click", () => {
+        const next = !isSoundEnabled();
+        setSoundEnabled(next);
+        if (next) playSound("soundReady");
+      });
+    });
+
+  document
+    .querySelectorAll<HTMLButtonElement>("[data-theme-toggle]")
+    .forEach((button) => {
+      button.addEventListener("click", () => {
+        const next =
+          document.documentElement.getAttribute("data-theme") === "dark"
+            ? "dark"
+            : "light";
+        playSound("theme", next);
+      });
+    });
+
+  document.querySelectorAll<HTMLElement>(".hdr .btn-key").forEach((cta) => {
+    cta.addEventListener("pointerdown", () => playSound("keycap"));
   });
 </script>

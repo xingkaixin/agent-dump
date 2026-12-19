@@ -380,6 +380,7 @@ const titleJoined = locale === "en" ? `${t.heroTitle} ` : t.heroTitle;
 <script>
   import { copyText } from "../lib/clipboard";
   import { trackEvent } from "../lib/analytics";
+  import { playSound } from "../lib/sound";
 
   function bindTablistArrows(tabs: HTMLButtonElement[], vertical = false) {
     const nextKey = vertical ? "ArrowDown" : "ArrowRight";
@@ -416,6 +417,7 @@ const titleJoined = locale === "en" ? `${t.heroTitle} ` : t.heroTitle;
 
     for (const tab of modeTabs) {
       tab.addEventListener("click", () => {
+        if (tab.getAttribute("aria-selected") === "true") return;
         for (const other of modeTabs) {
           const active = other === tab;
           other.setAttribute("aria-selected", String(active));
@@ -430,9 +432,14 @@ const titleJoined = locale === "en" ? `${t.heroTitle} ` : t.heroTitle;
           copyBtn.dataset.installMethod = method;
           resetCopyState();
         }
+        playSound("tab");
       });
     }
     bindTablistArrows(modeTabs);
+
+    quick.querySelector<HTMLElement>(".btn-key")?.addEventListener("pointerdown", () => {
+      playSound("keycap");
+    });
 
     if (copyBtn) {
       copyBtn.addEventListener("click", async () => {
@@ -440,6 +447,7 @@ const titleJoined = locale === "en" ? `${t.heroTitle} ` : t.heroTitle;
         const copiedLabel = copyBtn.dataset.copiedLabel ?? "Copied";
         try {
           if (!(await copyText(text))) return;
+          playSound("copyOk");
           copyBtn.textContent = copiedLabel;
           copyBtn.classList.add("ok");
           copyBtn.setAttribute("aria-label", copiedLabel);
@@ -495,7 +503,9 @@ const titleJoined = locale === "en" ? `${t.heroTitle} ` : t.heroTitle;
 
     for (const tab of modeTabs) {
       tab.addEventListener("click", () => {
-        activeMode = tab.dataset.wbMode ?? "markdown";
+        const nextMode = tab.dataset.wbMode ?? "markdown";
+        if (nextMode === activeMode) return;
+        activeMode = nextMode;
         for (const other of modeTabs) {
           const active = other === tab;
           other.setAttribute("aria-selected", String(active));
@@ -505,12 +515,14 @@ const titleJoined = locale === "en" ? `${t.heroTitle} ` : t.heroTitle;
           pane.hidden = pane.dataset.wbPane !== activeMode;
         }
         syncModeTag();
+        playSound("tab");
       });
     }
     bindTablistArrows(modeTabs);
 
     for (const tab of hitTabs) {
       tab.addEventListener("click", () => {
+        if (tab.classList.contains("selected")) return;
         for (const other of hitTabs) {
           const active = other === tab;
           other.classList.toggle("selected", active);
@@ -579,6 +591,7 @@ const titleJoined = locale === "en" ? `${t.heroTitle} ` : t.heroTitle;
         if (excerptAsstEl) excerptAsstEl.textContent = assistant;
         if (excerptFileEl) excerptFileEl.textContent = tab.dataset.hitExcerptFile ?? "";
         syncModeTag();
+        playSound("tab");
       });
     }
     bindTablistArrows(hitTabs, true);

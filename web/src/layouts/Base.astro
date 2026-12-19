@@ -227,6 +227,16 @@ const jsonLd = {
               : "light";
         } catch (e) {}
         root.setAttribute("data-theme", theme);
+        var sound = "on";
+        try {
+          var storedSound = localStorage.getItem("agent-dump-sound");
+          if (storedSound === "on" || storedSound === "off") {
+            sound = storedSound;
+          } else if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+            sound = "off";
+          }
+        } catch (e) {}
+        root.setAttribute("data-sound", sound);
         if (hasStored) {
           var color = theme === "dark" ? "#0c100f" : "#fcfdfc";
           document

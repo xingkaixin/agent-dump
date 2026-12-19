@@ -232,3 +232,56 @@ test("prefers-reduced-motion: reduce loads all three widgets paused with functio
   await expect(browse).toHaveAttribute("data-motion-state", "playing");
   await expect(browse.locator("[data-bd-status]")).toHaveAttribute("aria-live", "off");
 });
+
+test("sound toggle defaults on, persists mute, respects reduced motion, and stays silent on load", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    let created = 0;
+    const Native = window.AudioContext;
+    if (Native) {
+      window.AudioContext = new Proxy(Native, {
+        construct(target, args) {
+          created += 1;
+          return new target(...args);
+        },
+      });
+    }
+    (window as unknown as { __audioCreated?: () => number }).__audioCreated = () => created;
+  });
+
+  await page.goto("/");
+  const toggle = page.locator("[data-sound-toggle]");
+  await expect(toggle).toBeVisible();
+  await expect(page.locator("html")).toHaveAttribute("data-sound", "on");
+  await expect(toggle).toHaveAttribute("aria-pressed", "true");
+  await expect(toggle).toHaveAttribute("aria-label", "Mute sound effects");
+
+  // Autoplay widgets must not create an AudioContext before a user gesture
+  await page.waitForTimeout(900);
+  expect(
+    await page.evaluate(() => (window as unknown as { __audioCreated: () => number }).__audioCreated()),
+  ).toBe(0);
+
+  // User interaction synthesizes sound
+  await page.locator('[data-hero-mode="agent"]').click();
+  expect(
+    await page.evaluate(() => (window as unknown as { __audioCreated: () => number }).__audioCreated()),
+  ).toBe(1);
+
+  // Muting persists across reloads
+  await toggle.click();
+  await expect(page.locator("html")).toHaveAttribute("data-sound", "off");
+  await expect(toggle).toHaveAttribute("aria-pressed", "false");
+  await expect(toggle).toHaveAttribute("aria-label", "Enable sound effects");
+  await page.reload();
+  await expect(page.locator("html")).toHaveAttribute("data-sound", "off");
+  await expect(toggle).toHaveAttribute("aria-pressed", "false");
+
+  // Reduced motion defaults to muted when no explicit preference is stored
+  await page.evaluate(() => localStorage.removeItem("agent-dump-sound"));
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.reload();
+  await expect(page.locator("html")).toHaveAttribute("data-sound", "off");
+  await expect(toggle).toHaveAttribute("aria-pressed", "false");
+});

@@ -138,6 +138,7 @@ const outbound = [
 <script>
   import { copyText } from "../lib/clipboard";
   import { trackEvent } from "../lib/analytics";
+  import { playSound } from "../lib/sound";
 
   for (const btn of document.querySelectorAll<HTMLButtonElement>(".ftr-copy[data-quick-copy]")) {
     if (btn.dataset.copyBound) continue;
@@ -149,6 +150,7 @@ const outbound = [
       const copiedLabel = btn.dataset.copiedLabel ?? "Copied";
       try {
         if (!(await copyText(text))) return;
+        playSound("copyOk");
         btn.textContent = copiedLabel;
         btn.classList.add("ok");
         btn.setAttribute("aria-label", copiedLabel);

@@ -193,6 +193,7 @@ const splitQuote = (text: string) => {
 
 <script>
   import { createMotionController } from "../lib/motion-controller";
+  import { playSound } from "../lib/sound";
 
   for (const root of document.querySelectorAll<HTMLElement>("[data-cap-demo]")) {
     const ms = Number(root.dataset.autoplayMs) || 6000;
@@ -280,10 +281,12 @@ const splitQuote = (text: string) => {
 
     tabs.forEach((tab, index) => {
       tab.addEventListener("click", () => {
+        const changed = index !== active;
         remainingMs = ms;
         progressActive = false;
         controller.pause("user");
         show(index, false);
+        if (changed) playSound("tab");
       });
     });
   }
