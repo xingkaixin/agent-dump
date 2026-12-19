@@ -664,11 +664,17 @@ html.js .hdr-overlay:not(.scrolled)::before {
   transform: scale(0.95);
 }
 .theme-moon,
-[data-theme="dark"] .theme-sun {
+[data-theme="dark"] .theme-sun,
+.sound-off,
+[data-sound="off"] .sound-on {
   display: none;
 }
-[data-theme="dark"] .theme-moon {
+[data-theme="dark"] .theme-moon,
+[data-sound="off"] .sound-off {
   display: block;
+}
+[data-sound="off"] [data-sound-toggle] {
+  color: var(--mfg);
 }
 @media (hover: hover) and (pointer: fine) {
   .nav a:hover {
@@ -691,18 +697,21 @@ html.js .hdr-overlay:not(.scrolled)::before {
 }
 @media (max-width: 560px) {
   .hdr-in {
-    gap: 10px;
+    gap: 8px;
   }
   .brand {
     gap: 8px;
     font-size: 13.5px;
   }
+  .tools {
+    gap: 6px;
+  }
   .seg a {
     padding: 0 8px;
   }
   .ibtn {
-    width: 38px;
-    height: 38px;
+    width: 36px;
+    height: 36px;
   }
 }
 @media (max-width: 350px) {

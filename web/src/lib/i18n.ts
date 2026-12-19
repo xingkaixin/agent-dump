@@ -86,6 +86,8 @@ type UiStrings = {
   themeLabel: string;
   themeLight: string;
   themeDark: string;
+  soundMute: string;
+  soundUnmute: string;
   eyebrow: string;
   heroTitle: string;
   heroTitleAccent: string;
@@ -183,6 +185,8 @@ export const ui: Record<Locale, UiStrings> = {
     themeLabel: "Toggle theme",
     themeLight: "Light",
     themeDark: "Dark",
+    soundMute: "Mute sound effects",
+    soundUnmute: "Enable sound effects",
     eyebrow: "Local AI session CLI",
     heroTitle: "Local AI sessions,",
     heroTitleAccent: "ready for your next Agent.",
@@ -467,6 +471,8 @@ export const ui: Record<Locale, UiStrings> = {
     themeLabel: "切换主题",
     themeLight: "浅色",
     themeDark: "深色",
+    soundMute: "关闭交互音效",
+    soundUnmute: "开启交互音效",
     eyebrow: "本地 AI 会话 CLI",
     heroTitle: "让本地 AI 对话，",
     heroTitleAccent: "随时接力给下一个 Agent。",
@@ -751,6 +757,8 @@ export const ui: Record<Locale, UiStrings> = {
     themeLabel: "テーマを切り替える",
     themeLight: "ライト",
     themeDark: "ダーク",
+    soundMute: "効果音をミュート",
+    soundUnmute: "効果音を有効にする",
     eyebrow: "ローカル AI セッション CLI",
     heroTitle: "ローカルの AI 対話を、",
     heroTitleAccent: "次の Agent の文脈へ。",
