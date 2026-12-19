@@ -1634,6 +1634,10 @@
   white-space: nowrap;
   color: var(--fg2);
 }
+.cbox:focus-visible {
+  outline: 2px solid var(--signal-ink);
+  outline-offset: 2px;
+}
 .cbox::before {
   content: "$ ";
   color: var(--signal-ink);
