@@ -1,6 +1,7 @@
 ---
 import type { CapabilityCopy, LandingCopy } from "../lib/landing";
 import Icon from "./Icon.astro";
+import MotionToggle from "./MotionToggle.astro";
 
 interface Props {
   items: CapabilityCopy[];
@@ -8,9 +9,12 @@ interface Props {
   notes: LandingCopy["notes"];
   demo: LandingCopy["demo"];
   untouched: string;
+  motion: LandingCopy["motion"];
+  pauseAriaLabel: string;
+  playAriaLabel: string;
 }
 
-const { items, sample, notes, demo, untouched } = Astro.props;
+const { items, sample, notes, demo, untouched, motion, pauseAriaLabel, playAriaLabel } = Astro.props;
 const AUTOPLAY_MS = 6000;
 const QUERY = "auth timeout";
 
@@ -34,26 +38,43 @@ const splitQuote = (text: string) => {
 };
 ---
 
-<div class="capbox" data-cap-demo data-autoplay-ms={AUTOPLAY_MS}>
-  <div class="ctabs" role="tablist" aria-orientation="vertical">
-    {items.map((item, index) => (
-      <button
-        type="button"
-        role="tab"
-        id={`capability-tab-${index}`}
-        aria-selected={index === 0 ? "true" : "false"}
-        aria-controls="capability-terminal"
-        class="ctab"
-        data-cap-tab={index}
-        data-cap-cmd={commands[index]}
-      >
-        <span class="vb">{item.verb}</span>
-        <span class="bd">{item.body}</span>
-        <span class="prog" aria-hidden="true" hidden={index !== 0}>
-          <i style={`animation-duration:${AUTOPLAY_MS}ms`} />
-        </span>
-      </button>
-    ))}
+<div
+  class="capbox"
+  data-cap-demo
+  data-autoplay-ms={AUTOPLAY_MS}
+  data-motion-state="playing"
+  style={`--cap-autoplay-ms:${AUTOPLAY_MS}ms`}
+>
+  <div class="cap-side">
+    <div class="ctabs" role="tablist" aria-orientation="vertical">
+      {items.map((item, index) => (
+        <button
+          type="button"
+          role="tab"
+          id={`capability-tab-${index}`}
+          aria-selected={index === 0 ? "true" : "false"}
+          aria-controls="capability-terminal"
+          class="ctab"
+          data-cap-tab={index}
+          data-cap-cmd={commands[index]}
+        >
+          <span class="vb">{item.verb}</span>
+          <span class="bd">{item.body}</span>
+          <span class="prog" aria-hidden="true" hidden={index !== 0}>
+            <i style={`animation-duration:${AUTOPLAY_MS}ms`} />
+          </span>
+        </button>
+      ))}
+    </div>
+    <div class="cap-controls">
+      <MotionToggle
+        variant="light"
+        pauseLabel={motion.pause}
+        playLabel={motion.play}
+        pauseAriaLabel={pauseAriaLabel}
+        playAriaLabel={playAriaLabel}
+      />
+    </div>
   </div>
   <div
     class="win"
@@ -171,6 +192,8 @@ const splitQuote = (text: string) => {
 </div>
 
 <script>
+  import { createMotionController } from "../lib/motion-controller";
+
   for (const root of document.querySelectorAll<HTMLElement>("[data-cap-demo]")) {
     const ms = Number(root.dataset.autoplayMs) || 6000;
     const tabs = Array.from(root.querySelectorAll<HTMLButtonElement>("[data-cap-tab]"));
@@ -178,27 +201,39 @@ const splitQuote = (text: string) => {
     const wrap = root.querySelector<HTMLElement>("[data-cap-panel-wrap]");
     const cmdText = root.querySelector<HTMLElement>("[data-cap-cmd-text]");
     let active = 0;
-    let auto = !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     let timer: number | undefined;
+    let remainingMs = ms;
+    let startedAt = 0;
+    let progressActive = false;
 
-    const show = (index: number) => {
+    const restartProgress = (tab: HTMLButtonElement | undefined) => {
+      const prog = tab?.querySelector<HTMLElement>(".prog");
+      if (!prog) return;
+      prog.hidden = false;
+      const bar = prog.firstElementChild as HTMLElement | null;
+      if (bar) {
+        bar.style.setProperty("animation", "none", "important");
+        void bar.offsetWidth;
+        bar.style.removeProperty("animation");
+      }
+      progressActive = true;
+    };
+
+    const show = (index: number, withProgress: boolean) => {
       active = index;
       tabs.forEach((tab, i) => {
         const current = i === index;
         tab.setAttribute("aria-selected", String(current));
         const prog = tab.querySelector<HTMLElement>(".prog");
         if (prog) {
-          prog.hidden = !(current && auto);
-          if (current && auto) {
-            const bar = prog.firstElementChild as HTMLElement | null;
-            if (bar) {
-              bar.style.animation = "none";
-              void bar.offsetWidth;
-              bar.style.animation = "";
-            }
+          if (current && withProgress) {
+            restartProgress(tab);
+          } else {
+            prog.hidden = true;
           }
         }
       });
+      if (!withProgress) progressActive = false;
       panes.forEach((pane, i) => {
         pane.hidden = i !== index;
       });
@@ -206,42 +241,50 @@ const splitQuote = (text: string) => {
       if (cmdText) cmdText.textContent = tabs[index]?.dataset.capCmd ?? "";
     };
 
-    const schedule = () => {
+    const schedule = (delayMs: number) => {
       clearTimeout(timer);
-      if (!auto) return;
+      timer = undefined;
+      remainingMs = Math.max(50, delayMs);
+      startedAt = Date.now();
       timer = window.setTimeout(() => {
-        show((active + 1) % tabs.length);
-        schedule();
-      }, ms);
+        remainingMs = ms;
+        show((active + 1) % tabs.length, true);
+        schedule(ms);
+      }, remainingMs);
     };
+
+    const controller = createMotionController(root, {
+      observeVisibility: true,
+      threshold: 0.1,
+      onStart: () => {
+        if (!progressActive) {
+          show(active, true);
+          schedule(ms);
+        } else {
+          schedule(remainingMs);
+        }
+      },
+      onStop: () => {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+          remainingMs = Math.max(50, remainingMs - (Date.now() - startedAt));
+        }
+      },
+      onStateChange: (playing, source) => {
+        if (source === "init" && !playing) {
+          show(0, false);
+        }
+      },
+    });
 
     tabs.forEach((tab, index) => {
       tab.addEventListener("click", () => {
-        auto = false;
-        clearTimeout(timer);
-        show(index);
+        remainingMs = ms;
+        progressActive = false;
+        controller.pause("user");
+        show(index, false);
       });
     });
-
-    if (auto) {
-      if ("IntersectionObserver" in window) {
-        const io = new IntersectionObserver(
-          (entries) => {
-            if (entries[0]?.isIntersecting) {
-              show(active);
-              schedule();
-            } else {
-              clearTimeout(timer);
-            }
-          },
-          { threshold: 0.1 },
-        );
-        io.observe(root);
-      } else {
-        schedule();
-      }
-    } else {
-      show(0);
-    }
   }
 </script>

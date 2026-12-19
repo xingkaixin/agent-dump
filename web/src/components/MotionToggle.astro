@@ -1,0 +1,40 @@
+---
+import Icon from "./Icon.astro";
+
+interface Props {
+  pauseLabel: string;
+  playLabel: string;
+  pauseAriaLabel: string;
+  playAriaLabel: string;
+  variant?: "light" | "dark";
+  class?: string;
+}
+
+const {
+  pauseLabel,
+  playLabel,
+  pauseAriaLabel,
+  playAriaLabel,
+  variant = "light",
+  class: className,
+} = Astro.props;
+---
+
+<button
+  type="button"
+  class:list={["motion-toggle", `motion-toggle-${variant}`, className]}
+  data-motion-toggle
+  data-pause-label={pauseLabel}
+  data-play-label={playLabel}
+  data-pause-aria={pauseAriaLabel}
+  data-play-aria={playAriaLabel}
+  aria-label={pauseAriaLabel}
+>
+  <span class="motion-toggle-icon" data-motion-icon="pause" aria-hidden="true">
+    <Icon name="pause" small />
+  </span>
+  <span class="motion-toggle-icon" data-motion-icon="play" aria-hidden="true" hidden>
+    <Icon name="play" small />
+  </span>
+  <span class="motion-toggle-text" data-motion-label>{pauseLabel}</span>
+</button>

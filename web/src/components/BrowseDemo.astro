@@ -3,24 +3,47 @@ import {
   demoSessions,
   tuiStrings,
 } from "../lib/browse-demo";
+import MotionToggle from "./MotionToggle.astro";
 
 interface Props {
   lang: "zh" | "en";
   copy: {
     autoplay: string;
     replay: string;
+    pauseLabel: string;
+    playLabel: string;
     label: string;
+    sessionsLabel: string;
+    transcriptLabel: string;
+    sessionSelected: string;
+    paneBody: string;
+    paneList: string;
     keysLabel: string;
     space: string;
     keys: string[];
   };
+  motion: {
+    pause: string;
+    play: string;
+  };
 }
 
-const { lang, copy } = Astro.props;
+const { lang, copy, motion } = Astro.props;
 const t = tuiStrings[lang];
 const sessions = demoSessions[lang];
 const current = sessions[0];
-const clientPayload = JSON.stringify({ t, sessions }).replace(/</g, "\\u003c");
+const idPrefix = "bd";
+const clientPayload = JSON.stringify({
+  t,
+  sessions,
+  idPrefix,
+  labels: {
+    sessionsLabel: copy.sessionsLabel,
+    sessionSelected: copy.sessionSelected,
+    paneBody: copy.paneBody,
+    paneList: copy.paneList,
+  },
+}).replace(/</g, "\\u003c");
 const chips: [string, string][] = [
   ["↓", "j"],
   ["↑", "k"],
@@ -37,20 +60,25 @@ const chips: [string, string][] = [
 ];
 ---
 
-<div data-browse-demo data-lang={lang}>
+<div data-browse-demo data-lang={lang} data-motion-state="playing">
   <div class="tui">
     <div class="term-bar">
       <span class="tab">
         <span class="prompt-mark">&gt;_</span>
         agent-dump --browse --time-field updated --days 7
       </span>
-      <span class="auto-pill" data-bd-auto>
-        <span class="pdot" aria-hidden="true" />
-        {copy.autoplay}
-      </span>
-      <button type="button" class="replay" data-bd-replay hidden>
-        {copy.replay}
-      </button>
+      <div class="term-actions">
+        <MotionToggle
+          variant="dark"
+          pauseLabel={motion.pause}
+          playLabel={motion.play}
+          pauseAriaLabel={copy.pauseLabel}
+          playAriaLabel={copy.playLabel}
+        />
+        <button type="button" class="replay" data-bd-replay>
+          {copy.replay}
+        </button>
+      </div>
     </div>
     <div
       class="tui-screen"
@@ -58,6 +86,7 @@ const chips: [string, string][] = [
       role="application"
       aria-roledescription="terminal"
       aria-label={copy.label}
+      aria-activedescendant={`${idPrefix}-opt-0`}
       data-bd-screen
     >
       <div class="tui-body">
@@ -66,16 +95,24 @@ const chips: [string, string][] = [
             <span>{t.sessions}</span>
             <span>{sessions.length}</span>
           </p>
-          {sessions.map((session, index) => (
-            <div class={`trow${index === 0 ? " sel" : ""}`}>
-              <span class="cr">{index === 0 ? "›" : ""}</span>
-              <span class="mk2">○</span>
-              <span class="tt">{session.title}</span>
-              <span class="tw">{session.provider} · {session.when}</span>
-            </div>
-          ))}
+          <div class="tlist" role="listbox" aria-label={copy.sessionsLabel} data-bd-listbox>
+            {sessions.map((session, index) => (
+              <div
+                id={`${idPrefix}-opt-${index}`}
+                role="option"
+                aria-selected={index === 0 ? "true" : "false"}
+                class={`trow${index === 0 ? " sel" : ""}`}
+                data-bd-opt={index}
+              >
+                <span class="cr" aria-hidden="true">{index === 0 ? "›" : ""}</span>
+                <span class="mk2" aria-hidden="true">○</span>
+                <span class="tt">{session.title}</span>
+                <span class="tw">{session.provider} · {session.when}</span>
+              </div>
+            ))}
+          </div>
         </div>
-        <div class="tpane" data-bd-body>
+        <div class="tpane" role="region" aria-label={copy.transcriptLabel} data-bd-body>
           <p class="ph">
             <span>{`${t.body} · 1/${current.messages.length}`}</span>
             <span>{current.path}</span>
@@ -94,7 +131,7 @@ const chips: [string, string][] = [
         </div>
       </div>
       <div class="tstat">
-        <span class="l" aria-live="polite" data-bd-status>{t.ready}</span>
+        <span class="l" aria-live="off" aria-atomic="true" data-bd-status>{t.ready}</span>
         <span class="r">{t.scope}</span>
       </div>
       <div class="thelp" data-bd-help hidden>
@@ -120,8 +157,17 @@ const chips: [string, string][] = [
     type DemoSession,
     type TuiStrings,
   } from "../lib/browse-demo";
+  import { createMotionController } from "../lib/motion-controller";
 
-  type Status = { key: keyof TuiStrings; args?: Record<string, number> };
+  type Status =
+    | { key: keyof TuiStrings; args?: Record<string, number> }
+    | { text: string };
+  type Labels = {
+    sessionsLabel: string;
+    sessionSelected: string;
+    paneBody: string;
+    paneList: string;
+  };
   type State = {
     selected: number;
     marked: string[];
@@ -208,7 +254,12 @@ const chips: [string, string][] = [
     return { words, rows, selected, current, hits, hitIndex, range };
   };
 
-  const press = (state: State, key: string, sessions: DemoSession[]): State | null => {
+  const press = (
+    state: State,
+    key: string,
+    sessions: DemoSession[],
+    labels: Labels,
+  ): State | null => {
     const v = computeView(state, sessions);
     const next = (patch: Partial<State>): State => ({ ...state, status: null, ...patch });
 
@@ -245,10 +296,28 @@ const chips: [string, string][] = [
     }
 
     const last = Math.max(0, v.rows.length - 1);
-    const move = (to: number) =>
-      to === v.selected
-        ? state
-        : next({ selected: to, messageQuery: "", hit: 0, excerpt: false, scroll: 0 });
+    const move = (to: number) => {
+      if (to === v.selected) return state;
+      const target = v.rows[to];
+      const status: Status | null = target
+        ? {
+            text: fmt(labels.sessionSelected, {
+              index: to + 1,
+              total: v.rows.length,
+              title: target.title,
+              provider: target.provider,
+            }),
+          }
+        : null;
+      return next({
+        selected: to,
+        messageQuery: "",
+        hit: 0,
+        excerpt: false,
+        scroll: 0,
+        status,
+      });
+    };
     const inBody = state.focus === "body";
 
     switch (key) {
@@ -266,9 +335,19 @@ const chips: [string, string][] = [
         return move(last);
       case "ArrowRight":
       case "Enter":
-        return { ...state, focus: "body" };
+        if (state.focus === "body") return state;
+        return next({
+          focus: "body",
+          status: v.current
+            ? { text: fmt(labels.paneBody, { title: v.current.title }) }
+            : null,
+        });
       case "ArrowLeft":
-        return { ...state, focus: "list" };
+        if (state.focus === "list") return state;
+        return next({
+          focus: "list",
+          status: { text: fmt(labels.paneList, { count: v.rows.length }) },
+        });
       case "s":
         return next({ editing: "sessions", input: "" });
       case "/":
@@ -333,22 +412,37 @@ const chips: [string, string][] = [
   for (const root of document.querySelectorAll<HTMLElement>("[data-browse-demo]")) {
     const raw = root.querySelector<HTMLScriptElement>("[data-bd-data]")?.textContent;
     if (!raw) continue;
-    const { t, sessions } = JSON.parse(raw) as { t: TuiStrings; sessions: DemoSession[] };
+    const { t, sessions, idPrefix, labels } = JSON.parse(raw) as {
+      t: TuiStrings;
+      sessions: DemoSession[];
+      idPrefix: string;
+      labels: Labels;
+    };
     const listPane = root.querySelector<HTMLElement>("[data-bd-list]")!;
     const bodyPane = root.querySelector<HTMLElement>("[data-bd-body]")!;
     const statusEl = root.querySelector<HTMLElement>("[data-bd-status]")!;
     const helpEl = root.querySelector<HTMLElement>("[data-bd-help]")!;
-    const autoPill = root.querySelector<HTMLElement>("[data-bd-auto]")!;
     const replayBtn = root.querySelector<HTMLButtonElement>("[data-bd-replay]")!;
     const screen = root.querySelector<HTMLElement>("[data-bd-screen]")!;
 
     let state: State = initial;
-    let auto = !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     let step = 0;
     let intervalId: number | undefined;
     let macroTimers: number[] = [];
+    let isAutoPlaying = false;
 
-    const render = () => {
+    const clearMacros = () => {
+      macroTimers.forEach(clearTimeout);
+      macroTimers = [];
+    };
+
+    const stopTimers = () => {
+      clearInterval(intervalId);
+      intervalId = undefined;
+      clearMacros();
+    };
+
+    const render = (source: "init" | "auto" | "user") => {
       const v = computeView(state, sessions);
       const items = v.current
         ? v.current.messages
@@ -362,7 +456,11 @@ const chips: [string, string][] = [
       let status: string;
       if (state.editing)
         status = `${state.editing === "sessions" ? t.inputSessions : t.inputMessages} > ${state.input}`;
-      else if (state.status) status = fmt(t[state.status.key], state.status.args);
+      else if (state.status)
+        status =
+          "text" in state.status
+            ? state.status.text
+            : fmt(t[state.status.key], state.status.args);
       else if (v.hits.length) status = fmt(t.matches, { count: v.hits.length });
       else if (v.words.length) status = fmt(t.results, { count: v.rows.length });
       else status = t.ready;
@@ -371,8 +469,6 @@ const chips: [string, string][] = [
         ? fmt(t.excerptRange, { start: v.range.start + 1, end: v.range.end, total: v.range.total })
         : `${t.body} · ${offset + 1}/${items.length}`;
 
-      autoPill.hidden = !auto;
-      replayBtn.hidden = auto;
       listPane.className = state.focus === "list" ? "tpane act" : "tpane";
       bodyPane.className = state.focus === "body" ? "tpane act" : "tpane";
 
@@ -382,12 +478,21 @@ const chips: [string, string][] = [
           ? `<p class="tsearch">${esc(fmt(t.state, { count: v.rows.length, mode: t.terms, query: state.sessionQuery }))}</p>`
           : "") +
         (v.rows.length === 0 ? `<p class="tempty">${esc(t.noMatches)}</p>` : "") +
+        `<div class="tlist" role="listbox" aria-label="${esc(labels.sessionsLabel)}" data-bd-listbox>` +
         v.rows
           .map((s, i) => {
             const marked = state.marked.includes(s.uri);
-            return `<div class="trow${i === v.selected ? " sel" : ""}${marked ? " marked" : ""}"><span class="cr">${i === v.selected ? "›" : ""}</span><span class="mk2">${marked ? "●" : "○"}</span><span class="tt">${esc(s.title)}</span><span class="tw">${esc(s.provider)} · ${esc(s.when)}</span></div>`;
+            const selected = i === v.selected;
+            return `<div id="${idPrefix}-opt-${i}" role="option" aria-selected="${selected ? "true" : "false"}" class="trow${selected ? " sel" : ""}${marked ? " marked" : ""}" data-bd-opt="${i}"><span class="cr" aria-hidden="true">${selected ? "›" : ""}</span><span class="mk2" aria-hidden="true">${marked ? "●" : "○"}</span><span class="tt">${esc(s.title)}</span><span class="tw">${esc(s.provider)} · ${esc(s.when)}</span></div>`;
           })
-          .join("");
+          .join("") +
+        `</div>`;
+
+      if (state.focus === "list" && v.rows.length > 0) {
+        screen.setAttribute("aria-activedescendant", `${idPrefix}-opt-${v.selected}`);
+      } else {
+        screen.removeAttribute("aria-activedescendant");
+      }
 
       bodyPane.innerHTML =
         `<p class="ph"><span>${esc(bodyTitle)}</span><span>${esc(v.current?.path ?? "")}</span></p>` +
@@ -402,65 +507,114 @@ const chips: [string, string][] = [
           )
           .join("");
 
+      const livePolite = source === "user" && !isAutoPlaying;
+      statusEl.setAttribute("aria-live", livePolite ? "polite" : "off");
       statusEl.innerHTML = `${esc(status)}${state.editing ? '<span class="caret" aria-hidden="true"></span>' : ""}`;
       helpEl.hidden = !state.help;
     };
 
-    const apply = (key: string) => {
-      const next = press(state, key, sessions);
+    const apply = (key: string, source: "auto" | "user") => {
+      const next = press(state, key, sessions, labels);
       if (!next) return false;
       state = next;
-      render();
+      render(source);
       return true;
-    };
-
-    const stopAuto = () => {
-      clearInterval(intervalId);
-      intervalId = undefined;
-      macroTimers.forEach(clearTimeout);
-      macroTimers = [];
-      if (auto) {
-        auto = false;
-        render();
-      }
     };
 
     const startAuto = () => {
       clearInterval(intervalId);
-      if (!auto) return;
+      statusEl.setAttribute("aria-live", "off");
       intervalId = window.setInterval(() => {
         const key = demoScript[step % demoScript.length];
         step += 1;
         if (key === "RESET") {
           state = initial;
-          render();
+          render("auto");
         } else if (key !== "__") {
-          apply(key);
+          apply(key, "auto");
         }
       }, TICK_MS);
     };
 
+    const controller = createMotionController(root, {
+      observeVisibility: true,
+      threshold: 0.1,
+      onStart: () => {
+        isAutoPlaying = true;
+        startAuto();
+      },
+      onStop: () => {
+        isAutoPlaying = false;
+        stopTimers();
+      },
+      onStateChange: (playing) => {
+        isAutoPlaying = playing;
+        if (playing) {
+          statusEl.setAttribute("aria-live", "off");
+        }
+      },
+    });
+
     const runMacro = (keys: string[]) => {
-      stopAuto();
-      macroTimers = keys.map((k, i) => window.setTimeout(() => apply(k), i * MACRO_MS));
+      controller.pause("user");
+      clearMacros();
+      macroTimers = keys.map((k, i) => window.setTimeout(() => apply(k, "user"), i * MACRO_MS));
     };
 
     screen.addEventListener("keydown", (event) => {
       if (event.metaKey || event.ctrlKey || event.altKey) return;
-      if (apply(event.key)) {
+      const next = press(state, event.key, sessions, labels);
+      if (next) {
         event.preventDefault();
-        stopAuto();
+        controller.pause("user");
+        state = next;
+        render("user");
       }
     });
-    screen.addEventListener("mousedown", stopAuto);
+    screen.addEventListener("mousedown", () => {
+      controller.pause("user");
+    });
+    listPane.addEventListener("click", (event) => {
+      const row = (event.target as HTMLElement | null)?.closest<HTMLElement>("[data-bd-opt]");
+      if (!row) return;
+      const idx = Number(row.dataset.bdOpt);
+      if (Number.isNaN(idx)) return;
+      controller.pause("user");
+      const v = computeView(state, sessions);
+      const target = v.rows[idx];
+      if (!target) return;
+      state = {
+        ...state,
+        focus: "list",
+        selected: idx,
+        messageQuery: "",
+        hit: 0,
+        excerpt: false,
+        scroll: 0,
+        status: {
+          text: fmt(labels.sessionSelected, {
+            index: idx + 1,
+            total: v.rows.length,
+            title: target.title,
+            provider: target.provider,
+          }),
+        },
+      };
+      render("user");
+      screen.focus();
+    });
 
     replayBtn.addEventListener("click", () => {
-      stopAuto();
+      stopTimers();
       step = 0;
       state = initial;
-      auto = true;
-      render();
-      startAuto();
+      isAutoPlaying = true;
+      render("auto");
+      if (controller.isPlaying()) {
+        startAuto();
+      } else {
+        controller.play("user");
+      }
     });
 
     for (const btn of root.querySelectorAll<HTMLButtonElement>("[data-bd-key]")) {
@@ -469,28 +623,13 @@ const chips: [string, string][] = [
         if (action === "search") runMacro(["s", "a", "u", "t", "h", "Enter"]);
         else if (action === "find") runMacro(["/", "t", "o", "k", "e", "n", "Enter"]);
         else {
-          stopAuto();
-          apply(action === "pane" ? (state.focus === "list" ? "ArrowRight" : "ArrowLeft") : action);
+          controller.pause("user");
+          apply(
+            action === "pane" ? (state.focus === "list" ? "ArrowRight" : "ArrowLeft") : action,
+            "user",
+          );
         }
       });
-    }
-
-    if (auto) {
-      if ("IntersectionObserver" in window) {
-        const io = new IntersectionObserver(
-          (entries) => {
-            if (entries[0]?.isIntersecting) startAuto();
-            else {
-              clearInterval(intervalId);
-              intervalId = undefined;
-            }
-          },
-          { threshold: 0.1 },
-        );
-        io.observe(root);
-      } else {
-        startAuto();
-      }
     }
   }
 </script>
