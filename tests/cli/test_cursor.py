@@ -1,5 +1,6 @@
 import json
 import os
+from pathlib import Path
 import sqlite3
 import sys
 import time
@@ -198,12 +199,12 @@ def test_cursor_discovery_window_fallback_subagents_and_workspace_precedence(tmp
     assert recent_item["title"] == "Fallback prompt title"
     assert recent_item["model"] == "claude-3-7-sonnet"
     assert recent_item["message_count"] == 2
-    assert recent_item["working_directory"] == "/project/newer"
+    assert recent_item["working_directory"] == str(Path("/project/newer"))
 
     subagent_item = items["subagent-only"]
     assert subagent_item["title"] == "Subagent Host"
     assert subagent_item["message_count"] == 0
-    assert subagent_item["working_directory"] == "/project/older"
+    assert subagent_item["working_directory"] == str(Path("/project/older"))
 
     # --time-field created drops recent-updated (created 30d ago) and keeps subagent-only.
     created_listed = cli.run("--list", "-d", "7", "--time-field", "created", "-q", "provider:cursor", "--json")

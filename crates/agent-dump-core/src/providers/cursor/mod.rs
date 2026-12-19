@@ -840,8 +840,8 @@ mod tests {
             .iter()
             .map(|s| (s.id.as_str(), s.directory.as_str()))
             .collect();
-        assert_eq!(dirs["shared"], "/project/newer");
-        assert_eq!(dirs["only-a"], "/project/older");
+        assert_eq!(Path::new(dirs["shared"]), Path::new("/project/newer"));
+        assert_eq!(Path::new(dirs["only-a"]), Path::new("/project/older"));
 
         // Update workspace.json in b-newer and ensure the cache invalidates.
         std::fs::write(
@@ -859,7 +859,10 @@ mod tests {
             .iter()
             .map(|s| (s.id.as_str(), s.directory.as_str()))
             .collect();
-        assert_eq!(dirs["shared"], "/project/updated-newer");
-        assert_eq!(dirs["only-a"], "/project/older");
+        assert_eq!(
+            Path::new(dirs["shared"]),
+            Path::new("/project/updated-newer")
+        );
+        assert_eq!(Path::new(dirs["only-a"]), Path::new("/project/older"));
     }
 }
