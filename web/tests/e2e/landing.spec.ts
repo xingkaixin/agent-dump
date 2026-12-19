@@ -172,6 +172,46 @@ for (const locale of locales) {
       url: "https://xingkaixin.me/",
     });
   });
+
+  test(`${locale.name} landing page command boxes are keyboard focusable and scrollable`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const response = await page.goto(locale.path);
+    expect(response?.ok()).toBe(true);
+
+    const boxes = page.locator("#agents .cbox");
+    await expect(boxes).toHaveCount(3);
+
+    let scrolledCount = 0;
+    for (let index = 0; index < 3; index++) {
+      const box = boxes.nth(index);
+      const headingId = `dev-step-${index + 1}`;
+      await expect(box).toHaveAttribute("tabindex", "0");
+      await expect(box).toHaveAttribute("role", "region");
+      await expect(box).toHaveAttribute("aria-labelledby", headingId);
+      const heading = page.locator(`#${headingId}`);
+      await expect(heading).toBeVisible();
+      const headingText = ((await heading.textContent()) ?? "").trim();
+      expect(headingText.length).toBeGreaterThan(0);
+
+      await box.scrollIntoViewIfNeeded();
+      await box.focus();
+      await expect(box).toBeFocused();
+
+      const overflows = await box.evaluate(
+        (el) => el.scrollWidth > el.clientWidth,
+      );
+      if (overflows) {
+        await page.keyboard.press("ArrowRight");
+        await expect
+          .poll(() => box.evaluate((el) => el.scrollLeft))
+          .toBeGreaterThan(0);
+        scrolledCount++;
+      }
+    }
+    expect(scrolledCount).toBeGreaterThan(0);
+  });
 }
 
 test("browser language suggests translations only when they exist", async ({

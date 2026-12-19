@@ -61,19 +61,14 @@ pub struct SqliteProvider {
 }
 
 impl SqliteProvider {
-    #[allow(
-        clippy::unnecessary_wraps,
-        reason = "Provider factories share the fallible registry interface; \
-                  source access is deferred"
-    )]
-    pub fn open(kind: Kind) -> crate::Result<Self> {
-        Ok(Self {
+    pub fn open(kind: Kind) -> Self {
+        Self {
             kind,
             database: None,
             root: PathBuf::from("."),
             search_roots: Box::new(move || database_paths(kind)),
             readers: Readers::default(),
-        })
+        }
     }
 
     fn ensure_database(&mut self) -> crate::Result<()> {

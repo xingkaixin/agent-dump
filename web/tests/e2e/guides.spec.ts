@@ -120,3 +120,44 @@ test("Claude Code and Codex guides expose comparison table, anchors, and copy tr
   await expect(page.locator('[id="2-find-the-session-uri"]')).toBeVisible();
   await expect(page.locator('[id="3-export-to-markdown"]')).toBeVisible();
 });
+
+test("guide tables are wrapped in a keyboard-focusable scrollable region", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+
+  for (const { path, label } of [
+    { path: "/guides/export-claude-code-conversations/", label: "Data table" },
+    { path: "/zh/guides/export-claude-code-conversations/", label: "数据表格" },
+  ]) {
+    const response = await page.goto(path);
+    expect(response?.ok(), path).toBe(true);
+
+    const wrap = page.locator(".prose-table-wrap");
+    await expect(wrap).toHaveCount(1);
+    await expect(wrap).toHaveAttribute("tabindex", "0");
+    await expect(wrap).toHaveAttribute("role", "region");
+    await expect(wrap).toHaveAttribute("aria-label", label);
+
+    const tableDisplay = await wrap
+      .locator("table")
+      .evaluate((el) => getComputedStyle(el).display);
+    expect(tableDisplay).toBe("table");
+
+    await wrap.scrollIntoViewIfNeeded();
+    await wrap.focus();
+    await expect(wrap).toBeFocused();
+
+    const overflows = await wrap.evaluate(
+      (el) => el.scrollWidth > el.clientWidth,
+    );
+    expect(overflows, `expected table to overflow horizontally on ${path}`).toBe(
+      true,
+    );
+
+    await page.keyboard.press("ArrowRight");
+    await expect
+      .poll(() => wrap.evaluate((el) => el.scrollLeft))
+      .toBeGreaterThan(0);
+  }
+});

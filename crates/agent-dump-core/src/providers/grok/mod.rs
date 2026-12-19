@@ -176,20 +176,15 @@ fn find_spawn_parent(
 }
 
 impl Grok {
-    #[allow(
-        clippy::unnecessary_wraps,
-        reason = "Provider factories share the fallible registry interface; \
-                  source access is deferred"
-    )]
-    pub fn open() -> crate::Result<Self> {
-        Ok(Self {
+    pub fn open() -> Self {
+        Self {
             roots: SourceRoots::new(
                 || file_sessions::environment_root("GROK_HOME", ".grok"),
                 "sessions",
                 "data/grok",
                 "GROK_HOME/sessions",
             ),
-        })
+        }
     }
 
     fn files(&mut self) -> crate::Result<SourceFiles> {

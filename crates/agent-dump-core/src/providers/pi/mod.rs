@@ -148,16 +148,11 @@ fn settings_session_directory(agent: &Path) -> crate::Result<Option<PathBuf>> {
 }
 
 impl Pi {
-    #[allow(
-        clippy::unnecessary_wraps,
-        reason = "Provider factories share the fallible registry interface; \
-                  source access is deferred"
-    )]
-    pub fn open(kind: Kind) -> crate::Result<Self> {
-        Ok(Self {
+    pub fn open(kind: Kind) -> Self {
+        Self {
             kind,
             roots: kind.roots(),
-        })
+        }
     }
 
     fn files(&mut self) -> crate::Result<SourceFiles> {

@@ -15,6 +15,7 @@ use crate::providers::files::{
     self as file_sessions, SourceFiles, SourceRoots,
 };
 use crate::providers::jsonl;
+use crate::providers::serde_stream::OptStrSeed;
 use crate::providers::title::normalize_title;
 use crate::session::timestamp::Timestamp;
 use crate::session::{Session, SessionData, parse_timestamp};
@@ -82,71 +83,6 @@ struct FastRecord<'a> {
     timestamp: Option<std::borrow::Cow<'a, str>>,
     ordinal: Option<usize>,
     payload: FastPayload<'a>,
-}
-
-struct CowStrVisitor;
-
-impl<'de> serde::de::Visitor<'de> for CowStrVisitor {
-    type Value = Option<std::borrow::Cow<'de, str>>;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("any JSON value")
-    }
-
-    fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
-        Ok(Some(std::borrow::Cow::Borrowed(v)))
-    }
-
-    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
-        Ok(Some(std::borrow::Cow::Owned(v.to_owned())))
-    }
-
-    fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
-        Ok(Some(std::borrow::Cow::Owned(v)))
-    }
-
-    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-
-    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-
-    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-
-    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-
-    fn visit_unit<E>(self) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-
-    fn visit_none<E>(self) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(
-        self,
-        mut seq: A,
-    ) -> Result<Self::Value, A::Error> {
-        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-        Ok(None)
-    }
-
-    fn visit_map<A: serde::de::MapAccess<'de>>(
-        self,
-        mut map: A,
-    ) -> Result<Self::Value, A::Error> {
-        while map
-            .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
-            .is_some()
-        {}
-        Ok(None)
-    }
 }
 
 struct PayloadTypeVisitor;
@@ -227,17 +163,6 @@ impl<'de> serde::de::Visitor<'de> for PayloadTypeVisitor {
     }
 }
 
-struct CowStrSeed;
-impl<'de> serde::de::DeserializeSeed<'de> for CowStrSeed {
-    type Value = Option<std::borrow::Cow<'de, str>>;
-    fn deserialize<D: serde::Deserializer<'de>>(
-        self,
-        deserializer: D,
-    ) -> Result<Self::Value, D::Error> {
-        deserializer.deserialize_any(CowStrVisitor)
-    }
-}
-
 struct PayloadTypeSeed;
 impl<'de> serde::de::DeserializeSeed<'de> for PayloadTypeSeed {
     type Value = PayloadType<'de>;
@@ -274,7 +199,7 @@ impl<'de> serde::de::DeserializeSeed<'de> for ThreadSettingsModelSeed {
                     map.next_key::<std::borrow::Cow<'de, str>>()?
                 {
                     if key.as_ref() == "model" {
-                        model = map.next_value_seed(CowStrSeed)?;
+                        model = map.next_value_seed(OptStrSeed)?;
                     } else {
                         map.next_value::<serde::de::IgnoredAny>()?;
                     }
@@ -413,19 +338,19 @@ impl<'de> serde::de::DeserializeSeed<'de> for FastPayloadSeed {
                                 out.unhashable_kind = None;
                             }
                         },
-                        "role" => out.role = map.next_value_seed(CowStrSeed)?,
+                        "role" => out.role = map.next_value_seed(OptStrSeed)?,
                         "model" => {
-                            out.model = map.next_value_seed(CowStrSeed)?;
+                            out.model = map.next_value_seed(OptStrSeed)?;
                         }
                         "thread_settings" => {
                             out.thread_settings_model =
                                 map.next_value_seed(ThreadSettingsModelSeed)?;
                         }
                         "turn_id" => {
-                            out.turn_id = map.next_value_seed(CowStrSeed)?;
+                            out.turn_id = map.next_value_seed(OptStrSeed)?;
                         }
                         "timestamp" => {
-                            out.timestamp = map.next_value_seed(CowStrSeed)?;
+                            out.timestamp = map.next_value_seed(OptStrSeed)?;
                         }
                         _ => {
                             map.next_value::<serde::de::IgnoredAny>()?;
@@ -486,9 +411,9 @@ fn parse_fast_record(line: &[u8]) -> Option<FastRecord<'_>> {
                 map.next_key::<std::borrow::Cow<'de, str>>()?
             {
                 match key.as_ref() {
-                    "type" => out.kind = map.next_value_seed(CowStrSeed)?,
+                    "type" => out.kind = map.next_value_seed(OptStrSeed)?,
                     "timestamp" => {
-                        out.timestamp = map.next_value_seed(CowStrSeed)?;
+                        out.timestamp = map.next_value_seed(OptStrSeed)?;
                     }
                     "ordinal" => {
                         out.ordinal = map.next_value_seed(OptUsizeSeed)?;
@@ -1012,18 +937,13 @@ fn recent(
 }
 
 impl Codex {
-    #[allow(
-        clippy::unnecessary_wraps,
-        reason = "Provider factories share the fallible registry interface; \
-                  source access is deferred"
-    )]
-    pub fn open() -> crate::Result<Self> {
-        Ok(Self::new(SourceRoots::new(
+    pub fn open() -> Self {
+        Self::new(SourceRoots::new(
             || file_sessions::environment_root("CODEX_HOME", ".codex"),
             "sessions",
             "data/codex",
             "CODEX_HOME/sessions",
-        )))
+        ))
     }
 
     const fn new(roots: SourceRoots) -> Self {

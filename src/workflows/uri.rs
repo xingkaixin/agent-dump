@@ -68,20 +68,13 @@ fn snapshot_sources(paths: Vec<PathBuf>) -> Vec<SourceStat> {
 }
 
 struct CachedSession {
-    #[allow(
-        dead_code,
-        reason = "Retains resolved Session metadata alongside parsed payload"
-    )]
-    session: Session,
     sources: Vec<SourceStat>,
     data: Arc<SessionData>,
     revision: String,
-    incomplete: bool,
     bytes: usize,
 }
 
 struct CacheInsert {
-    session: Session,
     sources: Vec<SourceStat>,
     data: Arc<SessionData>,
     revision: String,
@@ -159,11 +152,9 @@ impl SessionCache {
             return;
         }
         let cached = Arc::new(CachedSession {
-            session: entry.session,
             sources: entry.sources,
             data: entry.data,
             revision: entry.revision,
-            incomplete: entry.incomplete,
             bytes,
         });
         self.entries
@@ -306,7 +297,7 @@ fn run_for_target<O, R>(
     warnings: &mut impl Write,
 ) -> crate::Result<RunOutcome>
 where
-    O: FnOnce() -> crate::Result<Box<dyn Provider>>,
+    O: FnOnce() -> Box<dyn Provider>,
     R: FnOnce(&SessionData) -> crate::Result<String>,
 {
     let is_page = matches!(&operation.read, Some(ReadOperation::Page(_)));
@@ -329,13 +320,7 @@ where
                 request,
                 zh,
             )?;
-            super::read::write_page(
-                &page,
-                operation.json,
-                cached.incomplete,
-                zh,
-                out,
-            )?;
+            super::read::write_page(&page, operation.json, false, zh, out)?;
             return Ok(RunOutcome::Succeeded);
         }
         if let Some(locator) = &operation.message {
@@ -353,7 +338,7 @@ where
                     locator,
                     &cached.data,
                     range,
-                    cached.incomplete,
+                    false,
                     zh,
                     out,
                 )? {
@@ -433,7 +418,6 @@ where
                 target.info.scheme,
                 target.id,
                 CacheInsert {
-                    session,
                     sources,
                     data: Arc::clone(&data),
                     revision: revision.clone(),
@@ -484,7 +468,6 @@ where
             target.info.scheme,
             target.id,
             CacheInsert {
-                session: session.clone(),
                 sources,
                 data: Arc::clone(&data),
                 revision: revision.clone(),
@@ -539,27 +522,21 @@ where
 
 fn find_with(
     info: &ProviderInfo,
-    open: impl FnOnce() -> crate::Result<Box<dyn Provider>>,
+    open: impl FnOnce() -> Box<dyn Provider>,
     id: &str,
     incomplete: &mut bool,
     lookup_failed: &mut bool,
     zh: bool,
     warnings: &mut impl Write,
 ) -> crate::Result<Option<(Box<dyn Provider>, Session)>> {
-    let found = open().and_then(|mut provider| {
-        let lookup = provider.find(id, &mut |diagnostic| {
-            *incomplete = true;
-            writeln!(
-                warnings,
-                "{}",
-                diagnostics::record_warning(&diagnostic, zh)
-            )?;
-            Ok(())
-        })?;
-        Ok((provider, lookup))
+    let mut provider = open();
+    let found = provider.find(id, &mut |diagnostic| {
+        *incomplete = true;
+        writeln!(warnings, "{}", diagnostics::record_warning(&diagnostic, zh))?;
+        Ok(())
     });
     match found {
-        Ok((provider, lookup)) => {
+        Ok(lookup) => {
             if lookup.session.is_none() && !lookup.failures.is_empty() {
                 *lookup_failed = true;
             }
@@ -1150,7 +1127,7 @@ mod tests {
                 info: &TEST_PROVIDER_INFO,
                 id,
                 open: move || {
-                    Ok(Box::new(MockProvider(state_clone)) as Box<dyn Provider>)
+                    Box::new(MockProvider(state_clone)) as Box<dyn Provider>
                 },
                 revision: move |data: &SessionData| {
                     rev_counter.fetch_add(1, Ordering::SeqCst);

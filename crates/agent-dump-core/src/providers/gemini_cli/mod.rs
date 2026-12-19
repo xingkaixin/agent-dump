@@ -76,20 +76,15 @@ fn scan(base: &Path, path: &Path) -> crate::Result<Option<Session>> {
 }
 
 impl GeminiCli {
-    #[allow(
-        clippy::unnecessary_wraps,
-        reason = "Provider factories share the fallible registry interface; \
-                  source access is deferred"
-    )]
-    pub fn open() -> crate::Result<Self> {
-        Ok(Self {
+    pub fn open() -> Self {
+        Self {
             roots: SourceRoots::new(
                 data_root,
                 "tmp",
                 "data/gemini-cli",
                 "GEMINI_CLI_HOME/.gemini/tmp",
             ),
-        })
+        }
     }
 
     fn files(&mut self) -> crate::Result<(PathBuf, SourceFiles)> {
