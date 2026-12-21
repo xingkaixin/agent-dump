@@ -7,6 +7,8 @@ pub const UNKNOWN_MODEL: &str = "unknown";
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct UsageTotals {
+    #[serde(default)]
+    pub messages: usize,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
@@ -29,6 +31,7 @@ impl UsageTotals {
     }
 
     pub fn add_assign(&mut self, other: &Self) {
+        self.messages = self.messages.saturating_add(other.messages);
         self.input_tokens =
             self.input_tokens.saturating_add(other.input_tokens);
         self.output_tokens =
@@ -135,6 +138,7 @@ fn message_usage(message: &Message, session_has_cost: bool) -> UsageTotals {
         }
     });
     UsageTotals {
+        messages: 1,
         input_tokens: input,
         output_tokens: output,
         cache_read_tokens: cache_read,
@@ -185,6 +189,11 @@ fn normalize_session_totals(
     let total_tokens = stats.resolved_total_tokens();
     let recorded_cost_usd = stats.recorded_cost_usd();
     UsageTotals {
+        messages: if stats.message_count > 0 {
+            stats.message_count
+        } else {
+            messages.len()
+        },
         input_tokens,
         output_tokens,
         cache_read_tokens,

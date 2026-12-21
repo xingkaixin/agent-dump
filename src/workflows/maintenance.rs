@@ -604,8 +604,11 @@ fn aggregate_stats(
                             grouped.entry(model.clone()).or_insert_with(|| {
                                 (model.clone(), UsageStats::default())
                             });
-                        let msg_count =
-                            if multi { None } else { session.message_count };
+                        let msg_count = if multi {
+                            Some(slice.messages)
+                        } else {
+                            session.message_count
+                        };
                         entry.1.add(msg_count, Some(slice));
                     }
                 } else {
@@ -967,6 +970,7 @@ mod tests {
         stats.add(
             Some(4),
             Some(&UsageTotals {
+                messages: 4,
                 input_tokens: 100,
                 output_tokens: 50,
                 cache_read_tokens: 20,
@@ -978,6 +982,7 @@ mod tests {
         stats.add(
             None,
             Some(&UsageTotals {
+                messages: 0,
                 input_tokens: 40,
                 output_tokens: 10,
                 cache_read_tokens: 0,

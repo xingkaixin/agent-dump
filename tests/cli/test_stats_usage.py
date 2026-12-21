@@ -250,6 +250,8 @@ def test_stats_group_by_model_multi_model_and_unknown_fallback(cli: CliFixture) 
     groups = {row["key"]: row for row in data["groups"]}
     assert set(groups) == {"claude-sonnet-4", "gpt-5.4"}
 
+    assert groups["claude-sonnet-4"]["known_messages"] == 1
+    assert groups["claude-sonnet-4"]["unknown_message_count_sessions"] == 0
     assert groups["claude-sonnet-4"]["input_tokens"] == 320
     assert groups["claude-sonnet-4"]["output_tokens"] == 50
     assert groups["claude-sonnet-4"]["cache_read_tokens"] == 100
@@ -257,6 +259,8 @@ def test_stats_group_by_model_multi_model_and_unknown_fallback(cli: CliFixture) 
     assert groups["claude-sonnet-4"]["total_tokens"] == 370
     assert groups["claude-sonnet-4"]["recorded_cost_usd"] == pytest.approx(0.015)
 
+    assert groups["gpt-5.4"]["known_messages"] == 1
+    assert groups["gpt-5.4"]["unknown_message_count_sessions"] == 0
     assert groups["gpt-5.4"]["input_tokens"] == 300
     assert groups["gpt-5.4"]["output_tokens"] == 80
     assert groups["gpt-5.4"]["total_tokens"] == 380
