@@ -428,6 +428,21 @@ fn render_tool_part(out: &mut String, tool: &ToolPart) {
     out.push_str("</div>\n</details>\n");
 }
 
+fn safe_base64_payload<'a>(mime_type: &str, raw: &'a str) -> Option<&'a str> {
+    let trimmed = raw.trim();
+    let payload = if let Some((header, body)) = trimmed.split_once(',') {
+        let expected = format!("data:{mime_type};base64");
+        if header.eq_ignore_ascii_case(&expected) {
+            body.trim()
+        } else {
+            return None;
+        }
+    } else {
+        trimmed
+    };
+    is_safe_base64(payload).then_some(payload)
+}
+
 fn render_image_part(out: &mut String, image: &ImagePart) {
     let mime = image
         .mime_type
@@ -437,12 +452,12 @@ fn render_image_part(out: &mut String, image: &ImagePart) {
     out.push_str("<div class=\"part part-image\">\n");
     if let (Some(mime_type), Some(raw_data)) = (mime, image.data.as_str())
         && is_safe_raster_mime(mime_type)
-        && is_safe_base64(raw_data)
+        && let Some(payload) = safe_base64_payload(mime_type, raw_data)
     {
         out.push_str("<figure class=\"image-figure\"><img src=\"data:");
         out.push_str(mime_type);
         out.push_str(";base64,");
-        out.push_str(raw_data.trim());
+        out.push_str(payload);
         out.push_str("\" alt=\"Embedded session image\" loading=\"lazy\">");
         out.push_str("<figcaption>");
         push_escaped(out, mime_type);
@@ -1419,9 +1434,12 @@ const SCRIPT: &str = r#"(function () {
     themeBtn.addEventListener("click", function () {
       var root = document.documentElement;
       var cur = root.getAttribute("data-theme");
-      var next = cur === "dark" ? "light" : cur === "light" ? "" : "dark";
-      if (next) root.setAttribute("data-theme", next);
-      else root.removeAttribute("data-theme");
+      var isDark =
+        cur === "dark" ||
+        (!cur &&
+          window.matchMedia &&
+          window.matchMedia("(prefers-color-scheme: dark)").matches);
+      root.setAttribute("data-theme", isDark ? "light" : "dark");
     });
   }
 })();"#;
@@ -1524,6 +1542,13 @@ mod tests {
                     data: serde_json::Value::String("PHN2Zz4=".into()),
                     time_created: 0,
                 }),
+                Part::Image(ImagePart {
+                    mime_type: Some("image/png".into()),
+                    data: serde_json::Value::String(
+                        "data:image/png;base64,AA==".into(),
+                    ),
+                    time_created: 0,
+                }),
                 Part::StepStart(StepPart {
                     time_created: 0,
                     reason: serde_json::Value::String("start".into()),
@@ -1564,6 +1589,8 @@ mod tests {
         // SVG must NOT be rendered as an inline data:image/svg+xml <img>
         assert!(!html.contains("data:image/svg+xml"));
         assert!(html.contains("attachment-pill"));
+        // Pre-prefixed safe raster data URI is normalized without double prefix
+        assert!(html.contains("src=\"data:image/png;base64,AA==\""));
 
         // Zero external network requests
         assert!(!html.contains("http://"));
