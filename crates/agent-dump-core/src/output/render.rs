@@ -156,25 +156,6 @@ pub fn head(
     output
 }
 
-fn append_section(
-    output: &mut String,
-    index: &mut usize,
-    role: &str,
-    texts: &[&str],
-) {
-    if texts.is_empty() {
-        return;
-    }
-    writeln!(output, "## {index}. {}\n", safe_line(role)).unwrap();
-    for text in texts {
-        if !text.is_empty() {
-            push_safe_body(output, text);
-            output.push_str("\n\n");
-        }
-    }
-    *index += 1;
-}
-
 pub fn reader_message(
     message: &crate::session::Message,
     expanded: bool,
@@ -417,84 +398,10 @@ pub fn transcript(uri: &str, data: &SessionData) -> String {
         .filter_map(Part::content)
         .map(str::len)
         .sum();
-    let mut output = String::with_capacity(estimate + 256);
-    writeln!(output, "# Session Dump\n\n- URI: `{}`\n", safe_line(uri))
-        .unwrap();
-    let mut index = 1;
-    for message in &data.messages {
-        if message.role == "developer" {
-            continue;
-        }
-        if message.role != "tool" {
-            let texts: Vec<_> = message
-                .parts
-                .iter()
-                .filter_map(Part::content)
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .collect();
-            let mut role = message.role.clone();
-            if let Some(first) = role.get_mut(..1) {
-                first.make_ascii_uppercase();
-            }
-            if message.role == "assistant"
-                && let Some(nickname) = &message.nickname
-            {
-                role = format!("Assistant ({nickname})");
-            }
-            append_section(&mut output, &mut index, &role, &texts);
-        }
-        if !matches!(message.role.as_str(), "assistant" | "tool") {
-            continue;
-        }
-        for part in &message.parts {
-            let Part::Tool(tool) = part else {
-                continue;
-            };
-            if tool.tool != "subagent" {
-                continue;
-            }
-            let mut prompt = tool
-                .state
-                .get("prompt")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_owned();
-            if prompt.is_empty() {
-                match tool
-                    .state
-                    .get("arguments")
-                    .or_else(|| tool.state.get("input"))
-                {
-                    Some(arguments @ serde_json::Value::Object(_)) => {
-                        prompt =
-                            crate::compat::value::field(arguments, "message")
-                                .trim()
-                                .into();
-                        if prompt.is_empty() {
-                            prompt =
-                                crate::compat::value::pretty_json(arguments);
-                        }
-                    }
-                    Some(serde_json::Value::String(text)) => {
-                        prompt = text.trim().into();
-                    }
-                    _ => (),
-                }
-            }
-            if !prompt.is_empty() {
-                let role = tool.nickname.as_ref().map_or_else(
-                    || "Assistant".into(),
-                    |name| format!("Assistant ({name})"),
-                );
-                append_section(&mut output, &mut index, &role, &[&prompt]);
-            }
-        }
-    }
-    // Python joins a trailing empty line; print adds the second newline.
-    output.pop();
-    output
+    let mut output = Vec::with_capacity(estimate + 256);
+    write_transcript(&mut output, uri, data)
+        .expect("writing to Vec<u8> cannot fail");
+    String::from_utf8(output).expect("write_transcript emits valid UTF-8")
 }
 pub fn list(
     groups: &[crate::providers::contract::SessionGroup],
@@ -886,5 +793,165 @@ mod tests {
         );
         assert!(fm_ok.contains("range: \"1-1\"\n"));
         assert!(fm_ok.contains("status: \"ok\"\n"));
+    }
+
+    fn sample_session_data(
+        messages: Vec<crate::session::Message>,
+    ) -> SessionData {
+        SessionData {
+            extra: serde_json::Map::new(),
+            id: "sess-123".into(),
+            title: "Sample".into(),
+            slug: serde_json::Value::Null,
+            directory: serde_json::Value::String("/workspace".into()),
+            version: serde_json::Value::Null,
+            time_created: 1_700_000_000,
+            time_updated: 1_700_000_100,
+            summary_files: serde_json::Value::Null,
+            metadata: None,
+            stats: crate::session::Stats::default(),
+            messages,
+        }
+    }
+
+    fn assert_transcript_parity(uri: &str, data: &SessionData) -> String {
+        let mut streamed = Vec::new();
+        write_transcript(&mut streamed, uri, data).unwrap();
+        let buffered = transcript(uri, data);
+        assert_eq!(buffered.as_bytes(), streamed.as_slice());
+        buffered
+    }
+
+    #[test]
+    fn transcript_matches_write_transcript_for_empty_session() {
+        let data = sample_session_data(Vec::new());
+        let output = assert_transcript_parity("codex://empty-1", &data);
+        assert_eq!(output, "# Session Dump\n\n- URI: `codex://empty-1`\n");
+    }
+
+    #[test]
+    fn transcript_matches_write_transcript_across_roles_subagents_and_controls()
+    {
+        use crate::session::{Message, TextPart, ToolPart};
+
+        let dev_msg = Message::new(
+            "m-dev".into(),
+            "developer",
+            1,
+            vec![Part::text("hidden developer prompt".into(), 1)],
+        );
+
+        let user_msg = Message::new(
+            "m-user".into(),
+            "user",
+            2,
+            vec![
+                Part::text("   \n\t  ".into(), 2),
+                Part::text("  hello\x1b[31m\u{202e}world  ".into(), 3),
+                Part::Reasoning(TextPart {
+                    text: "second part\r\n\tline".into(),
+                    time_created: 4,
+                }),
+            ],
+        );
+
+        let subagent_prompt_tool = ToolPart {
+            subagent_type: None,
+            tool: "subagent".into(),
+            call_id: "c1".into(),
+            title: "subagent".into(),
+            state: serde_json::json!({
+                "prompt": "  direct prompt\x07  "
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            time_created: 5,
+            nickname: Some("planner\x1b[0m".into()),
+            subagent_id: None,
+        };
+        let mut assistant_msg = Message::new(
+            "m-asst".into(),
+            "assistant",
+            5,
+            vec![
+                Part::text("assistant reply".into(), 5),
+                Part::Tool(Box::new(subagent_prompt_tool)),
+                Part::tool(
+                    "shell",
+                    "c2",
+                    serde_json::json!({"prompt": "ignored non-subagent"}),
+                    6,
+                ),
+            ],
+        );
+        assistant_msg.nickname = Some("coder".into());
+
+        // Tool message: text parts are skipped, but subagent tool calls are rendered
+        // using fallback order: arguments.message -> input pretty JSON -> string input.
+        let tool_subagent_msg = Message::new(
+            "m-tool".into(),
+            "tool",
+            7,
+            vec![
+                Part::text("tool text should be skipped".into(), 7),
+                Part::tool(
+                    "subagent",
+                    "c3",
+                    serde_json::json!({
+                        "prompt": "   ",
+                        "arguments": {"message": "  from arguments message  "}
+                    }),
+                    7,
+                ),
+                Part::tool(
+                    "subagent",
+                    "c4",
+                    serde_json::json!({
+                        "input": {"task": "inspect", "depth": 2}
+                    }),
+                    8,
+                ),
+                Part::tool(
+                    "subagent",
+                    "c5",
+                    serde_json::json!({
+                        "input": "  string fallback\u{2066}prompt  "
+                    }),
+                    9,
+                ),
+            ],
+        );
+
+        let data = sample_session_data(vec![
+            dev_msg,
+            user_msg,
+            assistant_msg,
+            tool_subagent_msg,
+        ]);
+
+        let output =
+            assert_transcript_parity("codex://sess-\x1b[31m123\u{202e}", &data);
+
+        assert!(!output.contains("hidden developer prompt"));
+        assert!(!output.contains("tool text should be skipped"));
+        assert!(!output.contains("ignored non-subagent"));
+        assert!(output.starts_with(
+            "# Session Dump\n\n- URI: `codex://sess- [31m123`\n\n"
+        ));
+        assert!(
+            output.contains(
+                "## 1. User\n\nhello[31mworld\n\nsecond part\n\tline\n"
+            )
+        );
+        assert!(
+            output.contains("## 2. Assistant (coder)\n\nassistant reply\n")
+        );
+        assert!(
+            output.contains("## 3. Assistant (planner [0m)\n\ndirect prompt\n")
+        );
+        assert!(output.contains("## 4. Assistant\n\nfrom arguments message\n"));
+        assert!(output.contains("## 5. Assistant\n\n{\n  \"task\": \"inspect\",\n  \"depth\": 2\n}\n"));
+        assert!(output.ends_with("## 6. Assistant\n\nstring fallbackprompt\n"));
     }
 }

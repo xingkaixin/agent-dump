@@ -12,7 +12,7 @@ const l = landing[locale];
 <section id="capabilities" class="sec panel">
   <div class="wrap">
     <div class="shead" data-reveal>
-      <h2 class="h2">{l.capabilities.heading}</h2>
+      <h2 id="capabilities-heading" class="h2">{l.capabilities.heading}</h2>
     </div>
     <div data-reveal>
       <CapabilityDemo
@@ -24,6 +24,7 @@ const l = landing[locale];
         motion={l.motion}
         pauseAriaLabel={l.capabilities.pauseLabel}
         playAriaLabel={l.capabilities.playLabel}
+        tablistLabelledBy="capabilities-heading"
       />
     </div>
   </div>

@@ -9,6 +9,7 @@ use crate::session::usage::SessionUsage;
 use crate::session::usage_cache::{
     UsageCache, UsageCacheEntry, fingerprint_from_signal,
 };
+use crate::storage::sqlite_cache::{self, OpenError};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -580,14 +581,14 @@ fn candidate_score(
 fn table_columns(
     connection: &Connection,
     table: &str,
-) -> crate::Result<Vec<(String, i64)>> {
-    Ok(connection
+) -> rusqlite::Result<Vec<(String, i64)>> {
+    connection
         .prepare(&format!("PRAGMA table_info({table})"))?
         .query_map([], |r| Ok((r.get(1)?, r.get(5)?)))?
-        .collect::<Result<_, _>>()?)
+        .collect()
 }
 
-fn schema_valid(connection: &Connection) -> crate::Result<bool> {
+fn schema_valid(connection: &Connection) -> rusqlite::Result<bool> {
     let state = table_columns(connection, "index_state")?;
     let state_ok = [
         "updated_signature",
@@ -796,13 +797,7 @@ impl Drop for BudgetPermit<'_> {
 
 impl SearchIndex {
     pub fn open() -> crate::Result<Self> {
-        let root = std::env::var_os("XDG_CACHE_HOME")
-            .filter(|s| !s.is_empty())
-            .map_or(
-                crate::providers::files::environment_root("HOME", ".cache")?,
-                std::path::PathBuf::from,
-            );
-        let path = root.join("agent-dump/search-index.db");
+        let path = sqlite_cache::cache_path("search-index.db")?;
         if crate::providers::registry::inside_source(&path)? {
             return Err(
                 "Search index must be outside the Provider source directory"
@@ -813,134 +808,90 @@ impl SearchIndex {
     }
 
     pub fn at(path: &Path) -> crate::Result<Self> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                crate::storage::source_io::Error::native(parent, &e)
-            })?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(
-                    parent,
-                    std::fs::Permissions::from_mode(0o700),
-                );
-            }
-        }
-        let mut connection = Connection::open(path)?;
-        connection.busy_timeout(std::time::Duration::from_secs(5))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(
-                path,
-                std::fs::Permissions::from_mode(0o600),
-            );
-        }
-        connection.execute_batch(
-            "PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16000;",
-        )?;
-        let version: i64 =
-            connection
-                .query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        let journal_mode: String =
-            connection
-                .query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
-        if version == SCHEMA_VERSION
-            && journal_mode.eq_ignore_ascii_case("wal")
-            && schema_valid(&connection)?
-        {
-            let current = now();
-            if last_cleanup_at(&connection)?
-                .is_none_or(|ts| current - ts >= DAY_SECONDS)
-            {
-                let transaction = connection.transaction_with_behavior(
-                    rusqlite::TransactionBehavior::Immediate,
+        let mut connection = sqlite_cache::open(
+            path,
+            sqlite_cache::Options {
+                busy_timeout: std::time::Duration::from_secs(5),
+                cache_size: -16_000,
+                empty_page_size: Some(16_384),
+                schema_version: SCHEMA_VERSION,
+            },
+            schema_valid,
+            |transaction| {
+                transaction.execute_batch(
+                    "DROP TABLE IF EXISTS sessions_fts; DROP TABLE IF EXISTS \
+                     sessions_fts_trigram; DROP TABLE IF EXISTS \
+                     session_content; DROP TABLE IF EXISTS session_facets; \
+                     DROP TABLE IF EXISTS index_state; DROP TABLE IF EXISTS \
+                     index_meta;",
                 )?;
-                if last_cleanup_at(&transaction)?
-                    .is_none_or(|ts| current - ts >= DAY_SECONDS)
-                {
-                    run_expiry_cleanup(&transaction, current)?;
+                transaction.execute_batch(concat!(
+                    "CREATE TABLE index_state (\n",
+                    "    fts_rowid INTEGER PRIMARY KEY AUTOINCREMENT,\n",
+                    "    agent TEXT NOT NULL, session_id TEXT NOT NULL,\n",
+                    "    source_path TEXT NOT NULL, updated_signature TEXT \
+                     NOT NULL,\n",
+                    "    content_hash BLOB NOT NULL, content_bytes INTEGER \
+                     NOT NULL,\n",
+                    "    indexed_at REAL NOT NULL,\n",
+                    "    last_seen_at REAL NOT NULL, session_updated_at REAL \
+                     NOT NULL,\n",
+                    "    session_created_at REAL NOT NULL,\n",
+                    "    UNIQUE (agent, session_id));\n",
+                    "CREATE INDEX index_state_last_seen_idx ON \
+                     index_state(last_seen_at);\n",
+                    "CREATE TABLE session_content (\n",
+                    "    fts_rowid INTEGER PRIMARY KEY,\n",
+                    "    title TEXT NOT NULL, content TEXT NOT NULL);\n",
+                    "CREATE TABLE session_facets (\n",
+                    "    fts_rowid INTEGER PRIMARY KEY,\n",
+                    "    has_error INTEGER NOT NULL,\n",
+                    "    has_subagent INTEGER NOT NULL,\n",
+                    "    files_json TEXT NOT NULL,\n",
+                    "    models_json TEXT NOT NULL);\n",
+                    "CREATE TABLE index_meta (\n",
+                    "    key TEXT PRIMARY KEY, value REAL NOT NULL);\n",
+                    "CREATE VIRTUAL TABLE sessions_fts USING fts5(\n",
+                    "    agent_name UNINDEXED, session_id UNINDEXED, title, \
+                     content,\n",
+                    "    content='', contentless_delete=1, detail=column,\n",
+                    "    tokenize='ascii');\n",
+                    "CREATE VIRTUAL TABLE sessions_fts_trigram USING fts5(\n",
+                    "    agent_name UNINDEXED, session_id UNINDEXED, title, \
+                     content,\n",
+                    "    content='', contentless_delete=1, detail=column,\n",
+                    "    tokenize='ascii');\n",
+                    "INSERT INTO sessions_fts(sessions_fts, rank) \
+                     VALUES('pgsz', 16384);\n",
+                    "INSERT INTO sessions_fts_trigram(sessions_fts_trigram, \
+                     rank) VALUES('pgsz', 16384);\n",
+                    "PRAGMA user_version = 7;",
+                ))
+            },
+        )
+        .map_err(|error| -> crate::Error {
+            match error {
+                OpenError::CreateParentDir { path, source } => {
+                    crate::storage::source_io::Error::native(&path, &source)
+                        .into()
                 }
-                transaction.commit()?;
+                OpenError::Sqlite(error) => error.into(),
             }
-            return Ok(Self { connection });
-        }
-        let page_count: i64 =
-            connection.query_row("PRAGMA page_count", [], |row| row.get(0))?;
-        if page_count == 0 {
-            connection.execute_batch("PRAGMA page_size = 16384;")?;
-        }
-        if !journal_mode.eq_ignore_ascii_case("wal") {
-            let _: String = connection.query_row(
-                "PRAGMA journal_mode = WAL",
-                [],
-                |row| row.get(0),
-            )?;
-        }
-        let transaction = connection.transaction_with_behavior(
-            rusqlite::TransactionBehavior::Immediate,
-        )?;
-        let version: i64 =
-            transaction
-                .query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        let valid = schema_valid(&transaction)?;
-        if version != SCHEMA_VERSION || !valid {
-            transaction.execute_batch(
-                "DROP TABLE IF EXISTS sessions_fts; DROP TABLE IF EXISTS \
-                 sessions_fts_trigram; DROP TABLE IF EXISTS session_content; \
-                 DROP TABLE IF EXISTS session_facets; DROP TABLE IF EXISTS \
-                 index_state; DROP TABLE IF EXISTS index_meta;",
-            )?;
-            transaction.execute_batch(concat!(
-                "CREATE TABLE index_state (\n",
-                "    fts_rowid INTEGER PRIMARY KEY AUTOINCREMENT,\n",
-                "    agent TEXT NOT NULL, session_id TEXT NOT NULL,\n",
-                "    source_path TEXT NOT NULL, updated_signature TEXT NOT \
-                 NULL,\n",
-                "    content_hash BLOB NOT NULL, content_bytes INTEGER NOT \
-                 NULL,\n",
-                "    indexed_at REAL NOT NULL,\n",
-                "    last_seen_at REAL NOT NULL, session_updated_at REAL NOT \
-                 NULL,\n",
-                "    session_created_at REAL NOT NULL,\n",
-                "    UNIQUE (agent, session_id));\n",
-                "CREATE INDEX index_state_last_seen_idx ON \
-                 index_state(last_seen_at);\n",
-                "CREATE TABLE session_content (\n",
-                "    fts_rowid INTEGER PRIMARY KEY,\n",
-                "    title TEXT NOT NULL, content TEXT NOT NULL);\n",
-                "CREATE TABLE session_facets (\n",
-                "    fts_rowid INTEGER PRIMARY KEY,\n",
-                "    has_error INTEGER NOT NULL,\n",
-                "    has_subagent INTEGER NOT NULL,\n",
-                "    files_json TEXT NOT NULL,\n",
-                "    models_json TEXT NOT NULL);\n",
-                "CREATE TABLE index_meta (\n",
-                "    key TEXT PRIMARY KEY, value REAL NOT NULL);\n",
-                "CREATE VIRTUAL TABLE sessions_fts USING fts5(\n",
-                "    agent_name UNINDEXED, session_id UNINDEXED, title, \
-                 content,\n",
-                "    content='', contentless_delete=1, detail=column,\n",
-                "    tokenize='ascii');\n",
-                "CREATE VIRTUAL TABLE sessions_fts_trigram USING fts5(\n",
-                "    agent_name UNINDEXED, session_id UNINDEXED, title, \
-                 content,\n",
-                "    content='', contentless_delete=1, detail=column,\n",
-                "    tokenize='ascii');\n",
-                "INSERT INTO sessions_fts(sessions_fts, rank) \
-                 VALUES('pgsz', 16384);\n",
-                "INSERT INTO sessions_fts_trigram(sessions_fts_trigram, rank) \
-                 VALUES('pgsz', 16384);\n",
-                "PRAGMA user_version = 7;",
-            ))?;
-        }
+        })?;
         let current = now();
-        if last_cleanup_at(&transaction)?
+        if last_cleanup_at(&connection)?
             .is_none_or(|ts| current - ts >= DAY_SECONDS)
         {
-            run_expiry_cleanup(&transaction, current)?;
+            let transaction = connection.transaction_with_behavior(
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            if last_cleanup_at(&transaction)?
+                .is_none_or(|ts| current - ts >= DAY_SECONDS)
+            {
+                run_expiry_cleanup(&transaction, current)?;
+            }
+            transaction.commit()?;
         }
-        transaction.commit()?;
         Ok(Self { connection })
     }
 

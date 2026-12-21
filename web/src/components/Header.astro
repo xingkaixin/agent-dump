@@ -76,10 +76,8 @@ const links = [
       <button
         type="button"
         data-sound-toggle
-        data-mute-label={t.soundMute}
-        data-unmute-label={t.soundUnmute}
-        aria-label={t.soundMute}
-        title={t.soundMute}
+        aria-label={t.soundLabel}
+        title={t.soundLabel}
         aria-pressed="true"
         class="ibtn"
       >
@@ -89,8 +87,9 @@ const links = [
       <button
         type="button"
         data-theme-toggle
-        aria-label={t.themeLabel}
-        title={t.themeLabel}
+        aria-label={t.darkThemeLabel}
+        title={t.darkThemeLabel}
+        aria-pressed="false"
         class="ibtn"
       >
         <Icon name="sun" class="theme-sun" />
@@ -137,11 +136,23 @@ const links = [
       } catch (e) {}
     });
   });
+  var isSoundOn = document.documentElement.getAttribute("data-sound") !== "off";
+  document.querySelectorAll("[data-sound-toggle]").forEach(function (button) {
+    button.setAttribute("aria-pressed", String(isSoundOn));
+  });
+  var syncThemeButtons = function () {
+    var isDark = document.documentElement.getAttribute("data-theme") === "dark";
+    document.querySelectorAll("[data-theme-toggle]").forEach(function (button) {
+      button.setAttribute("aria-pressed", String(isDark));
+    });
+  };
+  syncThemeButtons();
   document.querySelectorAll("[data-theme-toggle]").forEach(function (button) {
     button.addEventListener("click", function () {
       var root = document.documentElement;
       var next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
       root.setAttribute("data-theme", next);
+      syncThemeButtons();
       document
         .querySelectorAll('meta[name="theme-color"]')
         .forEach(function (meta) {
