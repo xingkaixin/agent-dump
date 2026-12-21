@@ -78,12 +78,26 @@ pub fn write(
     data: &Value,
     out: &mut impl Write,
 ) -> crate::Result<bool> {
+    write_with_failures(kind, scan, selection, &[], query, data, out)
+}
+
+pub fn write_with_failures(
+    kind: &str,
+    scan: &Scan,
+    selection: Option<&Selection>,
+    extra_failures: &[(String, String)],
+    query: Option<&Query>,
+    data: &Value,
+    out: &mut impl Write,
+) -> crate::Result<bool> {
     let mut failed_sessions: Vec<_> = selection
         .into_iter()
         .flat_map(|s| &s.failures)
+        .chain(extra_failures.iter())
         .map(|(provider, id)| json!({"provider": provider, "id": id}))
         .collect();
     failed_sessions.sort_by_key(Value::to_string);
+    failed_sessions.dedup();
     let success = !scan.groups.is_empty()
         || (scan.failed_providers.is_empty()
             && query.is_some_and(|q| q.providers.is_some()));

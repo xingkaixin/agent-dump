@@ -1,6 +1,8 @@
 pub(crate) mod assembly;
 pub mod cache;
 pub mod timestamp;
+pub mod usage;
+pub mod usage_cache;
 
 use crate::session::timestamp::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -50,6 +52,12 @@ pub struct Stats {
     pub message_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_tokens: Option<serde_json::Number>,
+    #[serde(skip)]
+    pub total_cache_read_tokens: u64,
+    #[serde(skip)]
+    pub total_cache_write_tokens: u64,
+    #[serde(skip)]
+    pub has_recorded_cost: bool,
 }
 
 impl Default for Stats {
@@ -61,6 +69,9 @@ impl Default for Stats {
             total_output_tokens: 0.into(),
             message_count: 0,
             total_tokens: None,
+            total_cache_read_tokens: 0,
+            total_cache_write_tokens: 0,
+            has_recorded_cost: false,
         }
     }
 }
@@ -77,6 +88,59 @@ impl Stats {
             output,
         );
         Ok(())
+    }
+
+    pub fn input_tokens(&self) -> u64 {
+        usage::number_to_u64(&self.total_input_tokens)
+    }
+
+    pub fn output_tokens(&self) -> u64 {
+        usage::number_to_u64(&self.total_output_tokens)
+    }
+
+    pub fn cache_read_tokens(&self) -> u64 {
+        if self.total_cache_read_tokens > 0 {
+            return self.total_cache_read_tokens;
+        }
+        self.extra
+            .get("total_cache_read_tokens")
+            .map_or(0, usage::value_to_u64)
+    }
+
+    pub fn cache_write_tokens(&self) -> u64 {
+        if self.total_cache_write_tokens > 0 {
+            return self.total_cache_write_tokens;
+        }
+        self.extra
+            .get("total_cache_create_tokens")
+            .or_else(|| self.extra.get("total_cache_write_tokens"))
+            .map_or(0, usage::value_to_u64)
+    }
+
+    pub fn resolved_total_tokens(&self) -> u64 {
+        let explicit =
+            self.total_tokens.as_ref().map_or(0, usage::number_to_u64);
+        if explicit > 0 {
+            explicit
+        } else {
+            self.input_tokens().saturating_add(self.output_tokens())
+        }
+    }
+
+    pub fn recorded_cost_usd(&self) -> Option<f64> {
+        let cost = self
+            .total_cost
+            .as_f64()
+            .filter(|value| value.is_finite() && *value >= 0.0)?;
+        if self.has_recorded_cost || cost > 0.0 {
+            Some(cost)
+        } else {
+            None
+        }
+    }
+
+    pub fn has_recorded_cost(&self) -> bool {
+        self.recorded_cost_usd().is_some()
     }
 }
 

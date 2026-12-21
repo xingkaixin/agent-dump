@@ -300,6 +300,8 @@ impl Provider for Droid {
             .fold(0, u64::saturating_add)
             .into(),
             total_output_tokens: usage("outputTokens").into(),
+            total_cache_read_tokens: usage("cacheReadTokens"),
+            total_cache_write_tokens: usage("cacheCreationTokens"),
             ..Stats::default()
         };
         Ok(session.payload(messages, stats))

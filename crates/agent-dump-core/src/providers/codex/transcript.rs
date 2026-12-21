@@ -1369,6 +1369,8 @@ pub fn read(
     let mut stats = Stats::default();
     stats.add_tokens(&totals.input.into(), &totals.output.into())?;
     if totals.cache_read > 0 {
+        stats.total_cache_read_tokens =
+            u64::try_from(totals.cache_read).unwrap_or(0);
         stats
             .extra
             .insert("total_cache_read_tokens".into(), totals.cache_read.into());

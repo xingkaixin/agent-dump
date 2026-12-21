@@ -954,6 +954,10 @@ fn stats(records: &[Value], fallback: i64, messages: &[Message]) -> Stats {
         total_input_tokens: tokens.input.into(),
         total_output_tokens: tokens.output.into(),
         total_tokens: Some(total.into()),
+        total_cache_read_tokens: u64::try_from(tokens.cache_read).unwrap_or(0),
+        total_cache_write_tokens: u64::try_from(tokens.cache_write)
+            .unwrap_or(0),
+        has_recorded_cost: cost.is_some(),
         ..Stats::default()
     };
     if let Some(cost) = cost {

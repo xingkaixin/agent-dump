@@ -315,6 +315,7 @@ fn mcp_conflict_error(args: &Args, zh: bool) -> Option<String> {
         (args.emit_prompt, "--emit-prompt"),
         (args.emit_bundle, "--emit-bundle"),
         (args.verify_manifest.is_some(), "--verify-manifest"),
+        (args.group_by.is_some(), "--group-by"),
         (args.no_metadata_summary, "--no-metadata-summary"),
     ] {
         if present {
@@ -445,6 +446,7 @@ fn stderr_error(args: &Args, mode: Mode, zh: bool) -> Option<String> {
             (args.emit_bundle, "--emit-bundle"),
             (args.dry_run, "--dry-run"),
             (args.verify_manifest.is_some(), "--verify-manifest"),
+            (args.group_by.is_some(), "--group-by"),
             (args.read_prompt && args.since.is_some(), "--since"),
             (args.read_prompt && args.until.is_some(), "--until"),
             (args.save.is_some(), "--save"),
@@ -606,6 +608,13 @@ fn stderr_error(args: &Args, mode: Mode, zh: bool) -> Option<String> {
         if args.output.is_some() && args.format.is_none() {
             return Some(i18n::t("MESSAGE_OUTPUT_REQUIRES_FORMAT", zh, &[]));
         }
+    }
+    if args.group_by.is_some() && mode != Mode::Stats {
+        return Some(i18n::t(
+            "GROUP_BY_MODE_ERROR",
+            zh,
+            &[("mode", mode_label(args, mode, zh))],
+        ));
     }
     export_option_error(args, mode, zh)
 }
@@ -958,6 +967,7 @@ fn dispatch(
             query.as_ref(),
             scope,
             mode == Mode::Reindex,
+            args.group_by.unwrap_or_default(),
             args.json,
             zh,
             out,
