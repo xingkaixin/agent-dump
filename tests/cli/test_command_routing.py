@@ -511,6 +511,36 @@ def test_export_friendly_help_presence_by_subcommand(
             "stderr",
             "--frontmatter requires markdown in --format (for example: --format markdown or --format json,markdown).",
         ),
+        (
+            ["export", URI, "--open"],
+            "en",
+            "stderr",
+            "--open requires html in --format (for example: --format html or --format json,html).",
+        ),
+        (
+            ["export", URI, "--open"],
+            "zh",
+            "stderr",
+            "--open 需要 --format 包含 html（例如：--format html 或 --format json,html）。",
+        ),
+        (
+            ["export", URI, "--format", "json", "--open"],
+            "en",
+            "stderr",
+            "--open requires html in --format (for example: --format html or --format json,html).",
+        ),
+        (
+            ["--list", "--open"],
+            "en",
+            "stderr",
+            "--open cannot be used with --list; supported modes are session export, --interactive, and --browse.",
+        ),
+        (
+            ["export", URI, "--format", "print", "--open"],
+            "en",
+            "stderr",
+            "--open cannot be used with print-only output; specify a file export format (for example: --format markdown).",
+        ),
     ],
 )
 def test_specific_conflict_diagnostics(

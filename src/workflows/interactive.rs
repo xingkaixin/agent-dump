@@ -23,6 +23,7 @@ pub struct Operation {
     pub output: Option<PathBuf>,
     pub metadata: bool,
     pub export: export::ExportOptions,
+    pub open: bool,
 }
 
 pub fn run(
@@ -267,6 +268,7 @@ struct Written {
     warnings: Vec<u8>,
     exported: usize,
     directories: Vec<String>,
+    first_html: Option<PathBuf>,
 }
 
 struct Batch<'a> {
@@ -446,6 +448,11 @@ impl Batch<'_> {
                 Ok(path) => {
                     written.exported += 1;
                     written.directories.push(path_text(path.parent().unwrap()));
+                    if format == OutputFormat::Html
+                        && written.first_html.is_none()
+                    {
+                        written.first_html = Some(path.clone());
+                    }
                     writeln!(
                         written.out,
                         "{}",
@@ -583,6 +590,7 @@ pub fn export(
     };
     let mut exported = 0;
     let mut paths = BTreeSet::new();
+    let mut first_html: Option<PathBuf> = None;
     let items: Vec<_> = picks.iter().copied().enumerate().collect();
     parallel::ordered(
         &items,
@@ -596,6 +604,9 @@ pub fn export(
             out.write_all(&written.out)?;
             exported += written.exported;
             paths.extend(written.directories);
+            if first_html.is_none() {
+                first_html = written.first_html;
+            }
             result
         },
     )?;
@@ -616,5 +627,19 @@ pub fn export(
             &[("count", exported.to_string()), ("path", path)]
         )
     )?;
+    if operation.open
+        && let Some(html_path) = first_html
+        && let Err(error) = crate::terminal::browser::open_file(&html_path)
+    {
+        writeln!(
+            warnings,
+            "{}",
+            terminal(
+                "OPEN_BROWSER_FAILED",
+                zh,
+                &[("path", path_text(&html_path)), ("error", error)]
+            )
+        )?;
+    }
     Ok(exported)
 }

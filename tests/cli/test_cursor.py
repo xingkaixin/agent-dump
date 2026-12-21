@@ -96,7 +96,7 @@ def test_cursor_rejects_unsupported_format_combinations(tmp_path, monkeypatch, f
     assert result.stdout.splitlines()[:4] == [
         "Diagnostic",
         "Summary: The current request uses an export capability Cursor does not support.",
-        f"Capability gap: Cursor supports only json, print; requested {','.join(rejected)}",
+        f"Capability gap: Cursor supports only json, html, print; requested {','.join(rejected)}",
         "Next steps:",
     ]
     assert f"  - Remove {', '.join(f'`{item}`' for item in rejected)} and use a supported format." in result.stdout

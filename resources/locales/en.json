@@ -64,7 +64,7 @@
   "CLI_URI_HELP": "Agent session URI to dump, or agents://<path>?q=<keyword>&providers=<names>&roles=<names>&file=<substr>&model=<substr>&has=<flags>&limit=<n> for scoped queries",
   "CLI_DAYS_HELP": "Lookback days (default: 7; collect defaults to today unless specified)",
   "CLI_OUTPUT_HELP": "Output base directory for JSON/raw exports (default: config export.output or ./sessions), prompt file/directory for --collect --emit-prompt, or bundle directory for --collect --emit-bundle",
-  "CLI_FORMAT_HELP": "Output format: json | markdown | raw | print (comma-separated, md alias supported)",
+  "CLI_FORMAT_HELP": "Output format: json | markdown | html | raw | print (comma-separated, md alias supported)",
   "CLI_HEAD_HELP": "Show lightweight session metadata for URI discovery without exporting or printing body",
   "CLI_SUMMARY_HELP": "Generate AI summary for URI JSON export (requires config and json format)",
   "CLI_LIST_HELP": "List all available sessions without exporting",
@@ -388,7 +388,7 @@
   "READ_PARTIAL": "Some source records could not be read; see stderr diagnostics.",
   "READ_NEXT": "Continue with --read --cursor {cursor}",
   "READ_END": "End of matching content in the selected view.",
-  "MESSAGE_EXPORT_FORMAT_ERROR": "Context exports support only --format json,markdown.",
+  "MESSAGE_EXPORT_FORMAT_ERROR": "Context exports support only --format json,markdown,html.",
   "MESSAGE_CONTEXT_EXPORTED": "✅ Exported context [{format}] to: {path}",
   "CLI_TIME_FIELD_HELP": "Time basis for --days and --since/--until in list/search/browse/interactive: updated (default) or created",
   "TIME_FIELD_MODE_ERROR": "--time-field cannot be used with {mode}; it requires list, search, browse, or interactive mode.",
@@ -496,5 +496,8 @@
   "EXPORT_OPTION_REQUIRES_EXPORT": "{options} can only be used with session export, --interactive, or --browse mode.",
   "EXPORT_OPTION_MODE_CONFLICT": "{options} cannot be used with {mode}; supported modes are session export, --interactive, and --browse.",
   "EXPORT_OPTION_REQUIRES_FILE_FORMAT": "{options} cannot be used with print-only output; specify a file export format (for example: --format markdown).",
-  "FRONTMATTER_REQUIRES_MARKDOWN": "--frontmatter requires markdown in --format (for example: --format markdown or --format json,markdown)."
+  "FRONTMATTER_REQUIRES_MARKDOWN": "--frontmatter requires markdown in --format (for example: --format markdown or --format json,markdown).",
+  "CLI_OPEN_HELP": "Open the exported HTML file in the default browser (requires --format html)",
+  "OPEN_REQUIRES_HTML": "--open requires html in --format (for example: --format html or --format json,html).",
+  "OPEN_BROWSER_FAILED": "⚠️ Could not open {path} in the default browser: {error}"
 }

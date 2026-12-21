@@ -797,7 +797,9 @@ pub fn run(
                     && operation.formats.iter().any(|format| {
                         !matches!(
                             format,
-                            OutputFormat::Json | OutputFormat::Markdown
+                            OutputFormat::Json
+                                | OutputFormat::Markdown
+                                | OutputFormat::Html
                         )
                     })
                 {
@@ -821,6 +823,7 @@ pub fn run(
                         formats: operation.formats.clone(),
                         output: operation.output.clone(),
                         export: operation.export,
+                        open: operation.open,
                     },
                     zh,
                     &mut result,

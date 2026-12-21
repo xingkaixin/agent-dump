@@ -274,6 +274,18 @@ fn markdown_with_stem(
     })
 }
 
+fn html_with_stem(
+    stem: &str,
+    html: &str,
+    output: &Path,
+    suffix: &str,
+) -> crate::Result<PathBuf> {
+    write_stem(output, stem, suffix, |file| {
+        file.write_all(html.as_bytes())?;
+        Ok(())
+    })
+}
+
 pub fn raw(
     session_id: &str,
     source: &Path,
@@ -362,8 +374,23 @@ impl Excerpt<'_> {
                     &format!("{suffix}.md"),
                 )
             }
+            OutputFormat::Html => {
+                let html = crate::output::html::render_excerpt(
+                    self.uri,
+                    self.provider,
+                    self.session,
+                    self.data,
+                    &crate::output::html::ExcerptMeta {
+                        locator: self.locator,
+                        range: self.range.clone(),
+                        incomplete: self.incomplete,
+                    },
+                );
+                html_with_stem(&stem, &html, output, &format!("{suffix}.html"))
+            }
             OutputFormat::Raw | OutputFormat::Print => {
-                Err("Context exports support only JSON and Markdown".into())
+                Err("Context exports support only JSON, Markdown, and HTML"
+                    .into())
             }
         }
     }
@@ -480,6 +507,18 @@ impl SessionExport<'_> {
                     })
                 }
             }
+            OutputFormat::Html => {
+                let html = crate::output::html::render_session(
+                    self.canonical_uri,
+                    self.provider_name,
+                    self.session,
+                    self.data.unwrap(),
+                );
+                write_stem_in(dir, &stem, ".html", |file| {
+                    file.write_all(html.as_bytes())?;
+                    Ok(())
+                })
+            }
             OutputFormat::Print => unreachable!(),
         }
     }
@@ -509,6 +548,7 @@ pub fn target(
     let suffix = match format {
         OutputFormat::Json => ".json",
         OutputFormat::Markdown => ".md",
+        OutputFormat::Html => ".html",
         OutputFormat::Raw => {
             if matches!(
                 raw,
