@@ -310,6 +310,7 @@ fn mcp_conflict_error(args: &Args, zh: bool) -> Option<String> {
         (args.output.is_some(), "--output"),
         (args.frontmatter, "--frontmatter"),
         (args.readable_names, "--readable-names"),
+        (args.no_redact, "--no-redact"),
         (args.save.is_some(), "--save"),
         (args.dry_run, "--dry-run"),
         (args.emit_prompt, "--emit-prompt"),
@@ -376,6 +377,7 @@ fn export_option_error(args: &Args, mode: Mode, zh: bool) -> Option<String> {
     let export_flags: Vec<_> = [
         (args.frontmatter, "--frontmatter"),
         (args.readable_names, "--readable-names"),
+        (args.no_redact, "--no-redact"),
     ]
     .into_iter()
     .filter_map(|(present, label)| present.then_some(label))
@@ -441,6 +443,7 @@ fn stderr_error(args: &Args, mode: Mode, zh: bool) -> Option<String> {
             (args.output.is_some(), "--output"),
             (args.frontmatter, "--frontmatter"),
             (args.readable_names, "--readable-names"),
+            (args.no_redact, "--no-redact"),
             (args.emit_prompt, "--emit-prompt"),
             (args.emit_bundle, "--emit-bundle"),
             (args.dry_run, "--dry-run"),
@@ -1047,6 +1050,7 @@ fn interactive(
         export: agent_dump_core::output::export::ExportOptions {
             frontmatter: args.frontmatter,
             readable_names: args.readable_names,
+            redact: !args.no_redact,
         },
     };
     if browse {
@@ -1122,6 +1126,7 @@ fn uri(
             export: agent_dump_core::output::export::ExportOptions {
                 frontmatter: args.frontmatter,
                 readable_names: args.readable_names,
+                redact: !args.no_redact,
             },
         },
         zh,
@@ -1161,4 +1166,73 @@ fn read_operation(
         })
     };
     Some(uri_workflow::ReadOperation::Page(request))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    fn parse_args(args: &[&str]) -> Args {
+        let raw: Vec<OsString> = args.iter().map(OsString::from).collect();
+        let normalized = crate::cli_args::normalize_arguments(raw);
+        crate::cli_args::parse(normalized, false).unwrap()
+    }
+
+    #[test]
+    fn no_redact_is_rejected_on_non_export_modes() {
+        let cases: &[&[&str]] = &[
+            &["agent-dump", "list", "--no-redact"],
+            &["agent-dump", "search", "token", "--no-redact"],
+            &["agent-dump", "head", "codex://abc", "--no-redact"],
+            &["agent-dump", "read", "codex://abc", "--no-redact"],
+            &["agent-dump", "mcp", "--no-redact"],
+            &["agent-dump", "stats", "--no-redact"],
+            &["agent-dump", "--no-redact"],
+        ];
+        for argv in cases {
+            let args = parse_args(argv);
+            let mode = mode(&args);
+            let err = stderr_error(&args, mode, false);
+            assert!(
+                err.as_deref()
+                    .is_some_and(|msg| msg.contains("--no-redact")),
+                "expected conflict diagnostic for {argv:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_redact_is_accepted_on_export_uri_interactive_and_browse_modes() {
+        let cases: &[&[&str]] = &[
+            &["agent-dump", "export", "codex://abc", "--no-redact"],
+            &[
+                "agent-dump",
+                "codex://abc",
+                "--format",
+                "print",
+                "--no-redact",
+            ],
+            &["agent-dump", "--interactive", "--no-redact"],
+            &["agent-dump", "browse", "--no-redact"],
+        ];
+        for argv in cases {
+            let args = parse_args(argv);
+            let mode = mode(&args);
+            assert_eq!(
+                stderr_error(&args, mode, false),
+                None,
+                "expected --no-redact to be allowed for {argv:?}"
+            );
+            let formats = output_formats::parse(
+                args.format.as_deref().unwrap_or("print"),
+            )
+            .unwrap();
+            assert_eq!(
+                export_format_option_error(&args, &formats, false),
+                None,
+                "expected --no-redact to be allowed with format for {argv:?}"
+            );
+        }
+    }
 }

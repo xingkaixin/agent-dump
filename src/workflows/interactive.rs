@@ -266,6 +266,7 @@ struct Written {
     out: Vec<u8>,
     warnings: Vec<u8>,
     exported: usize,
+    redacted_secrets: usize,
     directories: Vec<String>,
 }
 
@@ -443,30 +444,40 @@ impl Batch<'_> {
                 }
             };
             match export_result {
-                Ok(path) => {
+                Ok(result) => {
                     written.exported += 1;
-                    written.directories.push(path_text(path.parent().unwrap()));
-                    writeln!(
-                        written.out,
-                        "{}",
+                    written.redacted_secrets += result.redacted_secrets;
+                    written
+                        .directories
+                        .push(path_text(result.path.parent().unwrap()));
+                    let title: String =
+                        session.title.chars().take(50).collect();
+                    let filename = path_text(std::path::Path::new(
+                        result.path.file_name().unwrap(),
+                    ));
+                    let line = if result.redacted_secrets > 0 {
+                        terminal(
+                            "EXPORT_SUCCESS_FORMAT_REDACTED",
+                            zh,
+                            &[
+                                ("title", title),
+                                ("format", format.name().into()),
+                                ("filename", filename),
+                                ("count", result.redacted_secrets.to_string()),
+                            ],
+                        )
+                    } else {
                         terminal(
                             "EXPORT_SUCCESS_FORMAT",
                             zh,
                             &[
-                                (
-                                    "title",
-                                    session.title.chars().take(50).collect()
-                                ),
+                                ("title", title),
                                 ("format", format.name().into()),
-                                (
-                                    "filename",
-                                    path_text(std::path::Path::new(
-                                        path.file_name().unwrap()
-                                    ))
-                                )
-                            ]
+                                ("filename", filename),
+                            ],
                         )
-                    )?;
+                    };
+                    writeln!(written.out, "{line}")?;
                 }
                 Err(error) => write!(
                     written.out,
@@ -582,6 +593,7 @@ pub fn export(
         zh,
     };
     let mut exported = 0;
+    let mut redacted_secrets = 0;
     let mut paths = BTreeSet::new();
     let items: Vec<_> = picks.iter().copied().enumerate().collect();
     parallel::ordered(
@@ -595,6 +607,7 @@ pub fn export(
             warnings.write_all(&written.warnings)?;
             out.write_all(&written.out)?;
             exported += written.exported;
+            redacted_secrets += written.redacted_secrets;
             paths.extend(written.directories);
             result
         },
@@ -607,14 +620,23 @@ pub fn export(
     } else {
         paths.into_iter().collect::<Vec<_>>().join(", ")
     };
-    writeln!(
-        out,
-        "{}",
+    let summary = if redacted_secrets > 0 {
+        terminal(
+            "EXPORT_SUMMARY_REDACTED",
+            zh,
+            &[
+                ("count", exported.to_string()),
+                ("path", path),
+                ("redacted", redacted_secrets.to_string()),
+            ],
+        )
+    } else {
         terminal(
             "EXPORT_SUMMARY",
             zh,
-            &[("count", exported.to_string()), ("path", path)]
+            &[("count", exported.to_string()), ("path", path)],
         )
-    )?;
+    };
+    writeln!(out, "{summary}")?;
     Ok(exported)
 }

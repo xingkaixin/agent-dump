@@ -106,6 +106,8 @@ pub struct Args {
     pub frontmatter: bool,
     #[arg(long)]
     pub readable_names: bool,
+    #[arg(long)]
+    pub no_redact: bool,
     #[arg(long, value_parser = ["en", "zh"])]
     pub lang: Option<String>,
 }
@@ -194,6 +196,7 @@ const SUBCOMMAND_HELP: &[SubcommandHelp] = &[
             ("--output <DIR>", "CLI_OUTPUT_HELP"),
             ("--frontmatter", "CLI_FRONTMATTER_HELP"),
             ("--readable-names", "CLI_READABLE_NAMES_HELP"),
+            ("--no-redact", "CLI_NO_REDACT_HELP"),
             ("--no-metadata-summary", "CLI_NO_METADATA_SUMMARY_HELP"),
         ],
         notes_key: "CLI_SUBCMD_BROWSE_NOTES",
@@ -211,6 +214,7 @@ const SUBCOMMAND_HELP: &[SubcommandHelp] = &[
             ("--output <DIR>", "CLI_OUTPUT_HELP"),
             ("--frontmatter", "CLI_FRONTMATTER_HELP"),
             ("--readable-names", "CLI_READABLE_NAMES_HELP"),
+            ("--no-redact", "CLI_NO_REDACT_HELP"),
             ("--summary", "CLI_SUMMARY_HELP"),
             ("--message <LOCATOR>", "CLI_MESSAGE_HELP"),
             ("--before <N>", "CLI_BEFORE_HELP"),
@@ -537,6 +541,7 @@ pub fn command(zh: bool) -> clap::Command {
         ("format", "FORMAT"),
         ("frontmatter", "FRONTMATTER"),
         ("readable_names", "READABLE_NAMES"),
+        ("no_redact", "NO_REDACT"),
         ("head", "HEAD"),
         ("summary", "SUMMARY"),
         ("collect", "COLLECT"),

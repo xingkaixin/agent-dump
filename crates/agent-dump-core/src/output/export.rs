@@ -59,10 +59,37 @@ fn filename(id: &str) -> crate::Result<String> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExportOptions {
     pub frontmatter: bool,
     pub readable_names: bool,
+    pub redact: bool,
+}
+
+impl Default for ExportOptions {
+    fn default() -> Self {
+        Self {
+            frontmatter: false,
+            readable_names: false,
+            redact: true,
+        }
+    }
+}
+
+impl ExportOptions {
+    pub const fn unredacted() -> Self {
+        Self {
+            frontmatter: false,
+            readable_names: false,
+            redact: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportedFile {
+    pub path: PathBuf,
+    pub redacted_secrets: usize,
 }
 
 const MAX_READABLE_SLUG_LEN: usize = 48;
@@ -304,31 +331,63 @@ pub struct Excerpt<'a> {
     pub options: ExportOptions,
 }
 
+fn write_redacted_jsonl(
+    bytes: &[u8],
+    writer: &mut impl Write,
+) -> crate::Result<usize> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut total = 0usize;
+    for chunk in text.split_inclusive('\n') {
+        let (body, ending) = chunk.strip_suffix("\r\n").map_or_else(
+            || {
+                chunk
+                    .strip_suffix('\n')
+                    .map_or((chunk, ""), |line| (line, "\n"))
+            },
+            |line| (line, "\r\n"),
+        );
+        let (redacted, count) = crate::output::redact::redact_jsonl_line(body);
+        total += count;
+        writer.write_all(redacted.as_bytes())?;
+        writer.write_all(ending.as_bytes())?;
+    }
+    Ok(total)
+}
+
 impl Excerpt<'_> {
     pub fn write(
         &self,
         format: crate::output::formats::OutputFormat,
         output: &Path,
-    ) -> crate::Result<PathBuf> {
+    ) -> crate::Result<ExportedFile> {
         use crate::output::formats::OutputFormat;
         let stem = session_stem(self.session, self.options.readable_names)?;
         let suffix =
             format!(".messages-{}-{}", self.range.start + 1, self.range.end);
         match format {
             OutputFormat::Json => {
-                let document = crate::output::render::context_json(
+                let mut document = crate::output::render::context_json(
                     self.uri,
                     self.locator,
                     self.data,
                     self.range.clone(),
                     self.incomplete,
                 );
-                json_with_stem(
+                let redacted_secrets = if self.options.redact {
+                    crate::output::redact::redact_json_value(&mut document)
+                } else {
+                    0
+                };
+                let path = json_with_stem(
                     &stem,
                     &document,
                     output,
                     &format!("{suffix}.json"),
-                )
+                )?;
+                Ok(ExportedFile {
+                    path,
+                    redacted_secrets,
+                })
             }
             OutputFormat::Markdown => {
                 let body = crate::output::render::excerpt(
@@ -355,12 +414,21 @@ impl Excerpt<'_> {
                 } else {
                     body
                 };
-                markdown_with_stem(
+                let (text, redacted_secrets) = if self.options.redact {
+                    crate::output::redact::redact_text(&text)
+                } else {
+                    (text, 0)
+                };
+                let path = markdown_with_stem(
                     &stem,
                     &text,
                     output,
                     &format!("{suffix}.md"),
-                )
+                )?;
+                Ok(ExportedFile {
+                    path,
+                    redacted_secrets,
+                })
             }
             OutputFormat::Raw | OutputFormat::Print => {
                 Err("Context exports support only JSON and Markdown".into())
@@ -385,7 +453,7 @@ impl SessionExport<'_> {
         format: crate::output::formats::OutputFormat,
         output: &Path,
         summary: Option<&str>,
-    ) -> crate::Result<PathBuf> {
+    ) -> crate::Result<ExportedFile> {
         let dir = OutputDir::prepare(output)?;
         self.write_to(&dir, format, summary)
     }
@@ -395,55 +463,147 @@ impl SessionExport<'_> {
         dir: &OutputDir,
         format: crate::output::formats::OutputFormat,
         summary: Option<&str>,
-    ) -> crate::Result<PathBuf> {
+    ) -> crate::Result<ExportedFile> {
         use crate::output::formats::OutputFormat;
         use crate::providers::contract::RawExport;
         let stem = session_stem(self.session, self.options.readable_names)?;
         match format {
             OutputFormat::Raw => match self.raw.as_ref().unwrap() {
                 RawExport::File(source) => {
-                    write_stem_in(dir, &stem, ".raw.jsonl", |file| {
-                        if !crate::storage::zstd::compressed(source) {
-                            io::copy(&mut fs::File::open(source)?, file)?;
-                            return Ok(());
-                        }
-                        let (frames, _) =
-                            crate::storage::zstd::frames(&fs::read(source)?)
+                    let mut redacted_secrets = 0usize;
+                    let path =
+                        write_stem_in(dir, &stem, ".raw.jsonl", |file| {
+                            if !self.options.redact {
+                                if !crate::storage::zstd::compressed(source) {
+                                    io::copy(
+                                        &mut fs::File::open(source)?,
+                                        file,
+                                    )?;
+                                    return Ok(());
+                                }
+                                let (frames, _) = crate::storage::zstd::frames(
+                                    &fs::read(source)?,
+                                )
                                 .map_err(|error| {
                                     format!("{}: {error}", source.display())
                                 })?;
-                        for frame in frames {
-                            file.write_all(&frame)?;
-                        }
-                        Ok(())
+                                for frame in frames {
+                                    file.write_all(&frame)?;
+                                }
+                                return Ok(());
+                            }
+                            let bytes =
+                                if crate::storage::zstd::compressed(source) {
+                                    let (frames, _) =
+                                        crate::storage::zstd::frames(
+                                            &fs::read(source)?,
+                                        )
+                                        .map_err(|error| {
+                                            format!(
+                                                "{}: {error}",
+                                                source.display()
+                                            )
+                                        })?;
+                                    let mut combined = Vec::new();
+                                    for frame in frames {
+                                        combined.extend_from_slice(&frame);
+                                    }
+                                    combined
+                                } else {
+                                    fs::read(source)?
+                                };
+                            let mut writer =
+                                io::BufWriter::with_capacity(64 * 1024, file);
+                            redacted_secrets =
+                                write_redacted_jsonl(&bytes, &mut writer)?;
+                            writer.flush()?;
+                            Ok(())
+                        })?;
+                    Ok(ExportedFile {
+                        path,
+                        redacted_secrets,
                     })
                 }
                 RawExport::Session => {
-                    write_stem_in(dir, &stem, ".raw.json", |file| {
-                        let mut writer =
-                            io::BufWriter::with_capacity(64 * 1024, file);
-                        serde::Serialize::serialize(
+                    let mut redacted_secrets = 0usize;
+                    let path =
+                        write_stem_in(dir, &stem, ".raw.json", |file| {
+                            let mut writer =
+                                io::BufWriter::with_capacity(64 * 1024, file);
+                            if self.options.redact {
+                                let mut value =
+                                    serde_json::to_value(self.data.unwrap())?;
+                                redacted_secrets =
+                                    crate::output::redact::redact_json_value(
+                                        &mut value,
+                                    );
+                                serde::Serialize::serialize(
+                                    &value,
+                                    &mut serde_json::Serializer::with_formatter(
+                                        &mut writer,
+                                        crate::compat::json::Formatter::default(
+                                        ),
+                                    ),
+                                )?;
+                            } else {
+                                serde::Serialize::serialize(
+                                    self.data.unwrap(),
+                                    &mut serde_json::Serializer::with_formatter(
+                                        &mut writer,
+                                        crate::compat::json::Formatter::default(
+                                        ),
+                                    ),
+                                )?;
+                            }
+                            writer.flush()?;
+                            Ok(())
+                        })?;
+                    Ok(ExportedFile {
+                        path,
+                        redacted_secrets,
+                    })
+                }
+            },
+            OutputFormat::Json => {
+                let mut redacted_secrets = 0usize;
+                let path = write_stem_in(dir, &stem, ".json", |file| {
+                    let mut writer =
+                        io::BufWriter::with_capacity(64 * 1024, file);
+                    if self.options.redact {
+                        let mut buffer = Vec::new();
+                        self.provider.write_json_payload(
                             self.data.unwrap(),
+                            summary,
+                            &mut buffer,
+                        )?;
+                        let mut value: serde_json::Value =
+                            serde_json::from_slice(&buffer)?;
+                        redacted_secrets =
+                            crate::output::redact::redact_json_value(
+                                &mut value,
+                            );
+                        serde::Serialize::serialize(
+                            &value,
                             &mut serde_json::Serializer::with_formatter(
                                 &mut writer,
                                 crate::compat::json::Formatter::default(),
                             ),
                         )?;
-                        writer.flush()?;
-                        Ok(())
-                    })
-                }
-            },
-            OutputFormat::Json => write_stem_in(dir, &stem, ".json", |file| {
-                let mut writer = io::BufWriter::with_capacity(64 * 1024, file);
-                self.provider.write_json_payload(
-                    self.data.unwrap(),
-                    summary,
-                    &mut writer,
-                )?;
-                writer.flush()?;
-                Ok(())
-            }),
+                    } else {
+                        self.provider.write_json_payload(
+                            self.data.unwrap(),
+                            summary,
+                            &mut writer,
+                        )?;
+                    }
+                    writer.flush()?;
+                    Ok(())
+                })?;
+                Ok(ExportedFile {
+                    path,
+                    redacted_secrets,
+                })
+            }
             OutputFormat::Markdown => {
                 let header = self.options.frontmatter.then(|| {
                     crate::output::render::frontmatter(
@@ -453,18 +613,44 @@ impl SessionExport<'_> {
                         None,
                     )
                 });
-                if cfg!(windows) {
+                if self.options.redact {
                     let mut text = header.unwrap_or_default();
                     text.push_str(&crate::output::render::transcript(
                         self.uri,
                         self.data.unwrap(),
                     ));
-                    write_stem_in(dir, &stem, ".md", |file| {
+                    let (redacted, redacted_secrets) =
+                        crate::output::redact::redact_text(&text);
+                    let path = write_stem_in(dir, &stem, ".md", |file| {
+                        if cfg!(windows) {
+                            file.write_all(
+                                redacted.replace('\n', "\r\n").as_bytes(),
+                            )?;
+                        } else {
+                            file.write_all(redacted.as_bytes())?;
+                        }
+                        Ok(())
+                    })?;
+                    Ok(ExportedFile {
+                        path,
+                        redacted_secrets,
+                    })
+                } else if cfg!(windows) {
+                    let mut text = header.unwrap_or_default();
+                    text.push_str(&crate::output::render::transcript(
+                        self.uri,
+                        self.data.unwrap(),
+                    ));
+                    let path = write_stem_in(dir, &stem, ".md", |file| {
                         file.write_all(text.replace('\n', "\r\n").as_bytes())?;
                         Ok(())
+                    })?;
+                    Ok(ExportedFile {
+                        path,
+                        redacted_secrets: 0,
                     })
                 } else {
-                    write_stem_in(dir, &stem, ".md", |file| {
+                    let path = write_stem_in(dir, &stem, ".md", |file| {
                         let mut writer =
                             io::BufWriter::with_capacity(64 * 1024, file);
                         if let Some(frontmatter) = &header {
@@ -477,6 +663,10 @@ impl SessionExport<'_> {
                         )?;
                         writer.flush()?;
                         Ok(())
+                    })?;
+                    Ok(ExportedFile {
+                        path,
+                        redacted_secrets: 0,
                     })
                 }
             }
@@ -620,5 +810,215 @@ mod tests {
 
         let control = make_session("bad\x07id", "Control");
         assert!(readable_stem(&control).is_err());
+    }
+
+    struct DummyProvider;
+
+    impl crate::providers::contract::Provider for DummyProvider {
+        fn discover(
+            &mut self,
+            _: crate::providers::contract::Window,
+            _: &mut crate::providers::contract::DiagnosticSink<'_>,
+        ) -> crate::Result<crate::providers::contract::Discovery> {
+            unimplemented!()
+        }
+
+        fn find(
+            &mut self,
+            _: &str,
+            _: &mut crate::providers::contract::DiagnosticSink<'_>,
+        ) -> crate::Result<crate::providers::contract::Lookup> {
+            unimplemented!()
+        }
+
+        fn read(
+            &self,
+            _: &Session,
+            _: bool,
+            _: &mut crate::providers::contract::DiagnosticSink<'_>,
+        ) -> crate::Result<crate::session::SessionData> {
+            unimplemented!()
+        }
+
+        fn source_root(&self) -> &Path {
+            Path::new("")
+        }
+
+        fn select_source(&mut self) -> crate::Result<Option<&Path>> {
+            Ok(None)
+        }
+
+        fn search_roots(
+            &self,
+        ) -> crate::Result<crate::providers::contract::SearchRoots> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn assert_all_redacted(text: &str, secrets: &[&str]) {
+        for tag in [
+            "[REDACTED:aws-access-key]",
+            "[REDACTED:github-token]",
+            "[REDACTED:openai-api-key]",
+            "[REDACTED:anthropic-api-key]",
+            "[REDACTED:pem-private-key]",
+        ] {
+            assert!(text.contains(tag), "missing {tag} in:\n{text}");
+        }
+        for secret in secrets {
+            assert!(!text.contains(secret), "leaked secret in:\n{text}");
+        }
+    }
+
+    #[test]
+    fn export_redacts_secrets_by_default_and_preserves_valid_json_and_jsonl() {
+        use crate::output::formats::OutputFormat;
+        use crate::providers::contract::RawExport;
+        use crate::session::{Message, Part, Stats};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        let out_dir = tmp.path().join("out");
+        fs::create_dir_all(&src_dir).unwrap();
+        let raw_source = src_dir.join("sess-secrets.jsonl");
+
+        let aws = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
+        let gh =
+            format!("{}_{}", "ghp", "1234567890abcdef1234567890abcdef1234");
+        let openai = format!(
+            "{}-{}",
+            "sk-proj", "abcdefghijklmnopqrstuvwxyz0123456789ABCDEF"
+        );
+        let anthropic = format!(
+            "{}-{}",
+            "sk-ant-api03", "abcdefghijklmnopqrstuvwxyz0123456789ABCDEF"
+        );
+        let pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn\n-----END RSA PRIVATE KEY-----";
+        let secrets = [
+            aws.as_str(),
+            gh.as_str(),
+            openai.as_str(),
+            anthropic.as_str(),
+            "BEGIN RSA PRIVATE KEY",
+        ];
+
+        let raw_line1 = serde_json::json!({
+            "role": "user",
+            "text": format!("keys: \"{aws}\" {gh} {openai} {anthropic}")
+        });
+        let raw_line2 = serde_json::json!({
+            "role": "assistant",
+            "pem": pem
+        });
+        let raw_original = format!(
+            "{}\n{}\n",
+            serde_json::to_string(&raw_line1).unwrap(),
+            serde_json::to_string(&raw_line2).unwrap()
+        );
+        fs::write(&raw_source, &raw_original).unwrap();
+
+        let ts = "2026-01-15T12:00:00Z".parse::<Timestamp>().unwrap();
+        let session = Session::new(
+            "sess-secrets".into(),
+            "Secret export test".into(),
+            raw_source.clone(),
+            ts,
+            ts,
+        );
+        let data = session.payload(
+            vec![
+                Message::new(
+                    "m1".into(),
+                    "user",
+                    1,
+                    vec![Part::text(
+                        format!("keys: \"{aws}\" {gh} {openai} {anthropic}"),
+                        1,
+                    )],
+                ),
+                Message::new(
+                    "m2".into(),
+                    "assistant",
+                    2,
+                    vec![Part::text(pem.into(), 2)],
+                ),
+            ],
+            Stats {
+                message_count: 2,
+                ..Stats::default()
+            },
+        );
+
+        let provider = DummyProvider;
+        let raw_file = Ok(RawExport::File(raw_source.clone()));
+        let export = SessionExport {
+            provider: &provider,
+            provider_name: "codex",
+            canonical_uri: "codex://sess-secrets",
+            session: &session,
+            uri: "codex://sess-secrets",
+            data: Some(&data),
+            raw: &raw_file,
+            options: ExportOptions::default(),
+        };
+
+        let md = export
+            .write(OutputFormat::Markdown, &out_dir, None)
+            .unwrap();
+        assert_eq!(md.redacted_secrets, 5);
+        assert_all_redacted(&fs::read_to_string(&md.path).unwrap(), &secrets);
+
+        let json_res =
+            export.write(OutputFormat::Json, &out_dir, None).unwrap();
+        assert_eq!(json_res.redacted_secrets, 5);
+        let json_text = fs::read_to_string(&json_res.path).unwrap();
+        let _: serde_json::Value = serde_json::from_str(&json_text).unwrap();
+        assert_all_redacted(&json_text, &secrets);
+
+        let raw_res = export.write(OutputFormat::Raw, &out_dir, None).unwrap();
+        assert_eq!(raw_res.redacted_secrets, 5);
+        let raw_text = fs::read_to_string(&raw_res.path).unwrap();
+        assert_eq!(raw_text.lines().count(), 2);
+        for line in raw_text.lines() {
+            let _: serde_json::Value = serde_json::from_str(line).unwrap();
+        }
+        assert_all_redacted(&raw_text, &secrets);
+        assert_eq!(fs::read_to_string(&raw_source).unwrap(), raw_original);
+
+        let excerpt = Excerpt {
+            uri: "codex://sess-secrets",
+            provider: "codex",
+            session: &session,
+            locator: "msg-1",
+            data: &data,
+            range: 0..2,
+            incomplete: false,
+            options: ExportOptions::default(),
+        };
+        let ex_json = excerpt.write(OutputFormat::Json, &out_dir).unwrap();
+        assert_eq!(ex_json.redacted_secrets, 5);
+        let _: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&ex_json.path).unwrap())
+                .unwrap();
+        let ex_md = excerpt.write(OutputFormat::Markdown, &out_dir).unwrap();
+        assert_eq!(ex_md.redacted_secrets, 5);
+        assert_all_redacted(
+            &fs::read_to_string(&ex_md.path).unwrap(),
+            &secrets,
+        );
+
+        let unredacted_dir = tmp.path().join("unredacted");
+        let unredacted_export = SessionExport {
+            options: ExportOptions::unredacted(),
+            ..export
+        };
+        let md_plain = unredacted_export
+            .write(OutputFormat::Markdown, &unredacted_dir, None)
+            .unwrap();
+        assert_eq!(md_plain.redacted_secrets, 0);
+        let md_plain_text = fs::read_to_string(&md_plain.path).unwrap();
+        for secret in secrets {
+            assert!(md_plain_text.contains(secret));
+        }
     }
 }

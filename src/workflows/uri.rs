@@ -638,10 +638,14 @@ fn print_excerpt(
 ) -> crate::Result<bool> {
     let uri = &operation.uri;
     if operation.json {
-        serde_json::to_writer(
-            &mut *out,
-            &render::context_json(uri, locator, data, range, incomplete),
-        )?;
+        let mut document =
+            render::context_json(uri, locator, data, range, incomplete);
+        if operation.export.redact {
+            let _ = agent_dump_core::output::redact::redact_json_value(
+                &mut document,
+            );
+        }
+        serde_json::to_writer(&mut *out, &document)?;
         writeln!(out)?;
     } else {
         writeln!(
@@ -657,7 +661,14 @@ fn print_excerpt(
                 ]
             )
         )?;
-        writeln!(out, "{}", render::context(uri, data, range))?;
+        let context = render::context(uri, data, range);
+        if operation.export.redact {
+            let (redacted, _) =
+                agent_dump_core::output::redact::redact_text(&context);
+            writeln!(out, "{redacted}")?;
+        } else {
+            writeln!(out, "{context}")?;
+        }
     }
     Ok(true)
 }
@@ -670,16 +681,28 @@ fn export_excerpt(
     out: &mut impl Write,
 ) -> crate::Result<bool> {
     for format in formats {
-        let path = excerpt.write(*format, output)?;
-        writeln!(
-            out,
-            "{}",
+        let exported = excerpt.write(*format, output)?;
+        let message = if exported.redacted_secrets > 0 {
+            terminal(
+                "MESSAGE_CONTEXT_EXPORTED_REDACTED",
+                zh,
+                &[
+                    ("format", format.name().into()),
+                    ("path", path_text(&exported.path)),
+                    ("count", exported.redacted_secrets.to_string()),
+                ],
+            )
+        } else {
             terminal(
                 "MESSAGE_CONTEXT_EXPORTED",
                 zh,
-                &[("format", format.name().into()), ("path", path_text(&path))]
+                &[
+                    ("format", format.name().into()),
+                    ("path", path_text(&exported.path)),
+                ],
             )
-        )?;
+        };
+        writeln!(out, "{message}")?;
     }
     Ok(true)
 }
@@ -735,8 +758,17 @@ fn export(
     if operation.formats.contains(&OutputFormat::Print) {
         match prepared.as_ref().unwrap() {
             Ok(data) => {
-                render::write_transcript(out, uri, data)?;
-                out.write_all(b"\n")?;
+                if operation.export.redact {
+                    let transcript = render::transcript(uri, data);
+                    let (redacted, _) =
+                        agent_dump_core::output::redact::redact_text(
+                            &transcript,
+                        );
+                    writeln!(out, "{redacted}")?;
+                } else {
+                    render::write_transcript(out, uri, data)?;
+                    out.write_all(b"\n")?;
+                }
                 success = true;
             }
             Err(error) => write!(out, "{}", read_failed(error.as_ref()))?,
@@ -776,8 +808,15 @@ fn export(
             continue;
         }
         match target.write(*format, &output, summary.as_deref()) {
-            Ok(path) => {
-                exported(*format, &path, summary.is_some(), zh, out)?;
+            Ok(result) => {
+                exported(
+                    *format,
+                    &result.path,
+                    result.redacted_secrets,
+                    summary.is_some(),
+                    zh,
+                    out,
+                )?;
                 success = true;
             }
             Err(error) => write!(out, "{}", read_failed(error.as_ref()))?,
@@ -789,6 +828,7 @@ fn export(
 fn exported(
     format: OutputFormat,
     path: &Path,
+    redacted_secrets: usize,
     summary: bool,
     zh: bool,
     out: &mut impl Write,
@@ -802,15 +842,24 @@ fn exported(
         )?;
     }
     let format = format.name();
-    writeln!(
-        out,
-        "{}",
-        if zh {
-            format!("✅ 已导出 [{format}] 到: {path}")
-        } else {
-            format!("✅ Exported session [{format}] to: {path}")
-        }
-    )?;
+    let message = if redacted_secrets > 0 {
+        terminal(
+            "URI_EXPORT_SAVED_REDACTED",
+            zh,
+            &[
+                ("format", format.into()),
+                ("path", path),
+                ("count", redacted_secrets.to_string()),
+            ],
+        )
+    } else {
+        terminal(
+            "URI_EXPORT_SAVED",
+            zh,
+            &[("format", format.into()), ("path", path)],
+        )
+    };
+    writeln!(out, "{message}")?;
     Ok(())
 }
 
@@ -1140,6 +1189,113 @@ mod tests {
             &mut warnings,
         )?;
         Ok((outcome, out, warnings))
+    }
+
+    #[test]
+    fn print_and_excerpt_redact_by_default_and_respect_no_redact() {
+        let dir = TestDir::new();
+        let secret = format!(
+            "{}-{}",
+            "sk-proj", "abcdefghijklmnopqrstuvwxyz0123456789ABCDEF"
+        );
+        let bearer = "Authorization: Bearer tok_9f8e7d6c5b4a3210fedcba";
+        let session_path = dir.path().join("s-secret");
+        std::fs::write(&session_path, format!("key {secret}\n{bearer}\n"))
+            .unwrap();
+
+        let state = MockState::new(dir.path().to_path_buf());
+        let rev_calls = Arc::new(AtomicUsize::new(0));
+
+        // Print mode redacts by default
+        let mut op = UriOperation {
+            uri: "test://s-secret".into(),
+            head: false,
+            summary: false,
+            message: None,
+            before: 3,
+            after: 3,
+            json: false,
+            read: None,
+            formats: vec![OutputFormat::Print],
+            output: None,
+            export: export::ExportOptions::default(),
+        };
+        let (outcome, out, _) =
+            exec_mock(&op, "s-secret", &state, &rev_calls, None).unwrap();
+        assert!(matches!(outcome, RunOutcome::Succeeded));
+        let printed = String::from_utf8(out).unwrap();
+        assert!(printed.contains("[REDACTED:openai-api-key]"));
+        assert!(printed.contains("[REDACTED:bearer-token]"));
+        assert!(!printed.contains(&secret));
+
+        // Print mode with redact = false preserves original secrets
+        op.export.redact = false;
+        let (outcome, out, _) =
+            exec_mock(&op, "s-secret", &state, &rev_calls, None).unwrap();
+        assert!(matches!(outcome, RunOutcome::Succeeded));
+        let plain = String::from_utf8(out).unwrap();
+        assert!(plain.contains(&secret));
+        assert!(plain.contains(bearer));
+
+        // Read mode does not redact, and gives us a valid message locator
+        let read_req = page_op(
+            "s-secret",
+            query_read::Request::Start(query_read::Options {
+                limit: 2,
+                order: query_read::Order::Asc,
+                ..query_read::Options::default()
+            }),
+        );
+        let (outcome, read_out, _) =
+            exec_mock(&read_req, "s-secret", &state, &rev_calls, None).unwrap();
+        assert!(matches!(outcome, RunOutcome::Succeeded));
+        let page: serde_json::Value =
+            serde_json::from_slice(&read_out).unwrap();
+        assert!(
+            page["data"]["messages"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(&secret)
+        );
+        let locator = page["data"]["messages"][0]["locator"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Excerpt file export reports redacted count in EN and ZH
+        let out_dir = dir.path().join("exports");
+        let ex_op = UriOperation {
+            uri: "test://s-secret".into(),
+            head: false,
+            summary: false,
+            message: Some(locator),
+            before: 0,
+            after: 1,
+            json: false,
+            read: None,
+            formats: vec![OutputFormat::Markdown],
+            output: Some(out_dir.clone()),
+            export: export::ExportOptions::default(),
+        };
+        let (outcome, out, _) =
+            exec_mock(&ex_op, "s-secret", &state, &rev_calls, None).unwrap();
+        assert!(matches!(outcome, RunOutcome::Succeeded));
+        let en_out = String::from_utf8(out).unwrap();
+        assert!(en_out.contains("redacted 2 secrets"), "{en_out}");
+
+        // Check Chinese reporting via exported()
+        let mut zh_buf = Vec::new();
+        exported(
+            OutputFormat::Markdown,
+            &out_dir.join("s-secret.md"),
+            2,
+            false,
+            true,
+            &mut zh_buf,
+        )
+        .unwrap();
+        let zh_out = String::from_utf8(zh_buf).unwrap();
+        assert!(zh_out.contains("已脱敏 2 处敏感信息"), "{zh_out}");
     }
 
     #[test]

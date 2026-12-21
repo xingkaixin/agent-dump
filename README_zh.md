@@ -225,6 +225,18 @@ agent-dump config view
 agent-dump export codex://SESSION_ID --format markdown --frontmatter --readable-names --output ~/Obsidian/AI-Sessions
 ```
 
+### 自动敏感信息脱敏（`--no-redact`）
+
+所有会话导出（`markdown`、`json`、`raw`、`print` 以及 `--message` 片段）默认自动扫描导出内容，并将检测到的凭证替换为 `[REDACTED:<rule-id>]` 占位符（覆盖 AWS 密钥、GitHub Token、OpenAI/Anthropic/Google/Stripe 密钥、Slack Token、JWT、Authorization/Bearer 请求头、含密码的数据库连接串、PEM 私钥以及显式赋值上下文中的高熵密钥）。本地 Provider 原始源文件绝不会被修改，JSON/JSONL 导出会保持合法的 JSON 语法；当发生脱敏时，CLI 和 TUI 状态栏会汇报脱敏数量。
+
+本地调试需要保留原文时，可在 `export`、URI 模式、`--interactive` 或 `browse` 中传入 `--no-redact` 显式关闭脱敏：
+
+```bash
+agent-dump export codex://SESSION_ID --format json,raw --no-redact --output ./local-debug
+```
+
+只读查看模式（`list`、`search`、`head`、`read`、`mcp`、`stats`）不做脱敏，并会明确报错拒绝 `--no-redact`。
+
 ### 本地 stdio MCP 服务器
 
 `agent-dump mcp` 启动严格只读的本地 stdio MCP 服务器，通过 stdin/stdout 以按行分隔的 JSON-RPC 2.0 通信（诊断仅输出到 stderr），暴露 5 个只读工具：

@@ -225,6 +225,18 @@ Both flags are opt-in (default off, leaving existing exports unchanged) and work
 agent-dump export codex://SESSION_ID --format markdown --frontmatter --readable-names --output ~/Obsidian/AI-Sessions
 ```
 
+### Automatic secret redaction (`--no-redact`)
+
+All session exports (`markdown`, `json`, `raw`, `print`, and `--message` excerpts) automatically scan exported content and replace detected credentials with `[REDACTED:<rule-id>]` placeholders by default (covering AWS keys, GitHub tokens, OpenAI/Anthropic/Google/Stripe keys, Slack tokens, JWTs, Authorization/Bearer headers, database URLs with passwords, PEM private keys, and high-entropy secret assignments). Original provider source files on disk are never modified, and JSON/JSONL exports preserve valid JSON syntax. When secrets are redacted, the CLI and TUI report the count of redacted secrets.
+
+Pass `--no-redact` on `export`, URI mode, `--interactive`, or `browse` when you need unredacted output for local debugging:
+
+```bash
+agent-dump export codex://SESSION_ID --format json,raw --no-redact --output ./local-debug
+```
+
+Read-only inspection modes (`list`, `search`, `head`, `read`, `mcp`, `stats`) do not redact and reject `--no-redact` with a conflict diagnostic.
+
 ### Local stdio MCP server
 
 `agent-dump mcp` starts a strictly read-only local MCP server over stdio using line-delimited JSON-RPC 2.0 on stdin/stdout (diagnostics go to stderr only). It exposes 5 read-only tools:
