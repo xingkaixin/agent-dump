@@ -63,6 +63,8 @@ to export the marked sessions. Without a terminal, numbered selection remains av
 agent-dump list --here --days 7 --json
 agent-dump browse --here --search "database lock" --format json,markdown
 agent-dump export codex://SESSION_ID --format markdown --frontmatter --readable-names --output ./sessions
+agent-dump export codex://SESSION_ID --format html --open --output ./sessions
+agent-dump stats --days 30 --group-by model --json
 agent-dump collect --days 7 --emit-bundle --output ./bundle --save ./reports/weekly.md --json
 agent-dump mcp
 ```
@@ -101,7 +103,7 @@ agent-dump codex://<session-id> --head
 
 ```bash
 agent-dump --stats
-agent-dump --stats --days 30
+agent-dump --stats --days 30 --group-by model
 ```
 
 ### Provider capabilities
@@ -257,7 +259,7 @@ exports still write files.
 
 Pass a search result's `locations[].locator` unchanged to `--message`. Locators bind to the
 transcript snapshot; rerun search if content changes. Context defaults to three messages before
-and after the target. Use `--format json,markdown` to export the selected context with its URI,
+and after the target. Use `--format json,markdown,html` to export the selected context with its URI,
 locator, original message range, and partial-source status. Provider format restrictions still
 apply. `--message` cannot combine with `--head` or `--summary`; `--json` cannot combine with
 file-export options, and `--output` requires `--format`.
@@ -294,7 +296,7 @@ it does not create the report. See the full README for schemas, filters, and sou
 - **Recent activity**: Date windows default to session update time; `--time-field created` selects creation time, and `--since/--until` select explicit local dates
 - **URI direct access**: View or export any session by its URI without searching
 - **Head metadata**: `--head` reuses bounded discovery metadata without rereading the transcript and marks incomplete message counts as unknown
-- **Statistics**: `--stats` shows session and message counts grouped by agent and time, reporting known subtotals separately from sessions with unknown counts
+- **Statistics**: `--stats` shows session, message, recorded token, and recorded USD cost rollups with `--group-by provider|model|day|week|month|session`, reporting known subtotals and unpriced sessions explicitly
 - **Provider capabilities**: `--providers` reports URI schemes, export formats, and local search-root status without scanning sessions
 - **AI collect**: `--collect` summarizes sessions over a date range using your configured LLM, with `pm` and `insight` modes
 - **Relative collect windows**: Explicit `--days N` selects today minus N days through today; `--since/--until` takes precedence, while collect without either remains today-only
@@ -304,7 +306,7 @@ it does not create the report. See the full README for schemas, filters, and sou
 - **Full-text search**: `--search` requires every distinct whitespace-delimited term, allows terms to match across corpus fields, keeps CJK matches contiguous, and gives FTS5 and in-process fallbacks the same literal semantics
 - **Structured queries**: `--query` and `agents://` `q` values require every whitespace-separated literal term, like `--search`, and support `--here`, `provider:`, `role:`, `path:`, `file:`, `model:`, `has:error`, `has:subagent`, and `limit:` filters (`role:` snippets come only from allowed messages)
 - **Scoped queries**: `agents://<path>?q=keyword&providers=codex,claude` for repo-scoped searches
-- **Multi-format export**: `--format json,markdown,raw,print` (`md` alias for markdown) with optional `--frontmatter` YAML metadata and `--readable-names` filenames
+- **Multi-format export**: `--format json,markdown,html,raw,print` (`md` alias for markdown) with standalone offline HTML (`--open` browser preview), optional `--frontmatter` YAML metadata, and `--readable-names` filenames
 - **Localized CLI**: `--lang en|zh` for user-facing messages and diagnostics
 - **Predictable exit codes**: `0` success (including legitimately empty results), `1` could not complete the request, `2` usage error
 - **Config-driven**: `~/.config/agent-dump/config.toml` for AI provider, shortcuts, and agent deny-lists

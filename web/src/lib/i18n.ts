@@ -199,6 +199,15 @@ export const ui: Record<Locale, UiStrings> = {
     viewFullChangelog: "View full changelog on GitHub",
     updates: [
       {
+        version: "v1.3.0",
+        date: "2026-12-21",
+        title: "Token & Cost Stats, Offline HTML Export, Faster Discovery & Redesigned TUI",
+        description:
+          "Track recorded token usage and USD spend across Codex, Claude Code, Cursor, and other local AI coding sessions with agent-dump stats --group-by provider|model|day|week|month|session, backed by an incremental SQLite usage cache. Export any session or message excerpt to a standalone, zero-network HTML5 page with --format html --open for instant browser review. Cold discovery and FTS5 indexing get faster with a persistent metadata cache and streaming scanners, while the redesigned browse reader and config editor auto-detect light and dark terminals via OSC 11.",
+        command: "npx @agent-dump/cli@1.3.0 stats --group-by model",
+        tags: ["Token & Cost Stats", "HTML Export", "Performance"],
+      },
+      {
         version: "v1.2.14",
         date: "2026-12-11",
         title: "Local MCP Server, Structured Filters, Input Bundles & Obsidian-Ready Exports",
@@ -484,6 +493,15 @@ export const ui: Record<Locale, UiStrings> = {
     viewFullChangelog: "在 GitHub 查看完整更新日志",
     updates: [
       {
+        version: "v1.3.0",
+        date: "2026-12-21",
+        title: "Token 与费用统计、离线 HTML 导出、发现搜索提速与新版 TUI",
+        description:
+          "使用 agent-dump stats --group-by provider|model|day|week|month|session 按 Provider、模型、日期或会话统计 Codex、Claude Code、Cursor 等本地 AI 编程会话的已记录 Token 与费用，内置增量 SQLite 缓存。新增 --format html --open 导出无网络请求的独立 HTML5 页面并直接在浏览器预览。持久化元数据缓存、流式扫描与索引 v7 大幅加速发现与检索，新版 browse 阅读器与配置编辑器还支持通过 OSC 11 自动适配浅色/深色终端。",
+        command: "npx @agent-dump/cli@1.3.0 stats --group-by model",
+        tags: ["Token 与费用统计", "HTML 导出", "性能"],
+      },
+      {
         version: "v1.2.14",
         date: "2026-12-11",
         title: "内置本地 MCP 服务、结构化筛选、预切分输入包与 Obsidian 友好导出",
@@ -768,6 +786,15 @@ export const ui: Record<Locale, UiStrings> = {
     updatesHeading: "最新情報",
     viewFullChangelog: "GitHubで完全な変更履歴を表示",
     updates: [
+      {
+        version: "v1.3.0",
+        date: "2026-12-21",
+        title: "トークン・コスト集計、オフライン HTML 出力、高速な検出と刷新された TUI",
+        description:
+          "agent-dump stats --group-by provider|model|day|week|month|session で、Codex・Claude Code・Cursor などローカル AI セッションの記録済みトークン数とコストをプロバイダー・モデル・期間別に集計し、SQLite キャッシュで高速に再計算できます。--format html --open で外部通信なしの単一 HTML5 ページを書き出してブラウザですぐ確認可能。永続メタデータキャッシュとストリーミング走査で検出と検索を高速化し、刷新した browse リーダーと設定エディターは OSC 11 で明暗テーマを自動判定します。",
+        command: "npx @agent-dump/cli@1.3.0 stats --group-by model",
+        tags: ["トークン・コスト統計", "HTML 出力", "パフォーマンス"],
+      },
       {
         version: "v1.2.14",
         date: "2026-12-11",

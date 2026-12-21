@@ -121,7 +121,7 @@ npm 当前支持的平台：
 curl -sSfL https://github.com/xingkaixin/agent-dump/releases/latest/download/install.sh | sh
 
 # 指定版本或目录：
-curl -sSfL https://github.com/xingkaixin/agent-dump/releases/latest/download/install.sh | AGENT_DUMP_VERSION=1.2.14 AGENT_DUMP_INSTALL_DIR="$HOME/.local/bin" sh
+curl -sSfL https://github.com/xingkaixin/agent-dump/releases/latest/download/install.sh | AGENT_DUMP_VERSION=1.3.0 AGENT_DUMP_INSTALL_DIR="$HOME/.local/bin" sh
 ```
 
 **Homebrew**（macOS x64/arm64 和 Linux x64）：
@@ -320,7 +320,7 @@ agent-dump codex://SESSION_ID --message 'REVISION:POSITION' --json
 agent-dump export codex://SESSION_ID --message 'REVISION:POSITION' --before 2 --after 3 --format json,markdown --frontmatter --output ./excerpts
 ```
 
-将 `search --locate` 返回的 `locations[].locator` 原样传给 `--message`。上下文默认前后各 3 条（自动截断到会话边界）。定位符过期会在写文件前报错拒绝。上下文导出文件名为 `<stem>.messages-<start>-<end>.json` / `.md`（保留规范化 URI、定位符、范围与状态），仅支持 `json` 和 `markdown`。
+将 `search --locate` 返回的 `locations[].locator` 原样传给 `--message`。上下文默认前后各 3 条（自动截断到会话边界）。定位符过期会在写文件前报错拒绝。上下文导出文件名为 `<stem>.messages-<start>-<end>.json` / `.md` / `.html`（保留规范化 URI、定位符、范围与状态），支持 `json`、`markdown` 和 `html`。
 
 ### 按需读取与 Agent 读取提示词
 
@@ -417,11 +417,13 @@ deny = ["/path/to/private/project"] # 仅对 collect 生效的排除目录
 | `--time-field` | `list`/`search`/`browse`/`interactive` 的时间依据：`updated` 或 `created` | `updated` |
 | `--query`, `-q` | 关键词与结构化筛选（`provider:`、`role:`、`path:`、`file:`、`model:`、`has:`、`limit:`） | - |
 | `--here` | 筛选当前工作目录（等同 `path:.`） | 关闭 |
-| `--format` | 逗号分隔：`json`、`markdown`（`md`）、`raw`、`print` | URI 为 `print`，`export <URI>` / 交互为 `json` |
+| `--format` | 逗号分隔：`json`、`markdown`（`md`）、`html`、`raw`、`print` | URI 为 `print`，`export <URI>` / 交互为 `json` |
 | `--output` | 导出根目录、`--emit-prompt` 路径或 `--emit-bundle` 目录 | 配置 `export.output` 或 `./sessions` |
+| `--open` | 在默认浏览器中打开导出的 HTML 页面（需 `--format` 包含 `html`） | 关闭 |
 | `--frontmatter` | 在导出的 Markdown 文件顶部写入 YAML 元数据 frontmatter | 关闭 |
 | `--readable-names` | 使用 `<YYYY-MM-DD>-<slug>~<hash16>` 可读导出文件名 | 关闭 |
 | `--summary` | 为 URI JSON 导出生成 AI 摘要（需配置且包含 `json`） | 关闭 |
+| `--group-by` | `stats` 分组维度：`provider`、`model`、`day`、`week`、`month`、`session` | `provider` |
 | `--json` | 向 stdout 输出机器可读 JSON 结构 | 关闭 |
 | `--locate` | 在 `search` 结果中包含消息定位符 | 关闭 |
 | `--message`、`--before`、`--after` | 读取或导出定位符上下文（`before`/`after` 默认 `3`） | - |
