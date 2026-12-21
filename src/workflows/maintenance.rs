@@ -38,6 +38,7 @@ pub fn providers(
         let formats = [
             OutputFormat::Json,
             OutputFormat::Markdown,
+            OutputFormat::Html,
             OutputFormat::Print,
             OutputFormat::Raw,
         ];

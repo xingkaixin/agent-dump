@@ -24,6 +24,10 @@ pub enum ReadOperation {
     Page(query_read::Request),
 }
 
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "Independent CLI flags passed to URI workflow"
+)]
 pub struct UriOperation {
     pub uri: String,
     pub head: bool,
@@ -36,6 +40,7 @@ pub struct UriOperation {
     pub formats: Vec<OutputFormat>,
     pub output: Option<PathBuf>,
     pub export: export::ExportOptions,
+    pub open: bool,
 }
 
 pub enum RunOutcome {
@@ -512,7 +517,15 @@ where
         export::output_base(operation.output.as_deref(), &default_output)
             .join(target.info.name);
     Ok(
-        if export_excerpt(&excerpt, &operation.formats, &output, zh, out)? {
+        if export_excerpt(
+            &excerpt,
+            &operation.formats,
+            &output,
+            operation.open,
+            zh,
+            out,
+            warnings,
+        )? {
             RunOutcome::Succeeded
         } else {
             RunOutcome::Failed
@@ -666,9 +679,12 @@ fn export_excerpt(
     excerpt: &export::Excerpt<'_>,
     formats: &[OutputFormat],
     output: &Path,
+    open: bool,
     zh: bool,
     out: &mut impl Write,
+    warnings: &mut impl Write,
 ) -> crate::Result<bool> {
+    let mut html_path = None;
     for format in formats {
         let path = excerpt.write(*format, output)?;
         writeln!(
@@ -680,6 +696,12 @@ fn export_excerpt(
                 &[("format", format.name().into()), ("path", path_text(&path))]
             )
         )?;
+        if *format == OutputFormat::Html && html_path.is_none() {
+            html_path = Some(path);
+        }
+    }
+    if let Some(path) = html_path {
+        maybe_open_html(open, &path, zh, warnings)?;
     }
     Ok(true)
 }
@@ -778,12 +800,38 @@ fn export(
         match target.write(*format, &output, summary.as_deref()) {
             Ok(path) => {
                 exported(*format, &path, summary.is_some(), zh, out)?;
+                if *format == OutputFormat::Html {
+                    maybe_open_html(operation.open, &path, zh, warnings)?;
+                }
                 success = true;
             }
             Err(error) => write!(out, "{}", read_failed(error.as_ref()))?,
         }
     }
     Ok(success)
+}
+
+fn maybe_open_html(
+    open: bool,
+    path: &Path,
+    zh: bool,
+    warnings: &mut impl Write,
+) -> crate::Result<()> {
+    if !open {
+        return Ok(());
+    }
+    if let Err(error) = crate::terminal::browser::open_file(path) {
+        writeln!(
+            warnings,
+            "{}",
+            terminal(
+                "OPEN_BROWSER_FAILED",
+                zh,
+                &[("path", path_text(path)), ("error", error)]
+            )
+        )?;
+    }
+    Ok(())
 }
 
 fn exported(
@@ -1086,6 +1134,7 @@ mod tests {
             formats: Vec::new(),
             output: None,
             export: export::ExportOptions::default(),
+            open: false,
         }
     }
 
@@ -1107,6 +1156,7 @@ mod tests {
             formats: vec![OutputFormat::Print],
             output: None,
             export: export::ExportOptions::default(),
+            open: false,
         }
     }
 

@@ -79,7 +79,7 @@ agent-dump mcp
 
 - **快速定位历史工作**：全文搜索标题、消息、思考与工具状态；支持 `--here` 以及 `provider:`、`role:`、`path:`、`file:`、`model:`、`has:error`、`has:subagent`、`limit:` 结构化筛选。
 - **按上下文阅读**：终端 TUI 浏览（`browse`）、直接打印 Session URI、有界游标分页 JSON（`read`），以及本地只读 stdio MCP 服务（`mcp`）。
-- **友好导出与溯源**：导出整条会话或带定位符的上下文片段为 JSON、Markdown 或 raw，可选写入 YAML frontmatter（`--frontmatter`）与可读文件名（`--readable-names`）。
+- **友好导出与溯源**：导出整条会话或带定位符的上下文片段为 JSON、Markdown、离线单文件 HTML（`--format html --open`）或 raw，可选写入 YAML frontmatter（`--frontmatter`）与可读文件名（`--readable-names`）。
 - **周期汇总**：支持内置 AI 汇总（`collect`），或免 API 配置生成预切分输入包（`--emit-bundle`）与提示词（`--emit-prompt`）交给外部 Agent。
 - **稳定自动化**：统一的 `--json` 响应结构（`schema_version: 1`），明确区分 `ok`/`partial`/`error` 与未知字段，严守源数据只读。
 
@@ -188,6 +188,7 @@ agent-dump search 'database locked' --locate --json -q 'provider:codex'
 # 直接打印或导出到文件
 agent-dump codex://SESSION_ID
 agent-dump export codex://SESSION_ID --format json,markdown --frontmatter --readable-names --output ./sessions
+agent-dump export codex://SESSION_ID --format html --open --output ./sessions
 agent-dump export codex://SESSION_ID --format json --summary --output ./sessions
 agent-dump export --here --format markdown --frontmatter --readable-names --output ./sessions
 
@@ -224,6 +225,10 @@ agent-dump config view
 ```bash
 agent-dump export codex://SESSION_ID --format markdown --frontmatter --readable-names --output ~/Obsidian/AI-Sessions
 ```
+
+### 离线单文件 HTML 导出（`--format html` 与 `--open`）
+
+`--format html` 将完整会话或 `--message` 片段渲染为无外部网络请求的独立 HTML5 页面，支持工具调用与思考过程折叠、轮次跳转以及浅色/深色主题切换。与 `--format` 中的 `html` 搭配传入 `--open` 可在默认浏览器中预览（批量导出最多打开一个标签页；无图形界面环境会输出警告而不影响导出结果）。
 
 ### 本地 stdio MCP 服务器
 

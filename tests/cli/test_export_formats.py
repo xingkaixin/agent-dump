@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 
 from cli_fixture import IDENTITY, header, message, write_jsonl
 import pytest
@@ -494,3 +495,92 @@ def test_print_and_markdown_combined_preserves_frontmatter_and_readable_names(cl
     meta, body = _parse_frontmatter(md_files[0].read_text(encoding="utf-8"))
     assert meta["uri"] == f"codex://{IDENTITY}"
     assert "Answer body" in body
+
+
+def test_html_export_single_readable_and_excerpt(cli):
+    xss_title = '<script>alert("xss")</script> Fix Auth'
+    cli.write(
+        [
+            header(),
+            message("user", xss_title),
+            message("assistant", "Resolved needle-html-ok with `cargo test`."),
+        ]
+    )
+    before = cli.fixtures.source_manifest(cli.root)
+
+    # 1. Single HTML export
+    res = cli.run("export", f"codex://{IDENTITY}", "--format", "html", "--output", "html-out", "--lang", "en")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "[html]" in res.stdout
+    html_path = cli.root / "html-out" / "codex" / f"{IDENTITY}.html"
+    assert html_path.is_file()
+    html = html_path.read_text(encoding="utf-8")
+    assert html.startswith("<!DOCTYPE html>")
+    assert f"codex://{IDENTITY}" in html
+    assert "<script>alert(" not in html
+    assert "&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;" in html
+    assert "Resolved needle-html-ok" in html
+
+    # 2. Combined html,markdown with --readable-names
+    combo = cli.run(
+        "export",
+        f"codex://{IDENTITY}",
+        "--format",
+        "html,markdown",
+        "--readable-names",
+        "--output",
+        "combo-out",
+    )
+    assert combo.returncode == 0, combo.stdout + combo.stderr
+    combo_dir = cli.root / "combo-out" / "codex"
+    html_files = list(combo_dir.glob("*.html"))
+    md_files = list(combo_dir.glob("*.md"))
+    assert len(html_files) == 1
+    assert len(md_files) == 1
+    assert html_files[0].stem == md_files[0].stem
+
+    # 3. Excerpt HTML export
+    search = cli.run("search", "needle-html-ok", "--locate", "--json", "-d", "36500", "-q", "provider:codex")
+    assert search.returncode == 0, search.stderr
+    locator = json.loads(search.stdout)["data"][0]["locations"][0]["locator"]
+    excerpt = cli.run(
+        f"codex://{IDENTITY}",
+        "--message",
+        locator,
+        "--before",
+        "1",
+        "--after",
+        "0",
+        "--format",
+        "html",
+        "--output",
+        "excerpt-out",
+    )
+    assert excerpt.returncode == 0, excerpt.stdout + excerpt.stderr
+    excerpt_path = cli.root / "excerpt-out" / "codex" / f"{IDENTITY}.messages-1-2.html"
+    assert excerpt_path.is_file()
+    excerpt_html = excerpt_path.read_text(encoding="utf-8")
+    assert "Excerpt 1-2 of 2 (ok)" in excerpt_html
+    assert locator in excerpt_html
+    assert cli.fixtures.source_manifest(cli.root) == before
+
+
+def test_providers_json_includes_html(cli):
+    providers = cli.run("providers", "--json")
+    assert providers.returncode == 0, providers.stderr
+    records = json.loads(providers.stdout)["data"]
+    assert records
+    for record in records:
+        assert "html" in record["formats"], record
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="DISPLAY/WAYLAND_DISPLAY headless check is Linux-specific")
+def test_headless_open_warns_cleanly(cli):
+    cli.write([header(), message("user", "Headless preview"), message("assistant", "Done")])
+    cli.environment.pop("DISPLAY", None)
+    cli.environment.pop("WAYLAND_DISPLAY", None)
+    res = cli.run("export", f"codex://{IDENTITY}", "--format", "html", "--open", "--output", "open-out", "--lang", "en")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert (cli.root / "open-out" / "codex" / f"{IDENTITY}.html").is_file()
+    assert "[html]" in res.stdout
+    assert "Could not open" in res.stderr
