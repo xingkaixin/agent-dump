@@ -10,6 +10,7 @@ const locales = [
     uriPlayAria: "Play session URI ticker",
     capPauseAria: "Pause capability walkthrough",
     capPlayAria: "Play capability walkthrough",
+    capTablistName: "Four moves for everything after the chat ends.",
     browsePauseAria: "Pause terminal demo",
     browsePlayAria: "Play terminal demo",
     sessionsLabel: "Demo sessions",
@@ -25,6 +26,7 @@ const locales = [
     uriPlayAria: "播放会话 URI 滚动演示",
     capPauseAria: "暂停功能演示自动切换",
     capPlayAria: "播放功能演示自动切换",
+    capTablistName: "四个动作，覆盖一段对话的后半生。",
     browsePauseAria: "暂停终端演示",
     browsePlayAria: "播放终端演示",
     sessionsLabel: "演示会话列表",
@@ -40,6 +42,7 @@ const locales = [
     uriPlayAria: "セッション URI ティッカーを再生",
     capPauseAria: "機能デモの自動切替を一時停止",
     capPlayAria: "機能デモの自動切替を再生",
+    capTablistName: "対話が終わったあとの、4つの使い方。",
     browsePauseAria: "ターミナルデモを一時停止",
     browsePlayAria: "ターミナルデモを再生",
     sessionsLabel: "デモセッション一覧",
@@ -116,6 +119,57 @@ for (const locale of locales) {
     await capToggle.click();
     await expect(capBox).toHaveAttribute("data-motion-state", "playing");
     await expect(capToggle).toHaveAttribute("aria-label", locale.capPauseAria);
+
+    // CapabilityDemo tablist accessible name, roving tabindex, and keyboard navigation
+    const capTablist = capBox.locator('[role="tablist"]');
+    const capTabs = capBox.locator('[role="tab"]');
+    const capPanel = capBox.locator('[role="tabpanel"]');
+    await expect(capTablist).toHaveAttribute("aria-orientation", "vertical");
+    await expect(capTablist).toHaveAttribute("aria-labelledby", "capabilities-heading");
+    await expect(capTablist).toHaveAccessibleName(locale.capTablistName);
+    await expect(capTabs.nth(0)).toHaveAttribute("tabindex", "0");
+    await expect(capTabs.nth(1)).toHaveAttribute("tabindex", "-1");
+    await expect(capTabs.nth(2)).toHaveAttribute("tabindex", "-1");
+    await expect(capTabs.nth(3)).toHaveAttribute("tabindex", "-1");
+
+    await capTabs.nth(0).focus();
+    await page.keyboard.press("ArrowDown");
+    await expect(capTabs.nth(1)).toBeFocused();
+    await expect(capTabs.nth(1)).toHaveAttribute("aria-selected", "true");
+    await expect(capTabs.nth(1)).toHaveAttribute("tabindex", "0");
+    await expect(capTabs.nth(0)).toHaveAttribute("aria-selected", "false");
+    await expect(capTabs.nth(0)).toHaveAttribute("tabindex", "-1");
+    await expect(capPanel).toHaveAttribute("aria-labelledby", "capability-tab-1");
+    await expect(capBox.locator('[data-cap-pane="1"]')).toBeVisible();
+    await expect(capBox).toHaveAttribute("data-motion-state", "paused");
+    await expect(capToggle).toHaveAttribute("aria-label", locale.capPlayAria);
+
+    await page.keyboard.press("End");
+    await expect(capTabs.nth(3)).toBeFocused();
+    await expect(capTabs.nth(3)).toHaveAttribute("aria-selected", "true");
+    await expect(capTabs.nth(3)).toHaveAttribute("tabindex", "0");
+    await expect(capTabs.nth(1)).toHaveAttribute("tabindex", "-1");
+    await expect(capBox.locator('[data-cap-pane="3"]')).toBeVisible();
+
+    await page.keyboard.press("ArrowDown");
+    await expect(capTabs.nth(0)).toBeFocused();
+    await expect(capTabs.nth(0)).toHaveAttribute("aria-selected", "true");
+    await expect(capTabs.nth(0)).toHaveAttribute("tabindex", "0");
+    await expect(capTabs.nth(3)).toHaveAttribute("tabindex", "-1");
+
+    await page.keyboard.press("ArrowUp");
+    await expect(capTabs.nth(3)).toBeFocused();
+    await expect(capTabs.nth(3)).toHaveAttribute("aria-selected", "true");
+    await expect(capTabs.nth(3)).toHaveAttribute("tabindex", "0");
+    await expect(capTabs.nth(0)).toHaveAttribute("tabindex", "-1");
+
+    await page.keyboard.press("Home");
+    await expect(capTabs.nth(0)).toBeFocused();
+    await expect(capTabs.nth(0)).toHaveAttribute("aria-selected", "true");
+    await expect(capTabs.nth(0)).toHaveAttribute("tabindex", "0");
+    await expect(capTabs.nth(3)).toHaveAttribute("tabindex", "-1");
+    await expect(capPanel).toHaveAttribute("aria-labelledby", "capability-tab-0");
+    await expect(capBox.locator('[data-cap-pane="0"]')).toBeVisible();
 
     // 3. BrowseDemo pause/play, live-region gating, and listbox/option ARIA
     const browse = page.locator("[data-browse-demo]");
