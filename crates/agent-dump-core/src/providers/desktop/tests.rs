@@ -565,3 +565,390 @@ fn deepchat_handles_imgcache_attachments_subagent_spawns_and_error_blocks() {
     let child2 = read_json(&mut provider, "child-2");
     assert_eq!(child2["parent_session_id"], "hygiene");
 }
+
+fn cherry_provider(database: PathBuf) -> Desktop {
+    Desktop {
+        kind: Kind::Cherry,
+        search_roots: Box::new({
+            let database = database.clone();
+            move || Ok(vec![("Synthetic source", database.clone())])
+        }),
+        database,
+    }
+}
+
+fn create_cherry_schema(connection: &Connection, with_optional_columns: bool) {
+    let topic_activity = if with_optional_columns {
+        ", last_activity_at INTEGER"
+    } else {
+        ""
+    };
+    let session_extras = if with_optional_columns {
+        ", deleted_at INTEGER, last_activity_at INTEGER"
+    } else {
+        ""
+    };
+    let message_deleted = if with_optional_columns {
+        ", deleted_at INTEGER"
+    } else {
+        ""
+    };
+    connection
+        .execute_batch(&format!(
+            "CREATE TABLE topic (
+                id TEXT PRIMARY KEY, name TEXT, active_node_id TEXT,
+                created_at INTEGER, updated_at INTEGER, deleted_at INTEGER
+                {topic_activity}
+            );
+            CREATE TABLE message (
+                id TEXT PRIMARY KEY, topic_id TEXT, parent_id TEXT, role TEXT,
+                data TEXT NOT NULL, status TEXT, model_id TEXT,
+                message_snapshot TEXT, stats TEXT,
+                created_at INTEGER, updated_at INTEGER, deleted_at INTEGER
+            );
+            CREATE INDEX message_topic_idx ON message(topic_id);
+            CREATE TABLE agent_workspace (id TEXT PRIMARY KEY, path TEXT);
+            CREATE TABLE agent_session (
+                id TEXT PRIMARY KEY, name TEXT, workspace_id TEXT,
+                created_at INTEGER, updated_at INTEGER
+                {session_extras}
+            );
+            CREATE TABLE agent_session_message (
+                id TEXT PRIMARY KEY, session_id TEXT, role TEXT,
+                data TEXT NOT NULL, status TEXT, model_id TEXT,
+                message_snapshot TEXT, stats TEXT,
+                created_at INTEGER, updated_at INTEGER
+                {message_deleted}
+            );
+            CREATE INDEX agent_message_session_idx
+                ON agent_session_message(session_id, created_at, id);"
+        ))
+        .unwrap();
+}
+
+#[test]
+fn cherry_updated_window_pushes_down_and_matches_post_filtered_all() {
+    let now_ms = Timestamp::now().as_millisecond();
+    let day_ms = 86_400_000_i64;
+    let old = now_ms - 30 * day_ms;
+    let recent = now_ms - 2 * day_ms;
+    let stale_activity = now_ms - 15 * day_ms;
+
+    // 1. Database with optional last_activity_at and deleted_at columns.
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("cherry.sqlite");
+    let conn = Connection::open(&db).unwrap();
+    create_cherry_schema(&conn, true);
+    conn.execute_batch(&format!(
+        "INSERT INTO agent_workspace VALUES ('ws', '/workspace');
+        INSERT INTO topic VALUES
+          ('t-active', 'Active Topic', 't-active-u', {old}, {old}, NULL, {recent}),
+          ('t-fallback', 'Fallback Topic', 't-fallback-u', {old}, {recent}, NULL, NULL),
+          ('t-stale', 'Stale Topic', 't-stale-u', {old}, {recent}, NULL, {stale_activity}),
+          ('t-old', 'Old Topic', 't-old-u', {old}, {old}, NULL, {old});
+        INSERT INTO message VALUES
+          ('t-active-r', 't-active', NULL, 'root', '{{\"parts\":[]}}', 'success', NULL, NULL, '{{}}', {old}, {old}, NULL),
+          ('t-active-u', 't-active', 't-active-r', 'user', '{{\"parts\":[{{\"type\":\"text\",\"text\":\"Hi\"}}]}}', 'success', NULL, NULL, '{{}}', {old}, {old}, NULL),
+          ('t-fallback-r', 't-fallback', NULL, 'root', '{{\"parts\":[]}}', 'success', NULL, NULL, '{{}}', {old}, {old}, NULL),
+          ('t-fallback-u', 't-fallback', 't-fallback-r', 'user', '{{\"parts\":[{{\"type\":\"text\",\"text\":\"Hi\"}}]}}', 'success', NULL, NULL, '{{}}', {old}, {old}, NULL),
+          ('t-stale-r', 't-stale', NULL, 'root', '{{\"parts\":[]}}', 'success', NULL, NULL, '{{}}', {old}, {old}, NULL),
+          ('t-stale-u', 't-stale', 't-stale-r', 'user', '{{\"parts\":[{{\"type\":\"text\",\"text\":\"Hi\"}}]}}', 'success', NULL, NULL, '{{}}', {old}, {old}, NULL),
+          ('t-old-r', 't-old', NULL, 'root', '{{\"parts\":[]}}', 'success', NULL, NULL, '{{}}', {old}, {old}, NULL),
+          ('t-old-u', 't-old', 't-old-r', 'user', '{{\"parts\":[{{\"type\":\"text\",\"text\":\"Hi\"}}]}}', 'success', NULL, NULL, '{{}}', {old}, {old}, NULL);
+        INSERT INTO agent_session VALUES
+          ('s-active', 'Active Agent', 'ws', {old}, {old}, NULL, {recent}),
+          ('s-fallback', 'Fallback Agent', 'ws', {old}, {recent}, NULL, NULL),
+          ('s-stale', 'Stale Agent', 'ws', {old}, {recent}, NULL, {stale_activity}),
+          ('s-deleted', 'Deleted Agent', 'ws', {recent}, {recent}, {recent}, {recent});
+        INSERT INTO agent_session_message VALUES
+          ('s-active-u', 's-active', 'user', '{{\"parts\":[{{\"type\":\"text\",\"text\":\"Hi\"}}]}}', 'success', NULL, NULL, '{{}}', {old}, {old}, NULL),
+          ('s-fallback-u', 's-fallback', 'user', '{{\"parts\":[{{\"type\":\"text\",\"text\":\"Hi\"}}]}}', 'success', NULL, NULL, '{{}}', {old}, {old}, NULL),
+          ('s-stale-u', 's-stale', 'user', '{{\"parts\":[{{\"type\":\"text\",\"text\":\"Hi\"}}]}}', 'success', NULL, NULL, '{{}}', {old}, {old}, NULL),
+          ('s-deleted-u', 's-deleted', 'user', '{{\"parts\":[{{\"type\":\"text\",\"text\":\"Hi\"}}]}}', 'success', NULL, NULL, '{{}}', {recent}, {recent}, NULL);"
+    ))
+    .unwrap();
+    drop(conn);
+
+    let mut provider = cherry_provider(db);
+    let cutoff = Timestamp::days_ago(7).unwrap();
+    let updated = provider
+        .discover(Window::Updated(7), &mut |_| Ok(()))
+        .unwrap();
+    let all = provider.discover(Window::All, &mut |_| Ok(())).unwrap();
+    let expected_ids: Vec<String> = all
+        .sessions
+        .iter()
+        .filter(|s| s.updated_at >= cutoff)
+        .map(|s| s.id.clone())
+        .collect();
+    let actual_ids: Vec<String> =
+        updated.sessions.iter().map(|s| s.id.clone()).collect();
+    assert_eq!(actual_ids, expected_ids);
+    assert_eq!(
+        actual_ids,
+        vec![
+            "session-s-active",
+            "session-s-fallback",
+            "topic-t-active",
+            "topic-t-fallback",
+        ]
+    );
+    let created = provider
+        .discover(Window::Created(7), &mut |_| Ok(()))
+        .unwrap();
+    assert!(created.sessions.is_empty());
+
+    // 2. Older Cherry Studio 2.x schema lacking optional last_activity_at / deleted_at.
+    let legacy_db = dir.path().join("cherry-legacy.sqlite");
+    let conn = Connection::open(&legacy_db).unwrap();
+    create_cherry_schema(&conn, false);
+    conn.execute_batch(&format!(
+        "INSERT INTO topic VALUES
+          ('t-new', 'New Topic', 't-new-u', {old}, {recent}, NULL),
+          ('t-old', 'Old Topic', 't-old-u', {old}, {old}, NULL);
+        INSERT INTO message VALUES
+          ('t-new-r', 't-new', NULL, 'root', '{{\"parts\":[]}}', 'success', NULL, NULL, '{{}}', {old}, {old}, NULL),
+          ('t-new-u', 't-new', 't-new-r', 'user', '{{\"parts\":[{{\"type\":\"text\",\"text\":\"Hi\"}}]}}', 'success', NULL, NULL, '{{}}', {old}, {old}, NULL),
+          ('t-old-r', 't-old', NULL, 'root', '{{\"parts\":[]}}', 'success', NULL, NULL, '{{}}', {old}, {old}, NULL),
+          ('t-old-u', 't-old', 't-old-r', 'user', '{{\"parts\":[{{\"type\":\"text\",\"text\":\"Hi\"}}]}}', 'success', NULL, NULL, '{{}}', {old}, {old}, NULL);
+        INSERT INTO agent_session VALUES
+          ('s-new', 'New Agent', NULL, {old}, {recent}),
+          ('s-old', 'Old Agent', NULL, {old}, {old});
+        INSERT INTO agent_session_message VALUES
+          ('s-new-u', 's-new', 'user', '{{\"parts\":[{{\"type\":\"text\",\"text\":\"Hi\"}}]}}', 'success', NULL, NULL, '{{}}', {old}, {old}),
+          ('s-old-u', 's-old', 'user', '{{\"parts\":[{{\"type\":\"text\",\"text\":\"Hi\"}}]}}', 'success', NULL, NULL, '{{}}', {old}, {old});"
+    ))
+    .unwrap();
+    drop(conn);
+
+    let mut legacy_provider = cherry_provider(legacy_db);
+    let legacy_updated = legacy_provider
+        .discover(Window::Updated(7), &mut |_| Ok(()))
+        .unwrap();
+    let legacy_ids: Vec<&str> = legacy_updated
+        .sessions
+        .iter()
+        .map(|s| s.id.as_str())
+        .collect();
+    assert_eq!(legacy_ids, vec!["session-s-new", "topic-t-new"]);
+}
+
+#[test]
+fn cherry_discovery_executes_constant_sql_statements() {
+    use std::sync::{Arc, Mutex};
+
+    let build_and_count = |per_kind: usize| -> (usize, usize, Vec<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cherry.sqlite");
+        let conn = Connection::open(&db).unwrap();
+        create_cherry_schema(&conn, true);
+        let now_ms = Timestamp::now().as_millisecond();
+        let tx = conn.unchecked_transaction().unwrap();
+        for i in 0..per_kind {
+            let tid = format!("t{i}");
+            let rid = format!("t{i}-r");
+            let uid = format!("t{i}-u");
+            let aid = format!("t{i}-a");
+            tx.execute(
+                "INSERT INTO topic VALUES (?1, ?2, ?3, ?4, ?4, NULL, ?4)",
+                rusqlite::params![tid, format!("Topic {i}"), aid, now_ms],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO message VALUES (?1, ?2, NULL, 'root', '{\"parts\":[]}', 'success', NULL, NULL, '{}', ?3, ?3, NULL)",
+                rusqlite::params![rid, tid, now_ms],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO message VALUES (?1, ?2, ?3, 'user', '{\"parts\":[{\"type\":\"text\",\"text\":\"Question\"}]}', 'success', NULL, NULL, '{}', ?4, ?4, NULL)",
+                rusqlite::params![uid, tid, rid, now_ms],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO message VALUES (?1, ?2, ?3, 'assistant', '{\"parts\":[{\"type\":\"text\",\"text\":\"Answer\"}]}', 'success', 'openai::gpt-4.1', NULL, '{}', ?4, ?4, NULL)",
+                rusqlite::params![aid, tid, uid, now_ms],
+            )
+            .unwrap();
+
+            let sid = format!("s{i}");
+            tx.execute(
+                "INSERT INTO agent_session VALUES (?1, ?2, NULL, ?3, ?3, NULL, ?3)",
+                rusqlite::params![sid, format!("Agent {i}"), now_ms],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO agent_session_message VALUES (?1, ?2, 'user', '{\"parts\":[{\"type\":\"text\",\"text\":\"Prompt\"}]}', 'success', NULL, NULL, '{}', ?3, ?3, NULL)",
+                rusqlite::params![format!("s{i}-u"), sid, now_ms],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO agent_session_message VALUES (?1, ?2, 'assistant', '{\"parts\":[{\"type\":\"text\",\"text\":\"Reply\"}]}', 'success', 'openai::gpt-4.1', NULL, '{}', ?3, ?3, NULL)",
+                rusqlite::params![format!("s{i}-a"), sid, now_ms + 1],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        drop(conn);
+
+        let mut reader =
+            crate::providers::sqlite::connection::connect(&db).unwrap();
+        let statements = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&statements);
+        reader
+            .trace_v2(
+                rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(move |event: rusqlite::trace::TraceEvent<'_>| {
+                    if let rusqlite::trace::TraceEvent::Stmt(_, sql) = event {
+                        sink.lock().unwrap().push(sql.to_owned());
+                    }
+                }),
+            )
+            .unwrap();
+        let discovery = cherry::sessions(&reader, &db, None, None).unwrap();
+        let recorded = statements.lock().unwrap().clone();
+        (discovery.sessions.len(), recorded.len(), recorded)
+    };
+
+    let (small_sessions, small_sql, small_stmts) = build_and_count(5);
+    let (large_sessions, large_sql, large_stmts) = build_and_count(50);
+
+    assert_eq!(small_sessions, 10);
+    assert_eq!(large_sessions, 100);
+    assert_eq!(
+        small_sql, large_sql,
+        "SQL statement count must stay constant as session count grows"
+    );
+    let pragma_count = |stmts: &[String]| {
+        stmts
+            .iter()
+            .filter(|s| s.to_ascii_lowercase().contains("pragma_table_info"))
+            .count()
+    };
+    assert_eq!(
+        pragma_count(&small_stmts),
+        pragma_count(&large_stmts),
+        "schema checks must stay constant as session count grows"
+    );
+    for stmt in small_stmts.iter().chain(&large_stmts) {
+        assert!(
+            !stmt
+                .trim_start()
+                .to_ascii_lowercase()
+                .starts_with("pragma table_info"),
+            "unexpected direct PRAGMA table_info statement: {stmt}"
+        );
+    }
+}
+
+#[test]
+fn cherry_lightweight_discovery_matches_full_decode_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("cherry-parity.sqlite");
+    let conn = Connection::open(&db).unwrap();
+    create_cherry_schema(&conn, true);
+
+    let t = 1_768_478_400_000_i64;
+    let snapshot =
+        r#"{"model":{"id":"claude-sonnet-4","provider":"anthropic"}}"#;
+
+    conn.execute_batch(&format!(
+        "INSERT INTO agent_workspace VALUES ('ws1', '/repo/cherry');
+        -- 1. Normal topic with explicit name and unselected sibling branch
+        INSERT INTO topic VALUES ('named', 'Named Topic', 'n-a', {t}, {t}, NULL, {t});
+        INSERT INTO message VALUES
+          ('n-r', 'named', NULL, 'root', '{{\"parts\":[]}}', 'success', NULL, NULL, '{{}}', {t}, {t}, NULL),
+          ('n-u', 'named', 'n-r', 'user', '{{\"parts\":[{{\"type\":\"text\",\"text\":\"Ignored for title\"}}]}}', 'success', NULL, NULL, '{{}}', {t}, {t}, NULL),
+          ('n-a', 'named', 'n-u', 'assistant', '{{\"parts\":[{{\"type\":\"text\",\"text\":\"Answer\"}}]}}', 'success', 'openai::fallback', '{snapshot}', '{{}}', {t}, {t}, NULL),
+          ('n-alt', 'named', 'n-u', 'assistant', '{{\"parts\":[{{\"type\":\"text\",\"text\":\"Sibling\"}}]}}', 'success', 'openai::other', NULL, '{{}}', {t}, {t}, NULL);
+
+        -- 2. Blank topic name: fallback title from T3-wrapped user text
+        INSERT INTO topic VALUES ('blank-t3', '   ', 'bt-u', {t} + 1, {t} + 1, NULL, NULL);
+        INSERT INTO message VALUES
+          ('bt-r', 'blank-t3', NULL, 'root', '{{\"parts\":[]}}', 'success', NULL, NULL, '{{}}', {t}, {t}, NULL),
+          ('bt-u', 'blank-t3', 'bt-r', 'user', '{{\"parts\":[{{\"type\":\"text\",\"text\":\"<t3_code_instructions>inst</t3_code_instructions>\\n<user_request>\\nFallback T3 Title\\n</user_request>\"}}]}}', 'success', NULL, NULL, '{{}}', {t}, {t}, NULL);
+
+        -- 3. Blank topic name: first user message has invalid second part (undecodable), second user has attachment
+        INSERT INTO topic VALUES ('blank-bad-first', '', 'bb-u2', {t} + 2, {t} + 2, NULL, {t} + 20);
+        INSERT INTO message VALUES
+          ('bb-r', 'blank-bad-first', NULL, 'root', '{{\"parts\":[]}}', 'success', NULL, NULL, '{{}}', {t}, {t}, NULL),
+          ('bb-u1', 'blank-bad-first', 'bb-r', 'user', '{{\"parts\":[{{\"type\":\"text\",\"text\":\"Must Not Win\"}},{{\"type\":123}}]}}', 'success', NULL, NULL, '{{}}', {t}, {t}, NULL),
+          ('bb-u2', 'blank-bad-first', 'bb-u1', 'user', '{{\"parts\":[{{\"type\":\"file\",\"filename\":\"report.pdf\",\"url\":\"file:///report.pdf\",\"mediaType\":\"application/pdf\"}}]}}', 'success', NULL, NULL, '{{}}', {t}, {t}, NULL);
+
+        -- 4. Topic with empty active_node_id (skipped)
+        INSERT INTO topic VALUES ('empty-active', 'No Active', '', {t} + 3, {t} + 3, NULL, {t} + 3);
+
+        -- 5. Corrupt topics: cycle, missing node, invalid root parent, missing root
+        INSERT INTO topic VALUES
+          ('corrupt-cycle', 'Cycle', 'cyc-1', {t} + 4, {t} + 4, NULL, {t} + 4),
+          ('corrupt-missing', 'Missing', 'miss-1', {t} + 5, {t} + 5, NULL, {t} + 5),
+          ('corrupt-root', 'Bad Root', 'br-r', {t} + 6, {t} + 6, NULL, {t} + 6),
+          ('corrupt-noroot', 'No Root', 'nr-u', {t} + 7, {t} + 7, NULL, {t} + 7);
+        INSERT INTO message VALUES
+          ('cyc-1', 'corrupt-cycle', 'cyc-2', 'user', '{{\"parts\":[]}}', 'success', NULL, NULL, '{{}}', {t}, {t}, NULL),
+          ('cyc-2', 'corrupt-cycle', 'cyc-1', 'user', '{{\"parts\":[]}}', 'success', NULL, NULL, '{{}}', {t}, {t}, NULL),
+          ('br-r', 'corrupt-root', 'parent-x', 'root', '{{\"parts\":[]}}', 'success', NULL, NULL, '{{}}', {t}, {t}, NULL),
+          ('nr-u', 'corrupt-noroot', NULL, 'user', '{{\"parts\":[{{\"type\":\"text\",\"text\":\"Orphan\"}}]}}', 'success', NULL, NULL, '{{}}', {t}, {t}, NULL);
+
+        -- 6. Agent session: assistant usage-only message + tool/image/data parts + malformed rows + system role
+        INSERT INTO agent_session VALUES ('rich-agent', '', 'ws1', {t} + 8, {t} + 8, NULL, {t} + 80);
+        INSERT INTO agent_session_message VALUES
+          ('ra-sys', 'rich-agent', 'system', '{{\"parts\":[{{\"type\":\"text\",\"text\":\"System\"}}]}}', 'success', NULL, NULL, '{{}}', 1, 1, NULL),
+          ('ra-empty', 'rich-agent', 'user', '{{\"parts\":[{{\"type\":\"text\",\"text\":\"<system-reminder>only</system-reminder>\"}}]}}', 'success', NULL, NULL, '{{}}', 2, 2, NULL),
+          ('ra-tool', 'rich-agent', 'user', '{{\"parts\":[{{\"type\":\"tool-bash\",\"toolCallId\":\"c1\",\"state\":\"output-available\"}}]}}', 'success', NULL, NULL, '{{}}', 3, 3, NULL),
+          ('ra-data', 'rich-agent', 'user', '{{\"parts\":[{{\"type\":\"data-code\",\"data\":{{\"content\":\"Code Title\"}}}}]}}', 'success', NULL, NULL, '{{}}', 4, 4, NULL),
+          ('ra-usage', 'rich-agent', 'assistant', '{{\"parts\":[]}}', 'success', 'openai::gpt-4.1', NULL, '{{\"inputTokens\":15,\"outputTokens\":5}}', 5, 5, NULL),
+          ('ra-bad-json', 'rich-agent', 'assistant', 'not-valid-json', 'success', NULL, NULL, '{{}}', 6, 6, NULL),
+          ('ra-img', 'rich-agent', 'assistant', '{{\"parts\":[{{\"type\":\"file\",\"url\":\"data:image/png;base64,AA==\",\"mediaType\":\"image/png\"}}]}}', 'success', NULL, NULL, '{{}}', 7, 7, NULL);
+
+        -- 7. Agent session with only empty messages (skipped)
+        INSERT INTO agent_session VALUES ('empty-agent', 'Empty', 'ws1', {t} + 9, {t} + 9, NULL, {t} + 9);
+        INSERT INTO agent_session_message VALUES
+          ('ea-1', 'empty-agent', 'user', '{{\"parts\":[]}}', 'success', NULL, NULL, '{{}}', 1, 1, NULL),
+          ('ea-2', 'empty-agent', 'assistant', '{{\"parts\":[{{\"type\":\"reasoning\",\"text\":\"   \"}}]}}', 'success', NULL, NULL, '{{}}', 2, 2, NULL);
+
+        -- 8. Agent session with invalid message_snapshot JSON (failure isolation)
+        INSERT INTO agent_session VALUES ('bad-snapshot', 'Bad Snapshot', 'ws1', {t} + 10, {t} + 10, NULL, {t} + 10);
+        INSERT INTO agent_session_message VALUES
+          ('bs-a', 'bad-snapshot', 'assistant', '{{\"parts\":[{{\"type\":\"text\",\"text\":\"Hi\"}}]}}', 'success', NULL, '{{invalid', '{{}}', 1, 1, NULL);"
+    ))
+    .unwrap();
+    drop(conn);
+
+    let reader = crate::providers::sqlite::connection::connect(&db).unwrap();
+    let actual = cherry::sessions(&reader, &db, None, None).unwrap();
+    let expected =
+        cherry::reference_sessions(&reader, &db, None, None).unwrap();
+
+    let project = |sessions: &[Session]| {
+        sessions
+            .iter()
+            .map(|s| {
+                (
+                    s.id.clone(),
+                    s.title.clone(),
+                    s.model.clone(),
+                    s.message_count,
+                    s.created_at,
+                    s.updated_at,
+                    s.directory.clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(project(&actual.sessions), project(&expected.sessions));
+    assert_eq!(actual.sessions.len(), 4);
+
+    let actual_failures: Vec<(&str, String)> = actual
+        .failures
+        .iter()
+        .map(|f| (f.source.as_str(), f.error.to_string()))
+        .collect();
+    let expected_failures: Vec<(&str, String)> = expected
+        .failures
+        .iter()
+        .map(|f| (f.source.as_str(), f.error.to_string()))
+        .collect();
+    assert_eq!(actual_failures, expected_failures);
+    assert_eq!(actual_failures.len(), 5);
+}
