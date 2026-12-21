@@ -135,6 +135,8 @@ pub struct Args {
     pub frontmatter: bool,
     #[arg(long)]
     pub readable_names: bool,
+    #[arg(long)]
+    pub open: bool,
     #[arg(long, value_parser = ["en", "zh"])]
     pub lang: Option<String>,
 }
@@ -223,6 +225,7 @@ const SUBCOMMAND_HELP: &[SubcommandHelp] = &[
             ("--output <DIR>", "CLI_OUTPUT_HELP"),
             ("--frontmatter", "CLI_FRONTMATTER_HELP"),
             ("--readable-names", "CLI_READABLE_NAMES_HELP"),
+            ("--open", "CLI_OPEN_HELP"),
             ("--no-metadata-summary", "CLI_NO_METADATA_SUMMARY_HELP"),
         ],
         notes_key: "CLI_SUBCMD_BROWSE_NOTES",
@@ -240,6 +243,7 @@ const SUBCOMMAND_HELP: &[SubcommandHelp] = &[
             ("--output <DIR>", "CLI_OUTPUT_HELP"),
             ("--frontmatter", "CLI_FRONTMATTER_HELP"),
             ("--readable-names", "CLI_READABLE_NAMES_HELP"),
+            ("--open", "CLI_OPEN_HELP"),
             ("--summary", "CLI_SUMMARY_HELP"),
             ("--message <LOCATOR>", "CLI_MESSAGE_HELP"),
             ("--before <N>", "CLI_BEFORE_HELP"),
@@ -255,6 +259,7 @@ const SUBCOMMAND_HELP: &[SubcommandHelp] = &[
         notes_key: "CLI_SUBCMD_EXPORT_NOTES",
         examples: &[
             "agent-dump export codex://<id> --format markdown --frontmatter --readable-names --output ./exports",
+            "agent-dump export codex://<id> --format html --open",
             "agent-dump codex://<id> --message <LOCATOR> --json",
             "agent-dump export -d 7 --format json,markdown",
         ],
@@ -569,6 +574,7 @@ pub fn command(zh: bool) -> clap::Command {
         ("format", "FORMAT"),
         ("frontmatter", "FRONTMATTER"),
         ("readable_names", "READABLE_NAMES"),
+        ("open", "OPEN"),
         ("head", "HEAD"),
         ("summary", "SUMMARY"),
         ("collect", "COLLECT"),

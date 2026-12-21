@@ -272,7 +272,10 @@ impl Provider for Cursor {
         Ok(self.database.exists().then(|| self.source_root()))
     }
     fn supports_format(&self, format: OutputFormat) -> bool {
-        matches!(format, OutputFormat::Json | OutputFormat::Print)
+        matches!(
+            format,
+            OutputFormat::Json | OutputFormat::Html | OutputFormat::Print
+        )
     }
 }
 

@@ -798,6 +798,7 @@ fn call_head_session(
         formats: Vec::new(),
         output: None,
         export: agent_dump_core::output::export::ExportOptions::default(),
+        open: false,
     };
     run_uri_tool("head", &operation, None, zh, warnings)
 }
@@ -830,6 +831,7 @@ fn call_read_session_page(
         formats: Vec::new(),
         output: None,
         export: agent_dump_core::output::export::ExportOptions::default(),
+        open: false,
     };
     run_uri_tool("read", &operation, Some(cache), zh, warnings)
 }
@@ -954,6 +956,7 @@ fn call_get_message_context(
         formats: vec![OutputFormat::Print],
         output: None,
         export: agent_dump_core::output::export::ExportOptions::default(),
+        open: false,
     };
     run_uri_tool("context", &operation, Some(cache), zh, warnings)
 }

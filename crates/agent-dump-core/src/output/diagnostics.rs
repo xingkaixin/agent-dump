@@ -299,6 +299,7 @@ impl Diagnostic {
         let supported = [
             OutputFormat::Json,
             OutputFormat::Markdown,
+            OutputFormat::Html,
             OutputFormat::Print,
             OutputFormat::Raw,
         ]

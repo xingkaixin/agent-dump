@@ -2,6 +2,7 @@
 pub enum OutputFormat {
     Json,
     Markdown,
+    Html,
     Raw,
     Print,
 }
@@ -11,6 +12,7 @@ impl OutputFormat {
         match self {
             Self::Json => "json",
             Self::Markdown => "markdown",
+            Self::Html => "html",
             Self::Raw => "raw",
             Self::Print => "print",
         }
@@ -23,6 +25,7 @@ pub fn parse(spec: &str) -> crate::Result<Vec<OutputFormat>> {
         let format = match value.trim().to_lowercase().as_str() {
             "json" => OutputFormat::Json,
             "markdown" | "md" => OutputFormat::Markdown,
+            "html" => OutputFormat::Html,
             "raw" => OutputFormat::Raw,
             "print" => OutputFormat::Print,
             _ => return Err(format!("Invalid output format: {value:?}").into()),

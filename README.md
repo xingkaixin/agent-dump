@@ -79,7 +79,7 @@ PRs are welcome to support additional AI coding tools. Except for MiniMax Code, 
 
 - **Find past work**: Full-text search across titles, messages, reasoning, and tool state; filter with `--here`, `provider:`, `role:`, `path:`, `file:`, `model:`, `has:error`, `has:subagent`, and `limit:`.
 - **Read in context**: Browse in a terminal TUI (`browse`), print a Session URI, page bounded JSON with cursors (`read`), or expose 5 read-only tools over local stdio MCP (`mcp`).
-- **Export for reuse**: Export sessions or cited message excerpts to JSON, Markdown, or raw formats, with optional YAML frontmatter (`--frontmatter`) and deterministic readable filenames (`--readable-names`).
+- **Export for reuse**: Export sessions or cited message excerpts to JSON, Markdown, self-contained HTML (`--format html --open`), or raw formats, with optional YAML frontmatter (`--frontmatter`) and deterministic readable filenames (`--readable-names`).
 - **Summarize work**: Run `collect` with built-in AI summarization, or hand off a deterministic pre-sliced input pack (`--emit-bundle`) or prompt (`--emit-prompt`) to an external Agent.
 - **Automate reliably**: Stable `--json` envelopes (`schema_version: 1`) with explicit `ok`/`partial`/`error` status, unknown counts kept explicit, and strictly read-only source access.
 
@@ -188,6 +188,7 @@ agent-dump search 'database locked' --locate --json -q 'provider:codex'
 # Print directly to terminal, or export to files
 agent-dump codex://SESSION_ID
 agent-dump export codex://SESSION_ID --format json,markdown --frontmatter --readable-names --output ./sessions
+agent-dump export codex://SESSION_ID --format html --open --output ./sessions
 agent-dump export codex://SESSION_ID --format json --summary --output ./sessions
 agent-dump export --here --format markdown --frontmatter --readable-names --output ./sessions
 
@@ -224,6 +225,10 @@ Both flags are opt-in (default off, leaving existing exports unchanged) and work
 ```bash
 agent-dump export codex://SESSION_ID --format markdown --frontmatter --readable-names --output ~/Obsidian/AI-Sessions
 ```
+
+### Offline HTML export (`--format html` & `--open`)
+
+`--format html` renders a session or `--message` excerpt into a standalone, zero-network HTML5 page with collapsible tool calls, reasoning traces, turn navigation, and light/dark themes. Pass `--open` alongside `html` in `--format` to open the exported page in your default browser (at most one tab on batch exports; headless environments emit a warning without failing the export).
 
 ### Local stdio MCP server
 

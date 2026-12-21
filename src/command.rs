@@ -310,6 +310,7 @@ fn mcp_conflict_error(args: &Args, zh: bool) -> Option<String> {
         (args.output.is_some(), "--output"),
         (args.frontmatter, "--frontmatter"),
         (args.readable_names, "--readable-names"),
+        (args.open, "--open"),
         (args.save.is_some(), "--save"),
         (args.dry_run, "--dry-run"),
         (args.emit_prompt, "--emit-prompt"),
@@ -336,7 +337,7 @@ fn export_format_option_error(
     formats: &[output_formats::OutputFormat],
     zh: bool,
 ) -> Option<String> {
-    if !args.frontmatter && !args.readable_names {
+    if !args.frontmatter && !args.readable_names && !args.open {
         return None;
     }
     let writes_files = formats
@@ -346,6 +347,7 @@ fn export_format_option_error(
         let options: Vec<_> = [
             (args.frontmatter, "--frontmatter"),
             (args.readable_names, "--readable-names"),
+            (args.open, "--open"),
         ]
         .into_iter()
         .filter_map(|(present, label)| present.then_some(label))
@@ -360,6 +362,9 @@ fn export_format_option_error(
         && !formats.contains(&output_formats::OutputFormat::Markdown)
     {
         return Some(i18n::t("FRONTMATTER_REQUIRES_MARKDOWN", zh, &[]));
+    }
+    if args.open && !formats.contains(&output_formats::OutputFormat::Html) {
+        return Some(i18n::t("OPEN_REQUIRES_HTML", zh, &[]));
     }
     None
 }
@@ -377,6 +382,7 @@ fn export_option_error(args: &Args, mode: Mode, zh: bool) -> Option<String> {
     let export_flags: Vec<_> = [
         (args.frontmatter, "--frontmatter"),
         (args.readable_names, "--readable-names"),
+        (args.open, "--open"),
     ]
     .into_iter()
     .filter_map(|(present, label)| present.then_some(label))
@@ -442,6 +448,7 @@ fn stderr_error(args: &Args, mode: Mode, zh: bool) -> Option<String> {
             (args.output.is_some(), "--output"),
             (args.frontmatter, "--frontmatter"),
             (args.readable_names, "--readable-names"),
+            (args.open, "--open"),
             (args.emit_prompt, "--emit-prompt"),
             (args.emit_bundle, "--emit-bundle"),
             (args.dry_run, "--dry-run"),
@@ -588,13 +595,15 @@ fn stderr_error(args: &Args, mode: Mode, zh: bool) -> Option<String> {
             && (args.format.is_some()
                 || args.output.is_some()
                 || args.frontmatter
-                || args.readable_names)
+                || args.readable_names
+                || args.open)
         {
             let export_opts: Vec<_> = [
                 (args.format.is_some(), "--format"),
                 (args.output.is_some(), "--output"),
                 (args.frontmatter, "--frontmatter"),
                 (args.readable_names, "--readable-names"),
+                (args.open, "--open"),
             ]
             .into_iter()
             .filter_map(|(present, label)| present.then_some(label))
@@ -1058,6 +1067,7 @@ fn interactive(
             frontmatter: args.frontmatter,
             readable_names: args.readable_names,
         },
+        open: args.open,
     };
     if browse {
         crate::workflows::browse::run(&operation, zh, out, &mut io::stderr())
@@ -1102,6 +1112,7 @@ fn uri(
                 format,
                 output_formats::OutputFormat::Json
                     | output_formats::OutputFormat::Markdown
+                    | output_formats::OutputFormat::Html
             )
         })
     {
@@ -1133,6 +1144,7 @@ fn uri(
                 frontmatter: args.frontmatter,
                 readable_names: args.readable_names,
             },
+            open: args.open,
         },
         zh,
         out,
