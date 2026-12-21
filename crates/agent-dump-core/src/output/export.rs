@@ -335,21 +335,41 @@ fn write_redacted_jsonl(
     bytes: &[u8],
     writer: &mut impl Write,
 ) -> crate::Result<usize> {
-    let text = String::from_utf8_lossy(bytes);
     let mut total = 0usize;
-    for chunk in text.split_inclusive('\n') {
-        let (body, ending) = chunk.strip_suffix("\r\n").map_or_else(
+    for chunk in bytes.split_inclusive(|&b| b == b'\n') {
+        let (body, ending) = chunk.strip_suffix(b"\r\n").map_or_else(
             || {
                 chunk
-                    .strip_suffix('\n')
-                    .map_or((chunk, ""), |line| (line, "\n"))
+                    .strip_suffix(b"\n")
+                    .map_or((chunk, &[][..]), |line| (line, &b"\n"[..]))
             },
-            |line| (line, "\r\n"),
+            |line| (line, &b"\r\n"[..]),
         );
-        let (redacted, count) = crate::output::redact::redact_jsonl_line(body);
-        total += count;
-        writer.write_all(redacted.as_bytes())?;
-        writer.write_all(ending.as_bytes())?;
+        if let Ok(line) = std::str::from_utf8(body) {
+            let (redacted, count) =
+                crate::output::redact::redact_jsonl_line(line);
+            total += count;
+            if count > 0 {
+                writer.write_all(redacted.as_bytes())?;
+            } else {
+                writer.write_all(body)?;
+            }
+        } else {
+            for utf8_chunk in body.utf8_chunks() {
+                let valid = utf8_chunk.valid();
+                if !valid.is_empty() {
+                    let (redacted, count) =
+                        crate::output::redact::redact_text(valid);
+                    total += count;
+                    writer.write_all(redacted.as_bytes())?;
+                }
+                let invalid = utf8_chunk.invalid();
+                if !invalid.is_empty() {
+                    writer.write_all(invalid)?;
+                }
+            }
+        }
+        writer.write_all(ending)?;
     }
     Ok(total)
 }
@@ -1020,5 +1040,24 @@ mod tests {
         for secret in secrets {
             assert!(md_plain_text.contains(secret));
         }
+    }
+
+    #[test]
+    fn write_redacted_jsonl_preserves_invalid_utf8_bytes() {
+        let input = b"{\"ok\":true}\ninvalid\n\xff\n{\"partial\":";
+        let mut out = Vec::new();
+        let count = write_redacted_jsonl(input, &mut out).unwrap();
+        assert_eq!(count, 0);
+        assert_eq!(out, input);
+
+        let aws = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
+        let mut mixed = Vec::new();
+        mixed.extend_from_slice(b"\xff key=");
+        mixed.extend_from_slice(aws.as_bytes());
+        mixed.extend_from_slice(b" \xfe\r\n");
+        let mut mixed_out = Vec::new();
+        let mixed_count = write_redacted_jsonl(&mixed, &mut mixed_out).unwrap();
+        assert_eq!(mixed_count, 1);
+        assert_eq!(mixed_out, b"\xff key=[REDACTED:aws-access-key] \xfe\r\n");
     }
 }
