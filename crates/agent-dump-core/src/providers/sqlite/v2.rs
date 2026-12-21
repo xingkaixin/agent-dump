@@ -113,6 +113,17 @@ pub fn read(
         total_output_tokens: output,
         message_count: messages.len(),
         total_tokens: Some(total),
+        total_cache_read_tokens: u64::try_from(integer(
+            &row["tokens_cache_read"],
+        ))
+        .unwrap_or(0),
+        total_cache_write_tokens: u64::try_from(integer(
+            &row["tokens_cache_write"],
+        ))
+        .unwrap_or(0),
+        has_recorded_cost: row["cost"]
+            .as_f64()
+            .is_some_and(|cost| cost.is_finite() && cost >= 0.0),
         extra: Map::default(),
     };
     let mut payload = current.payload(messages, stats);

@@ -166,7 +166,7 @@ Subcommands are the recommended CLI surface. Equivalent `--flag` forms and legac
 | `read-prompt <URI>` | `<URI> --read-prompt` | Emit on-demand reading instructions for an external Agent |
 | `collect [QUERY_URI]` | `--collect` | Summarize by date range, emit input bundle, or emit prompt |
 | `mcp` | `--mcp` | Run the strictly read-only local stdio MCP server |
-| `stats` | `--stats` | Session usage statistics (by creation time) |
+| `stats` | `--stats` | Session, token, and recorded cost statistics (`--group-by provider\|model\|day\|week\|month\|session`) |
 | `providers` | `--providers` | Show provider capability matrix and local search roots |
 | `config <view\|edit>` | `--config <view\|edit>` | View or edit `config.toml` |
 | `reindex` | `--reindex` | Rebuild the local SQLite FTS5 search index |
@@ -193,7 +193,7 @@ agent-dump export codex://SESSION_ID --format json --summary --output ./sessions
 agent-dump export --here --format markdown --frontmatter --readable-names --output ./sessions
 
 # Stats, provider roots, index maintenance, and config
-agent-dump stats --since 2026-03-01 --until 2026-03-31 --json
+agent-dump stats --since 2026-03-01 --until 2026-03-31 --group-by model --json
 agent-dump providers --json
 agent-dump reindex
 agent-dump config view

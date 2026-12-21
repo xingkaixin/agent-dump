@@ -245,11 +245,20 @@ fn add_usage(stats: &mut Stats, cost: f64, tokens: &Map<String, Value>) {
             .unwrap()
             + cost,
     );
+    if cost.is_finite() && cost > 0.0 {
+        stats.has_recorded_cost = true;
+    }
     let token = |name: &str| tokens.get(name).unwrap_or(&Value::Null);
     let cache = token("cache");
     for value in [token("input"), &cache["read"], &cache["write"]] {
         crate::compat::value::add_integer(&mut stats.total_input_tokens, value);
     }
+    stats.total_cache_read_tokens = stats
+        .total_cache_read_tokens
+        .saturating_add(cache["read"].as_u64().unwrap_or(0));
+    stats.total_cache_write_tokens = stats
+        .total_cache_write_tokens
+        .saturating_add(cache["write"].as_u64().unwrap_or(0));
     for value in [token("output"), token("reasoning")] {
         crate::compat::value::add_integer(
             &mut stats.total_output_tokens,

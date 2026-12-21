@@ -5,6 +5,10 @@ use crate::query::text::{Mode, TextQuery};
 use crate::query::transcript::SessionFacets;
 use crate::session::Session;
 use crate::session::cache::SessionSignal;
+use crate::session::usage::SessionUsage;
+use crate::session::usage_cache::{
+    UsageCache, UsageCacheEntry, fingerprint_from_signal,
+};
 use crate::storage::sqlite_cache::{self, OpenError};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
@@ -38,6 +42,7 @@ struct PreparedText {
     trigram_title: String,
     trigram_content: String,
     facets: SessionFacets,
+    usage: Option<SessionUsage>,
 }
 
 struct CandidateRow {
@@ -938,14 +943,24 @@ impl SearchIndex {
         Ok(results.pop().unwrap_or_default())
     }
 
+    pub fn update_groups(
+        &mut self,
+        groups: &[IndexGroup<'_>],
+        zh: bool,
+        warnings: &mut impl Write,
+    ) -> crate::Result<Vec<(usize, Vec<String>)>> {
+        self.update_groups_with_usage(groups, None, zh, warnings)
+    }
+
     #[allow(
         clippy::cast_precision_loss,
         clippy::too_many_lines,
         reason = "The shared SQLite schema stores timestamps as floating-point seconds"
     )]
-    pub fn update_groups(
+    pub fn update_groups_with_usage(
         &mut self,
         groups: &[IndexGroup<'_>],
+        usage_cache: Option<&mut UsageCache>,
         zh: bool,
         warnings: &mut impl Write,
     ) -> crate::Result<Vec<(usize, Vec<String>)>> {
@@ -953,10 +968,12 @@ impl SearchIndex {
             return Ok(Vec::new());
         }
         let observed = now();
+        let collect_usage = usage_cache.is_some();
         let mut stat_cache = HashMap::new();
         let mut indexed_by_group: Vec<HashMap<String, (String, f64)>> =
             Vec::with_capacity(groups.len());
-        let mut pending: Vec<(usize, &Session, String, u64)> = Vec::new();
+        let mut pending: Vec<(usize, &Session, String, String, u64)> =
+            Vec::new();
         let mut load_stmt = self.connection.prepare(
             "SELECT session_id, updated_signature, last_seen_at \
              FROM index_state WHERE agent = ?",
@@ -996,12 +1013,13 @@ impl SearchIndex {
             }
             let start_len = pending.len();
             for session in group.sessions {
-                let mut signature = SessionSignal::new_with_cache(
+                let base_signature = SessionSignal::new_with_cache(
                     group.provider,
                     session,
                     &mut stat_cache,
                 )
                 .signature();
+                let mut signature = base_signature.clone();
                 if let Some(version) = parser_signature_version(group.info.name)
                 {
                     signature.push_str(version);
@@ -1014,7 +1032,12 @@ impl SearchIndex {
                         .get(&session.source_path)
                         .and_then(|entry| entry.2)
                         .unwrap_or(0);
-                    pending.push((g, session, signature, size));
+                    let usage_fp = if collect_usage {
+                        fingerprint_from_signal(&base_signature)
+                    } else {
+                        String::new()
+                    };
+                    pending.push((g, session, signature, usage_fp, size));
                 }
             }
             let group_pending = pending.len() - start_len;
@@ -1040,18 +1063,18 @@ impl SearchIndex {
             return Ok(vec![(0, Vec::new()); groups.len()]);
         }
         let mut seen_keys = HashSet::with_capacity(pending.len());
-        let has_duplicates = pending.iter().any(|&(g, session, _, _)| {
+        let has_duplicates = pending.iter().any(|&(g, session, _, _, _)| {
             !seen_keys.insert((g, session.id.as_str()))
         });
         let mut path_counts: HashMap<&Path, usize> = HashMap::new();
-        for &(_, session, _, _) in &pending {
+        for &(_, session, _, _, _) in &pending {
             *path_counts
                 .entry(session.source_path.as_path())
                 .or_insert(0) += 1;
         }
         let estimated_bytes: Vec<usize> = pending
             .iter()
-            .map(|&(_, session, _, size)| {
+            .map(|&(_, session, _, _, size)| {
                 let unknown_expanded = size == 0
                     || crate::storage::zstd::compressed(&session.source_path)
                     || session
@@ -1074,7 +1097,7 @@ impl SearchIndex {
             .collect();
         let mut dispatch: Vec<usize> = (0..pending.len()).collect();
         if !has_duplicates {
-            dispatch.sort_by(|&a, &b| pending[b].3.cmp(&pending[a].3));
+            dispatch.sort_by(|&a, &b| pending[b].4.cmp(&pending[a].4));
         }
         let mut added = vec![0usize; groups.len()];
         let mut failed_by_idx: Vec<(usize, usize, String)> = Vec::new();
@@ -1082,6 +1105,7 @@ impl SearchIndex {
             usize,
             Vec<crate::providers::contract::RecoverableDiagnostic>,
         )> = Vec::new();
+        let mut usage_entries: Vec<UsageCacheEntry> = Vec::new();
         let workers = if has_duplicates {
             1
         } else {
@@ -1116,7 +1140,7 @@ impl SearchIndex {
                         else {
                             break;
                         };
-                        let (g, session, _, _) = pending[idx];
+                        let (g, session, _, _, _) = pending[idx];
                         let mut diagnostics = Vec::new();
                         let prepared = groups[g]
                             .provider
@@ -1147,6 +1171,12 @@ impl SearchIndex {
                                     session,
                                     &data,
                                 );
+                                let usage = collect_usage.then(|| {
+                                    SessionUsage::from_session_data(
+                                        &data,
+                                        &session.model,
+                                    )
+                                });
                                 PreparedText {
                                     raw,
                                     hash,
@@ -1156,6 +1186,7 @@ impl SearchIndex {
                                     trigram_title,
                                     trigram_content,
                                     facets,
+                                    usage,
                                 }
                             });
                         if let Ok(ref prepared) = prepared {
@@ -1234,7 +1265,8 @@ impl SearchIndex {
                     in_tx = true;
                 }
                 let step = (|| -> crate::Result<()> {
-                    let (g, session, ref signature, _) = pending[idx];
+                    let (g, session, ref signature, ref usage_fp, _) =
+                        pending[idx];
                     let info = groups[g].info;
                     let latest = select_latest
                         .query_row(params![info.name, session.id], |r| {
@@ -1334,6 +1366,14 @@ impl SearchIndex {
                             prepared.trigram_content
                         ])?;
                     }
+                    if let Some(usage) = prepared.usage {
+                        usage_entries.push(UsageCacheEntry {
+                            provider: info.name.to_owned(),
+                            session_id: session.id.clone(),
+                            fingerprint: usage_fp.clone(),
+                            usage,
+                        });
+                    }
                     added[g] += 1;
                     batch_bytes += doc_bytes;
                     if batch_bytes >= BATCH_BYTES {
@@ -1355,6 +1395,9 @@ impl SearchIndex {
             }
             Ok(())
         })?;
+        if let Some(cache) = usage_cache {
+            cache.put_batch(&usage_entries);
+        }
         diags_by_idx.sort_by_key(|(idx, _)| *idx);
         for (_, diagnostics) in diags_by_idx {
             for diagnostic in &diagnostics {

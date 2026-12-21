@@ -462,6 +462,14 @@ pub fn read(
         for key in ["cache_read_input_tokens", "cache_creation_input_tokens"] {
             stats.add_tokens(tokens(key), &Value::Null)?;
         }
+        stats.total_cache_read_tokens =
+            stats.total_cache_read_tokens.saturating_add(
+                tokens("cache_read_input_tokens").as_u64().unwrap_or(0),
+            );
+        stats.total_cache_write_tokens =
+            stats.total_cache_write_tokens.saturating_add(
+                tokens("cache_creation_input_tokens").as_u64().unwrap_or(0),
+            );
     }
     Ok(session.payload(messages, stats))
 }

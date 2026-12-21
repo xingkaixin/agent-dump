@@ -281,6 +281,7 @@ pub fn read(
 struct Usage {
     tokens: [i64; 5],
     cost: f64,
+    has_cost: bool,
 }
 
 impl Usage {
@@ -294,10 +295,13 @@ impl Usage {
         ]) {
             *total = total.saturating_add(count(&row[field]));
         }
-        self.cost += row["cost_usd"]
+        if let Some(cost) = row["cost_usd"]
             .as_f64()
-            .filter(|cost| *cost > 0.0)
-            .unwrap_or(0.0);
+            .filter(|cost| cost.is_finite() && *cost >= 0.0)
+        {
+            self.has_cost = true;
+            self.cost += cost;
+        }
     }
 }
 
@@ -360,7 +364,10 @@ fn attach(messages: &mut [Message], usage: &[Value]) -> Stats {
         let tokens = session.tokens;
         stats.total_input_tokens = tokens[0].into();
         stats.total_output_tokens = tokens[1].into();
+        stats.total_cache_read_tokens = u64::try_from(tokens[3]).unwrap_or(0);
+        stats.total_cache_write_tokens = u64::try_from(tokens[4]).unwrap_or(0);
         stats.total_cost = crate::compat::json::float(session.cost);
+        stats.has_recorded_cost = session.has_cost;
         stats.total_tokens =
             Some(tokens.into_iter().fold(0_i64, i64::saturating_add).into());
     }

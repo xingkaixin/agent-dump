@@ -166,7 +166,7 @@ npx skills add xingkaixin/agent-dump
 | `read-prompt <URI>` | `<URI> --read-prompt` | 生成供外部 Agent 按需读取的提示词 |
 | `collect [QUERY_URI]` | `--collect` | 按日期汇总、生成输入包或外部提示词 |
 | `mcp` | `--mcp` | 启动严格只读的本地 stdio MCP 服务器 |
-| `stats` | `--stats` | 查看会话使用统计（按创建时间） |
+| `stats` | `--stats` | 会话、Token 与已记录费用统计（支持 `--group-by provider\|model\|day\|week\|month\|session`） |
 | `providers` | `--providers` | 查看 Provider 能力矩阵与本地搜索路径 |
 | `config <view\|edit>` | `--config <view\|edit>` | 查看或编辑 `config.toml` |
 | `reindex` | `--reindex` | 强制重建本地 SQLite FTS5 索引 |
@@ -193,7 +193,7 @@ agent-dump export codex://SESSION_ID --format json --summary --output ./sessions
 agent-dump export --here --format markdown --frontmatter --readable-names --output ./sessions
 
 # 统计、Provider 检查、索引重建与配置管理
-agent-dump stats --since 2026-03-01 --until 2026-03-31 --json
+agent-dump stats --since 2026-03-01 --until 2026-03-31 --group-by model --json
 agent-dump providers --json
 agent-dump reindex
 agent-dump config view

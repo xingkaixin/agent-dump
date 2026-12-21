@@ -1,9 +1,36 @@
 use crate::collect::model as collect_model;
 use agent_dump_core::output::i18n::t;
-use clap::{CommandFactory, FromArgMatches, Parser};
+use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::path::PathBuf;
+
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum, serde::Serialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum StatsGroupBy {
+    #[default]
+    Provider,
+    Model,
+    Day,
+    Week,
+    Month,
+    Session,
+}
+
+impl StatsGroupBy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Provider => "provider",
+            Self::Model => "model",
+            Self::Day => "day",
+            Self::Week => "week",
+            Self::Month => "month",
+            Self::Session => "session",
+        }
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -52,6 +79,8 @@ pub struct Args {
     pub search: Option<String>,
     #[arg(long)]
     pub stats: bool,
+    #[arg(long, value_enum, value_name = "GROUP")]
+    pub group_by: Option<StatsGroupBy>,
     #[arg(long, alias = "capabilities")]
     pub providers: bool,
     #[arg(long, value_parser = ["view", "edit"])]
@@ -315,12 +344,14 @@ const SUBCOMMAND_HELP: &[SubcommandHelp] = &[
             ("--until <DATE>", "CLI_UNTIL_HELP"),
             ("-q, --query <QUERY>", "CLI_QUERY_HELP"),
             ("--here", "CLI_HERE_HELP"),
+            ("--group-by <GROUP>", "CLI_GROUP_BY_HELP"),
             ("--json", "CLI_JSON_HELP"),
         ],
         notes_key: "CLI_SUBCMD_STATS_NOTES",
         examples: &[
             "agent-dump stats --since 2026-01-01 --until 2026-01-31",
-            "agent-dump stats -d 30 -q \"provider:codex\" --json",
+            "agent-dump stats -d 30 --group-by day",
+            "agent-dump stats -d 30 -q \"provider:codex\" --group-by model --json",
         ],
     },
     SubcommandHelp {
@@ -508,6 +539,7 @@ pub fn normalize_arguments(args: Vec<OsString>) -> Vec<OsString> {
                         | "--until"
                         | "--save"
                         | "--verify-manifest"
+                        | "--group-by"
                         | "-p"
                         | "--page-size"
                 );
@@ -552,6 +584,7 @@ pub fn command(zh: bool) -> clap::Command {
         ("emit_bundle", "EMIT_BUNDLE"),
         ("verify_manifest", "VERIFY_MANIFEST"),
         ("stats", "STATS"),
+        ("group_by", "GROUP_BY"),
         ("providers", "PROVIDERS"),
         ("shortcut", "SHORTCUT"),
         ("since", "SINCE"),

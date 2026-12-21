@@ -10,6 +10,8 @@ use std::collections::{HashMap, HashSet};
 struct PrunedUsage {
     input: serde_json::Number,
     output: serde_json::Number,
+    cache_read: u64,
+    cache_write: u64,
     total: serde_json::Number,
     cost: Option<f64>,
 }
@@ -19,6 +21,8 @@ impl PrunedUsage {
         Self {
             input: 0.into(),
             output: 0.into(),
+            cache_read: 0,
+            cache_write: 0,
             total: 0.into(),
             cost: None,
         }
@@ -29,6 +33,12 @@ impl PrunedUsage {
         add_integer(&mut self.input, &Value::Number(parsed.input));
         add_integer(&mut self.output, &Value::Number(parsed.visible_output));
         add_integer(&mut self.output, &Value::Number(parsed.reasoning));
+        self.cache_read = self
+            .cache_read
+            .saturating_add(parsed.cache_read.as_u64().unwrap_or(0));
+        self.cache_write = self
+            .cache_write
+            .saturating_add(parsed.cache_write.as_u64().unwrap_or(0));
         add_integer(&mut self.total, &Value::Number(parsed.total));
         if let Some(cost) = parsed.cost.filter(|cost| *cost > 0.0) {
             *self.cost.get_or_insert(0.0) += cost;
@@ -371,11 +381,19 @@ fn stats(messages: &[Message], pruned: &PrunedUsage) -> crate::Result<Stats> {
     };
     let mut total_tokens = serde_json::Number::from(0);
     let mut total_cost = None;
+    let mut cache_read = pruned.cache_read;
+    let mut cache_write = pruned.cache_write;
     for message in messages {
         let tokens = |key| message.tokens.get(key).unwrap_or(&Value::Null);
         stats.add_tokens(tokens("input"), tokens("output"))?;
         add_integer(&mut stats.total_output_tokens, tokens("reasoning"));
         add_integer(&mut total_tokens, tokens("total"));
+        if let Some(cache) = message.tokens.get("cache") {
+            cache_read =
+                cache_read.saturating_add(cache["read"].as_u64().unwrap_or(0));
+            cache_write = cache_write
+                .saturating_add(cache["write"].as_u64().unwrap_or(0));
+        }
         if message.cost.is_f64() {
             *total_cost.get_or_insert(0.0) +=
                 message.cost.as_f64().unwrap_or_default();
@@ -394,8 +412,11 @@ fn stats(messages: &[Message], pruned: &PrunedUsage) -> crate::Result<Stats> {
         *total_cost.get_or_insert(0.0) += cost;
     }
     stats.total_tokens = Some(total_tokens);
+    stats.total_cache_read_tokens = cache_read;
+    stats.total_cache_write_tokens = cache_write;
     if let Some(cost) = total_cost {
         stats.total_cost = crate::compat::json::float(cost);
+        stats.has_recorded_cost = true;
     }
     Ok(stats)
 }
