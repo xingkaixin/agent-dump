@@ -8,6 +8,8 @@ use crate::providers::files::{
     self as file_sessions, SourceFiles, SourceRoots,
 };
 use crate::session::{Session, SessionData, Stats};
+use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 pub struct GeminiCli {
@@ -38,41 +40,73 @@ fn is_source(base: &Path, path: &Path) -> bool {
         })
 }
 
-fn directory(base: &Path, path: &Path) -> crate::Result<String> {
-    let Some(project) = path
-        .strip_prefix(base)
-        .ok()
-        .and_then(|relative| relative.components().next())
-    else {
-        return Ok(String::new());
-    };
-    let marker = base.join(project).join(".project_root");
-    match std::fs::read_to_string(&marker) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Ok(String::new())
+#[derive(Default)]
+struct ProjectRoots {
+    cache: HashMap<OsString, String>,
+    #[cfg(test)]
+    reads: usize,
+}
+
+impl ProjectRoots {
+    fn resolve(&mut self, base: &Path, path: &Path) -> crate::Result<String> {
+        let Some(project) = path
+            .strip_prefix(base)
+            .ok()
+            .and_then(|relative| relative.components().next())
+        else {
+            return Ok(String::new());
+        };
+        let key = project.as_os_str();
+        if let Some(cached) = self.cache.get(key) {
+            return Ok(cached.clone());
         }
-        result => Ok(crate::storage::source_io::at(&marker, result)?
-            .trim()
-            .to_owned()),
+        #[cfg(test)]
+        {
+            self.reads += 1;
+        }
+        let marker = base.join(project).join(".project_root");
+        let resolved = match std::fs::read_to_string(&marker) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                String::new()
+            }
+            result => crate::storage::source_io::at(&marker, result)?
+                .trim()
+                .to_owned(),
+        };
+        self.cache.insert(key.to_os_string(), resolved.clone());
+        Ok(resolved)
     }
 }
 
-fn scan(base: &Path, path: &Path) -> crate::Result<Option<Session>> {
-    let Some(chat) = chat::read(path)? else {
+fn build_session(
+    base: &Path,
+    path: &Path,
+    meta: chat::ChatMeta,
+    project_roots: &mut ProjectRoots,
+) -> crate::Result<Session> {
+    Ok(Session {
+        directory: project_roots.resolve(base, path)?,
+        model: meta.model.unwrap_or_default(),
+        message_count: Some(meta.message_count),
+        ..Session::new(
+            meta.id,
+            meta.title.unwrap_or_else(|| "Untitled Session".into()),
+            path.to_owned(),
+            meta.created,
+            meta.updated,
+        )
+    })
+}
+
+fn scan(
+    base: &Path,
+    path: &Path,
+    project_roots: &mut ProjectRoots,
+) -> crate::Result<Option<Session>> {
+    let Some(meta) = chat::scan_meta(path)? else {
         return Ok(None);
     };
-    Ok(Some(Session {
-        directory: directory(base, path)?,
-        model: chat.model.unwrap_or_default(),
-        message_count: Some(chat.messages.len()),
-        ..Session::new(
-            chat.id,
-            chat.title.unwrap_or_else(|| "Untitled Session".into()),
-            path.to_owned(),
-            chat.created,
-            chat.updated,
-        )
-    }))
+    build_session(base, path, meta, project_roots).map(Some)
 }
 
 impl GeminiCli {
@@ -114,13 +148,10 @@ impl GeminiCli {
         )
         .into())
     }
-}
-
-impl Provider for GeminiCli {
-    fn discover(
+    fn discover_with_roots(
         &mut self,
         window: Window,
-        _diagnostics: &mut DiagnosticSink<'_>,
+        project_roots: &mut ProjectRoots,
     ) -> crate::Result<Discovery> {
         let (base, files) = self.files()?;
         file_sessions::discover(
@@ -128,15 +159,20 @@ impl Provider for GeminiCli {
             files,
             window,
             true,
-            |path| scan(&base, path),
-            |_, session, _| Ok(session),
+            chat::scan_meta,
+            |path, meta, _| {
+                let Some(meta) = meta else {
+                    return Ok(None);
+                };
+                build_session(&base, path, meta, project_roots).map(Some)
+            },
         )
     }
 
-    fn find(
+    fn find_with_roots(
         &mut self,
         id: &str,
-        _diagnostics: &mut DiagnosticSink<'_>,
+        project_roots: &mut ProjectRoots,
     ) -> crate::Result<Lookup> {
         let (base, files) = self.files()?;
         // Gemini CLI names a chat after the first eight characters of its id.
@@ -150,8 +186,28 @@ impl Provider for GeminiCli {
                     .and_then(|stem| stem.to_str())
                     .is_some_and(|stem| stem == id || stem.ends_with(prefix))
             },
-            |path| scan(&base, path),
+            |path| scan(&base, path, project_roots),
         )
+    }
+}
+
+impl Provider for GeminiCli {
+    fn discover(
+        &mut self,
+        window: Window,
+        _diagnostics: &mut DiagnosticSink<'_>,
+    ) -> crate::Result<Discovery> {
+        let mut project_roots = ProjectRoots::default();
+        self.discover_with_roots(window, &mut project_roots)
+    }
+
+    fn find(
+        &mut self,
+        id: &str,
+        _diagnostics: &mut DiagnosticSink<'_>,
+    ) -> crate::Result<Lookup> {
+        let mut project_roots = ProjectRoots::default();
+        self.find_with_roots(id, &mut project_roots)
     }
 
     fn read(
@@ -186,5 +242,114 @@ impl Provider for GeminiCli {
 
     fn select_source(&mut self) -> crate::Result<Option<&Path>> {
         self.roots.select()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn write_chat(path: &Path, id: &str, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let content = format!(
+            "{}\n{}\n{}\n",
+            json!({
+                "sessionId": id,
+                "projectHash": "hash",
+                "startTime": "2026-01-15T12:00:00.000Z",
+                "lastUpdated": "2026-01-15T12:01:00.000Z"
+            }),
+            json!({
+                "id": "u1",
+                "timestamp": "2026-01-15T12:00:00.000Z",
+                "type": "user",
+                "content": text
+            }),
+            json!({
+                "id": "g1",
+                "timestamp": "2026-01-15T12:01:00.000Z",
+                "type": "gemini",
+                "model": "gemini-2.5-pro",
+                "content": "reply"
+            })
+        );
+        std::fs::write(path, content).unwrap();
+    }
+
+    #[test]
+    fn discover_reads_project_root_once_per_project_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(".gemini");
+        let tmp = root.join("tmp");
+
+        let project_a = tmp.join("project-a");
+        std::fs::create_dir_all(project_a.join("chats")).unwrap();
+        std::fs::write(
+            project_a.join(".project_root"),
+            format!("{}\n", Path::new("/workspace/a").display()),
+        )
+        .unwrap();
+        for i in 0..4 {
+            write_chat(
+                &project_a.join("chats").join(format!("session-{i}.jsonl")),
+                &format!("sess-a-{i}"),
+                &format!("Prompt A {i}"),
+            );
+        }
+
+        let project_b = tmp.join("project-b");
+        std::fs::create_dir_all(project_b.join("chats")).unwrap();
+        for i in 0..3 {
+            write_chat(
+                &project_b.join("chats").join(format!("session-{i}.jsonl")),
+                &format!("sess-b-{i}"),
+                &format!("Prompt B {i}"),
+            );
+        }
+
+        let mut provider = GeminiCli {
+            roots: SourceRoots::fixed(
+                root,
+                "tmp",
+                "data/gemini-cli",
+                "GEMINI_CLI_HOME/.gemini/tmp",
+            ),
+        };
+        let mut project_roots = ProjectRoots::default();
+        let discovery = provider
+            .discover_with_roots(Window::All, &mut project_roots)
+            .unwrap();
+        assert!(discovery.failures.is_empty());
+        assert_eq!(discovery.sessions.len(), 7);
+        assert_eq!(project_roots.reads, 2);
+
+        let a_count = discovery
+            .sessions
+            .iter()
+            .filter(|s| {
+                s.directory == Path::new("/workspace/a").to_string_lossy()
+            })
+            .count();
+        let b_count = discovery
+            .sessions
+            .iter()
+            .filter(|s| s.directory.is_empty())
+            .count();
+        assert_eq!(a_count, 4);
+        assert_eq!(b_count, 3);
+
+        // Also verify find() returns matching Session metadata.
+        let mut diagnostics = |_| Ok(());
+        let lookup = provider.find("sess-a-2", &mut diagnostics).unwrap();
+        let found = lookup.session.unwrap();
+        assert_eq!(found.id, "sess-a-2");
+        assert_eq!(found.title, "Prompt A 2");
+        assert_eq!(found.model, "gemini-2.5-pro");
+        assert_eq!(found.message_count, Some(2));
+        assert_eq!(
+            found.directory,
+            Path::new("/workspace/a").to_string_lossy()
+        );
     }
 }
