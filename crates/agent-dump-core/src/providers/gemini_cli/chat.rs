@@ -1147,6 +1147,32 @@ struct ContentPart {
     has_function_call: bool,
 }
 
+fn read_content_part_map<'de, A: MapAccess<'de>>(
+    mut map: A,
+) -> Result<ContentPart, A::Error> {
+    let mut part = ContentPart::default();
+    while let Some(key) = map.next_key_seed(KeySeed)? {
+        match key.as_ref() {
+            "text" => {
+                part.text = map
+                    .next_value_seed(OptStrSeed)?
+                    .map(std::borrow::Cow::into_owned);
+            }
+            "thought" => {
+                part.is_thought = map.next_value_seed(IsTrueSeed)?;
+            }
+            "functionCall" => {
+                let _ = map.next_value::<IgnoredAny>()?;
+                part.has_function_call = true;
+            }
+            _ => {
+                let _ = map.next_value::<IgnoredAny>()?;
+            }
+        }
+    }
+    Ok(part)
+}
+
 struct ContentPartSeed;
 
 impl<'de> DeserializeSeed<'de> for ContentPartSeed {
@@ -1183,30 +1209,9 @@ impl<'de> DeserializeSeed<'de> for ContentPartSeed {
 
             fn visit_map<A: MapAccess<'de>>(
                 self,
-                mut map: A,
+                map: A,
             ) -> Result<Self::Value, A::Error> {
-                let mut part = ContentPart::default();
-                while let Some(key) = map.next_key_seed(KeySeed)? {
-                    match key.as_ref() {
-                        "text" => {
-                            part.text = map
-                                .next_value_seed(OptStrSeed)?
-                                .map(std::borrow::Cow::into_owned);
-                        }
-                        "thought" => {
-                            part.is_thought =
-                                map.next_value_seed(IsTrueSeed)?;
-                        }
-                        "functionCall" => {
-                            let _ = map.next_value::<IgnoredAny>()?;
-                            part.has_function_call = true;
-                        }
-                        _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
-                        }
-                    }
-                }
-                Ok(part)
+                read_content_part_map(map)
             }
 
             ignore_other!(ContentPart::default(), int, bool, seq);
@@ -1289,29 +1294,9 @@ impl<'de> DeserializeSeed<'de> for ContentSeed {
 
             fn visit_map<A: MapAccess<'de>>(
                 self,
-                mut map: A,
+                map: A,
             ) -> Result<Self::Value, A::Error> {
-                let mut part = ContentPart::default();
-                while let Some(key) = map.next_key_seed(KeySeed)? {
-                    match key.as_ref() {
-                        "text" => {
-                            part.text = map
-                                .next_value_seed(OptStrSeed)?
-                                .map(std::borrow::Cow::into_owned);
-                        }
-                        "thought" => {
-                            part.is_thought =
-                                map.next_value_seed(IsTrueSeed)?;
-                        }
-                        "functionCall" => {
-                            let _ = map.next_value::<IgnoredAny>()?;
-                            part.has_function_call = true;
-                        }
-                        _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
-                        }
-                    }
-                }
+                let part = read_content_part_map(map)?;
                 let mut content = MetaContent::default();
                 if self.mode != ContentMode::UserOnly {
                     content.has_inline_thought = part.is_thought;
@@ -1596,6 +1581,166 @@ impl<'de> DeserializeSeed<'de> for OptPatchSeed {
     }
 }
 
+#[derive(Default)]
+struct MetaMessageBuilder {
+    id: Option<String>,
+    msg_type: Option<MsgType>,
+    timestamp: Option<Timestamp>,
+    model: Option<String>,
+    content: MetaContent,
+    display_content: Option<MetaContent>,
+    has_tool_calls: bool,
+    thoughts_survives: bool,
+    tokens_used: bool,
+}
+
+impl MetaMessageBuilder {
+    fn read_field<'de, A: MapAccess<'de>>(
+        &mut self,
+        key: &str,
+        map: &mut A,
+    ) -> Result<bool, A::Error> {
+        match key {
+            "id" => {
+                self.id = map
+                    .next_value_seed(OptStrSeed)?
+                    .map(std::borrow::Cow::into_owned);
+            }
+            "type" => {
+                let raw = map.next_value_seed(OptStrSeed)?;
+                self.msg_type = Some(parse_msg_type(raw.as_deref()));
+            }
+            "timestamp" => {
+                self.timestamp = map
+                    .next_value_seed(OptStrSeed)?
+                    .and_then(|s| crate::session::parse_timestamp(&s));
+            }
+            "model" => {
+                self.model = map
+                    .next_value_seed(OptStrSeed)?
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+            }
+            "content" => match self.msg_type {
+                Some(MsgType::Other) => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+                Some(MsgType::User) => {
+                    self.content = map
+                        .next_value_seed(ContentSeed {
+                            mode: ContentMode::UserOnly,
+                        })?
+                        .unwrap_or_default();
+                }
+                Some(MsgType::Gemini) => {
+                    self.content = map
+                        .next_value_seed(ContentSeed {
+                            mode: ContentMode::GeminiOnly,
+                        })?
+                        .unwrap_or_default();
+                }
+                None => {
+                    self.content = map
+                        .next_value_seed(ContentSeed {
+                            mode: ContentMode::Both,
+                        })?
+                        .unwrap_or_default();
+                }
+            },
+            "displayContent" => match self.msg_type {
+                Some(MsgType::Gemini | MsgType::Other) => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+                Some(MsgType::User) | None => {
+                    self.display_content =
+                        map.next_value_seed(ContentSeed {
+                            mode: ContentMode::UserOnly,
+                        })?;
+                }
+            },
+            "toolCalls" => {
+                self.has_tool_calls = map.next_value_seed(HasAnyElementSeed)?;
+            }
+            "thoughts" => {
+                self.thoughts_survives =
+                    map.next_value_seed(ThoughtsSurvivesSeed)?;
+            }
+            "tokens" => {
+                self.tokens_used = map.next_value_seed(TokensUsedSeed)?;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn finish(mut self) -> (Option<String>, MetaMessage) {
+        let msg_type = self.msg_type.unwrap_or(MsgType::Other);
+        if msg_type != MsgType::User {
+            self.content.user_text = String::new();
+            self.display_content = None;
+        } else if self.display_content.is_some() {
+            self.content.user_text = String::new();
+        }
+        (
+            self.id,
+            MetaMessage {
+                msg_type,
+                timestamp: self.timestamp,
+                model: self.model,
+                content: self.content,
+                display_content: self.display_content,
+                has_tool_calls: self.has_tool_calls,
+                thoughts_survives: self.thoughts_survives,
+                tokens_used: self.tokens_used,
+            },
+        )
+    }
+}
+
+impl MetaMerge {
+    fn read_field<'de, A: MapAccess<'de>>(
+        &mut self,
+        key: &str,
+        map: &mut A,
+    ) -> Result<bool, A::Error> {
+        match key {
+            "sessionId" => {
+                self.has_session_id = true;
+                self.session_id = map
+                    .next_value_seed(OptStrSeed)?
+                    .map(std::borrow::Cow::into_owned);
+            }
+            "projectHash" => {
+                self.has_project_hash =
+                    map.next_value_seed(OptStrSeed)?.is_some();
+            }
+            "startTime" => {
+                self.start_time = FieldUpdate::Set(
+                    map.next_value_seed(OptStrSeed)?
+                        .and_then(|s| crate::session::parse_timestamp(&s)),
+                );
+            }
+            "lastUpdated" => {
+                self.last_updated = FieldUpdate::Set(
+                    map.next_value_seed(OptStrSeed)?
+                        .and_then(|s| crate::session::parse_timestamp(&s)),
+                );
+            }
+            "summary" => {
+                self.summary = FieldUpdate::Set(
+                    map.next_value_seed(OptStrSeed)?
+                        .map(std::borrow::Cow::into_owned),
+                );
+            }
+            "messages" => {
+                self.messages = map.next_value_seed(OptMessagesSeed)?;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+}
+
 struct MetaMessageEntrySeed;
 
 impl<'de> DeserializeSeed<'de> for MetaMessageEntrySeed {
@@ -1620,117 +1765,14 @@ impl<'de> DeserializeSeed<'de> for MetaMessageEntrySeed {
                 self,
                 mut map: A,
             ) -> Result<Self::Value, A::Error> {
-                let mut id = None;
-                let mut msg_type: Option<MsgType> = None;
-                let mut timestamp = None;
-                let mut model = None;
-                let mut content = MetaContent::default();
-                let mut display_content = None;
-                let mut has_tool_calls = false;
-                let mut thoughts_survives = false;
-                let mut tokens_used = false;
-
+                let mut builder = MetaMessageBuilder::default();
                 while let Some(key) = map.next_key_seed(KeySeed)? {
-                    match key.as_ref() {
-                        "id" => {
-                            id = map
-                                .next_value_seed(OptStrSeed)?
-                                .map(std::borrow::Cow::into_owned);
-                        }
-                        "type" => {
-                            let raw = map.next_value_seed(OptStrSeed)?;
-                            msg_type = Some(parse_msg_type(raw.as_deref()));
-                        }
-                        "timestamp" => {
-                            timestamp =
-                                map.next_value_seed(OptStrSeed)?.and_then(
-                                    |s| crate::session::parse_timestamp(&s),
-                                );
-                        }
-                        "model" => {
-                            model = map
-                                .next_value_seed(OptStrSeed)?
-                                .map(|s| s.trim().to_owned())
-                                .filter(|s| !s.is_empty());
-                        }
-                        "content" => match msg_type {
-                            Some(MsgType::Other) => {
-                                let _ = map.next_value::<IgnoredAny>()?;
-                            }
-                            Some(MsgType::User) => {
-                                content = map
-                                    .next_value_seed(ContentSeed {
-                                        mode: ContentMode::UserOnly,
-                                    })?
-                                    .unwrap_or_default();
-                            }
-                            Some(MsgType::Gemini) => {
-                                content = map
-                                    .next_value_seed(ContentSeed {
-                                        mode: ContentMode::GeminiOnly,
-                                    })?
-                                    .unwrap_or_default();
-                            }
-                            None => {
-                                content = map
-                                    .next_value_seed(ContentSeed {
-                                        mode: ContentMode::Both,
-                                    })?
-                                    .unwrap_or_default();
-                            }
-                        },
-                        "displayContent" => match msg_type {
-                            Some(MsgType::Gemini | MsgType::Other) => {
-                                let _ = map.next_value::<IgnoredAny>()?;
-                            }
-                            Some(MsgType::User) | None => {
-                                display_content =
-                                    map.next_value_seed(ContentSeed {
-                                        mode: ContentMode::UserOnly,
-                                    })?;
-                            }
-                        },
-                        "toolCalls" => {
-                            has_tool_calls =
-                                map.next_value_seed(HasAnyElementSeed)?;
-                        }
-                        "thoughts" => {
-                            thoughts_survives =
-                                map.next_value_seed(ThoughtsSurvivesSeed)?;
-                        }
-                        "tokens" => {
-                            tokens_used =
-                                map.next_value_seed(TokensUsedSeed)?;
-                        }
-                        _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
-                        }
+                    if !builder.read_field(key.as_ref(), &mut map)? {
+                        let _ = map.next_value::<IgnoredAny>()?;
                     }
                 }
-
-                let Some(id) = id else {
-                    return Ok(None);
-                };
-                let resolved_type = msg_type.unwrap_or(MsgType::Other);
-                if resolved_type != MsgType::User {
-                    content.user_text = String::new();
-                    display_content = None;
-                } else if display_content.is_some() {
-                    content.user_text = String::new();
-                }
-                Ok(Some((
-                    id,
-                    MetaMessage {
-                        msg_type: resolved_type,
-                        timestamp,
-                        model,
-                        content,
-                        display_content,
-                        has_tool_calls,
-                        thoughts_survives,
-                        tokens_used,
-                    },
-                )))
+                let (id, message) = builder.finish();
+                Ok(id.map(|id| (id, message)))
             }
 
             ignore_other!(None, int, bool, str, seq);
@@ -1786,45 +1828,11 @@ fn read_merge_map<'de, A: MapAccess<'de>>(
     let mut merge = MetaMerge::default();
     let mut is_number = false;
     while let Some(key) = map.next_key_seed(KeySeed)? {
-        match key.as_ref() {
-            "$serde_json::private::Number" => {
-                let _ = map.next_value::<IgnoredAny>()?;
-                is_number = true;
-            }
-            "sessionId" => {
-                merge.has_session_id = true;
-                merge.session_id = map
-                    .next_value_seed(OptStrSeed)?
-                    .map(std::borrow::Cow::into_owned);
-            }
-            "projectHash" => {
-                merge.has_project_hash =
-                    map.next_value_seed(OptStrSeed)?.is_some();
-            }
-            "startTime" => {
-                merge.start_time = FieldUpdate::Set(
-                    map.next_value_seed(OptStrSeed)?
-                        .and_then(|s| crate::session::parse_timestamp(&s)),
-                );
-            }
-            "lastUpdated" => {
-                merge.last_updated = FieldUpdate::Set(
-                    map.next_value_seed(OptStrSeed)?
-                        .and_then(|s| crate::session::parse_timestamp(&s)),
-                );
-            }
-            "summary" => {
-                merge.summary = FieldUpdate::Set(
-                    map.next_value_seed(OptStrSeed)?
-                        .map(std::borrow::Cow::into_owned),
-                );
-            }
-            "messages" => {
-                merge.messages = map.next_value_seed(OptMessagesSeed)?;
-            }
-            _ => {
-                let _ = map.next_value::<IgnoredAny>()?;
-            }
+        if key == "$serde_json::private::Number" {
+            let _ = map.next_value::<IgnoredAny>()?;
+            is_number = true;
+        } else if !merge.read_field(key.as_ref(), &mut map)? {
+            let _ = map.next_value::<IgnoredAny>()?;
         }
     }
     Ok((!is_number).then_some(merge))
@@ -1921,15 +1929,7 @@ impl<'de> DeserializeSeed<'de> for MetaLineSeed {
                 let mut rewind_to = None;
                 let mut patch = None;
                 let mut set = None;
-                let mut id = None;
-                let mut msg_type: Option<MsgType> = None;
-                let mut timestamp = None;
-                let mut model = None;
-                let mut content = MetaContent::default();
-                let mut display_content = None;
-                let mut has_tool_calls = false;
-                let mut thoughts_survives = false;
-                let mut tokens_used = false;
+                let mut builder = MetaMessageBuilder::default();
                 let mut merge = MetaMerge::default();
 
                 while let Some(key) = map.next_key_seed(KeySeed)? {
@@ -1945,138 +1945,22 @@ impl<'de> DeserializeSeed<'de> for MetaLineSeed {
                         "$set" => {
                             set = map.next_value_seed(OptMergeSeed)?;
                         }
-                        "id" => {
-                            id = map
-                                .next_value_seed(OptStrSeed)?
-                                .map(std::borrow::Cow::into_owned);
-                        }
-                        "type" => {
-                            let raw = map.next_value_seed(OptStrSeed)?;
-                            msg_type = Some(parse_msg_type(raw.as_deref()));
-                        }
-                        "timestamp" => {
-                            timestamp =
-                                map.next_value_seed(OptStrSeed)?.and_then(
-                                    |s| crate::session::parse_timestamp(&s),
-                                );
-                        }
-                        "model" => {
-                            model = map
-                                .next_value_seed(OptStrSeed)?
-                                .map(|s| s.trim().to_owned())
-                                .filter(|s| !s.is_empty());
-                        }
-                        "content" => match msg_type {
-                            Some(MsgType::Other) => {
+                        other => {
+                            if !builder.read_field(other, &mut map)?
+                                && !merge.read_field(other, &mut map)?
+                            {
                                 let _ = map.next_value::<IgnoredAny>()?;
                             }
-                            Some(MsgType::User) => {
-                                content = map
-                                    .next_value_seed(ContentSeed {
-                                        mode: ContentMode::UserOnly,
-                                    })?
-                                    .unwrap_or_default();
-                            }
-                            Some(MsgType::Gemini) => {
-                                content = map
-                                    .next_value_seed(ContentSeed {
-                                        mode: ContentMode::GeminiOnly,
-                                    })?
-                                    .unwrap_or_default();
-                            }
-                            None => {
-                                content = map
-                                    .next_value_seed(ContentSeed {
-                                        mode: ContentMode::Both,
-                                    })?
-                                    .unwrap_or_default();
-                            }
-                        },
-                        "displayContent" => match msg_type {
-                            Some(MsgType::Gemini | MsgType::Other) => {
-                                let _ = map.next_value::<IgnoredAny>()?;
-                            }
-                            Some(MsgType::User) | None => {
-                                display_content =
-                                    map.next_value_seed(ContentSeed {
-                                        mode: ContentMode::UserOnly,
-                                    })?;
-                            }
-                        },
-                        "toolCalls" => {
-                            has_tool_calls =
-                                map.next_value_seed(HasAnyElementSeed)?;
-                        }
-                        "thoughts" => {
-                            thoughts_survives =
-                                map.next_value_seed(ThoughtsSurvivesSeed)?;
-                        }
-                        "tokens" => {
-                            tokens_used =
-                                map.next_value_seed(TokensUsedSeed)?;
-                        }
-                        "sessionId" => {
-                            merge.has_session_id = true;
-                            merge.session_id = map
-                                .next_value_seed(OptStrSeed)?
-                                .map(std::borrow::Cow::into_owned);
-                        }
-                        "projectHash" => {
-                            merge.has_project_hash =
-                                map.next_value_seed(OptStrSeed)?.is_some();
-                        }
-                        "startTime" => {
-                            merge.start_time = FieldUpdate::Set(
-                                map.next_value_seed(OptStrSeed)?.and_then(
-                                    |s| crate::session::parse_timestamp(&s),
-                                ),
-                            );
-                        }
-                        "lastUpdated" => {
-                            merge.last_updated = FieldUpdate::Set(
-                                map.next_value_seed(OptStrSeed)?.and_then(
-                                    |s| crate::session::parse_timestamp(&s),
-                                ),
-                            );
-                        }
-                        "summary" => {
-                            merge.summary = FieldUpdate::Set(
-                                map.next_value_seed(OptStrSeed)?
-                                    .map(std::borrow::Cow::into_owned),
-                            );
-                        }
-                        "messages" => {
-                            merge.messages =
-                                map.next_value_seed(OptMessagesSeed)?;
-                        }
-                        _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
                         }
                     }
                 }
 
-                let resolved_type = msg_type.unwrap_or(MsgType::Other);
-                if resolved_type != MsgType::User {
-                    content.user_text = String::new();
-                    display_content = None;
-                } else if display_content.is_some() {
-                    content.user_text = String::new();
-                }
-
+                let (id, message) = builder.finish();
                 Ok(MetaLine {
                     rewind_to,
                     patch,
                     id,
-                    message: MetaMessage {
-                        msg_type: resolved_type,
-                        timestamp,
-                        model,
-                        content,
-                        display_content,
-                        has_tool_calls,
-                        thoughts_survives,
-                        tokens_used,
-                    },
+                    message,
                     set,
                     merge,
                 })
