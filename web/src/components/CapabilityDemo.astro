@@ -12,9 +12,22 @@ interface Props {
   motion: LandingCopy["motion"];
   pauseAriaLabel: string;
   playAriaLabel: string;
+  tablistLabelledBy?: string;
+  tablistLabel?: string;
 }
 
-const { items, sample, notes, demo, untouched, motion, pauseAriaLabel, playAriaLabel } = Astro.props;
+const {
+  items,
+  sample,
+  notes,
+  demo,
+  untouched,
+  motion,
+  pauseAriaLabel,
+  playAriaLabel,
+  tablistLabelledBy,
+  tablistLabel,
+} = Astro.props;
 const AUTOPLAY_MS = 6000;
 const QUERY = "auth timeout";
 
@@ -46,13 +59,20 @@ const splitQuote = (text: string) => {
   style={`--cap-autoplay-ms:${AUTOPLAY_MS}ms`}
 >
   <div class="cap-side">
-    <div class="ctabs" role="tablist" aria-orientation="vertical">
+    <div
+      class="ctabs"
+      role="tablist"
+      aria-orientation="vertical"
+      aria-labelledby={tablistLabelledBy}
+      aria-label={tablistLabelledBy ? undefined : (tablistLabel ?? "Capabilities")}
+    >
       {items.map((item, index) => (
         <button
           type="button"
           role="tab"
           id={`capability-tab-${index}`}
           aria-selected={index === 0 ? "true" : "false"}
+          tabindex={index === 0 ? "0" : "-1"}
           aria-controls="capability-terminal"
           class="ctab"
           data-cap-tab={index}
@@ -194,6 +214,7 @@ const splitQuote = (text: string) => {
 <script>
   import { createMotionController } from "../lib/motion-controller";
   import { playSound } from "../lib/sound";
+  import { bindTablistArrows } from "../lib/tablist";
 
   for (const root of document.querySelectorAll<HTMLElement>("[data-cap-demo]")) {
     const ms = Number(root.dataset.autoplayMs) || 6000;
@@ -225,6 +246,7 @@ const splitQuote = (text: string) => {
       tabs.forEach((tab, i) => {
         const current = i === index;
         tab.setAttribute("aria-selected", String(current));
+        tab.tabIndex = current ? 0 : -1;
         const prog = tab.querySelector<HTMLElement>(".prog");
         if (prog) {
           if (current && withProgress) {
@@ -289,5 +311,6 @@ const splitQuote = (text: string) => {
         if (changed) playSound("tab");
       });
     });
+    bindTablistArrows(tabs, true);
   }
 </script>

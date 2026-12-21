@@ -383,12 +383,12 @@ fn format_status(base: String, scan_warnings: &[u8], notices: &str) -> String {
     parts.join(" · ")
 }
 
-fn discover_in_scope(
+fn rescan_in_scope(
     query: &Query,
     base_providers: Option<&BTreeSet<String>>,
     window: WindowScope,
     zh: bool,
-) -> crate::Result<(Scan, Vec<u8>)> {
+) -> crate::Result<(Scan, Vec<u8>, Results)> {
     let mut discover_query = query.clone();
     discover_query.providers = base_providers.cloned();
     let mut scan_warnings = Vec::new();
@@ -399,7 +399,35 @@ fn discover_in_scope(
         zh,
         &mut scan_warnings,
     )?;
-    Ok((scan, scan_warnings))
+    let selected = results(&scan, query, zh)?;
+    Ok((scan, scan_warnings, selected))
+}
+
+fn replace_scan(scan: &mut Scan, cache: &mut SessionDataCache, new_scan: Scan) {
+    *scan = new_scan;
+    *cache = SessionDataCache::default();
+}
+
+fn reload_reader(
+    reader: &mut Reader,
+    positions: &mut Vec<(usize, usize)>,
+    selected: Results,
+    query: &Query,
+    scope_label: String,
+    scan_warnings: &[u8],
+    base_status: String,
+) {
+    let current_uri = reader.selected_uri().map(str::to_owned);
+    *positions = selected.positions;
+    reader.set_results_preserving(selected.rows, query, current_uri.as_deref());
+    reader.set_scope(scope_label);
+    reader.partial = selected.partial;
+    reader.status =
+        format_status(base_status, scan_warnings, &selected.notices);
+}
+
+fn set_error_status(reader: &mut Reader, error: &dyn std::fmt::Display) {
+    reader.status = render::safe_line(&error.to_string());
 }
 
 fn export_marked(
@@ -549,43 +577,30 @@ pub fn run(
                 }
             }
             Action::Refresh => {
-                match discover_in_scope(
+                match rescan_in_scope(
                     &query,
                     base_providers.as_ref(),
                     window,
                     zh,
-                )
-                .and_then(|(new_scan, scan_warnings)| {
-                    let selected = results(&new_scan, &query, zh)?;
-                    Ok((new_scan, scan_warnings, selected))
-                }) {
+                ) {
                     Ok((new_scan, scan_warnings, selected)) => {
-                        let current_uri =
-                            reader.selected_uri().map(str::to_owned);
-                        let count = selected.rows.len();
-                        scan = new_scan;
-                        cache = SessionDataCache::default();
-                        positions = selected.positions;
-                        reader.set_results_preserving(
-                            selected.rows,
+                        let status = t(
+                            "READER_REFRESHED",
+                            zh,
+                            &[("count", selected.rows.len().to_string())],
+                        );
+                        replace_scan(&mut scan, &mut cache, new_scan);
+                        reload_reader(
+                            &mut reader,
+                            &mut positions,
+                            selected,
                             &query,
-                            current_uri.as_deref(),
-                        );
-                        reader.set_scope(scope(&query, window, zh));
-                        reader.partial = selected.partial;
-                        reader.status = format_status(
-                            t(
-                                "READER_REFRESHED",
-                                zh,
-                                &[("count", count.to_string())],
-                            ),
+                            scope(&query, window, zh),
                             &scan_warnings,
-                            &selected.notices,
+                            status,
                         );
                     }
-                    Err(error) => {
-                        reader.status = render::safe_line(&error.to_string());
-                    }
+                    Err(error) => set_error_status(&mut reader, &error),
                 }
             }
             Action::CycleProvider => {
@@ -606,35 +621,28 @@ pub fn run(
                 );
                 match results(&scan, &next, zh) {
                     Ok(selected) => {
-                        let current_uri =
-                            reader.selected_uri().map(str::to_owned);
                         let count = selected.rows.len();
                         active_provider = next_active;
                         query = next;
-                        positions = selected.positions;
-                        reader.set_results_preserving(
-                            selected.rows,
+                        let status = t(
+                            "READER_PROVIDER_FILTER",
+                            zh,
+                            &[
+                                ("provider", provider_label(&query, zh)),
+                                ("count", count.to_string()),
+                            ],
+                        );
+                        reload_reader(
+                            &mut reader,
+                            &mut positions,
+                            selected,
                             &query,
-                            current_uri.as_deref(),
-                        );
-                        reader.set_scope(scope(&query, window, zh));
-                        reader.partial = selected.partial;
-                        reader.status = format_status(
-                            t(
-                                "READER_PROVIDER_FILTER",
-                                zh,
-                                &[
-                                    ("provider", provider_label(&query, zh)),
-                                    ("count", count.to_string()),
-                                ],
-                            ),
+                            scope(&query, window, zh),
                             &[],
-                            &selected.notices,
+                            status,
                         );
                     }
-                    Err(error) => {
-                        reader.status = render::safe_line(&error.to_string());
-                    }
+                    Err(error) => set_error_status(&mut reader, &error),
                 }
             }
             Action::CycleDays => {
@@ -644,48 +652,35 @@ pub fn run(
                 };
                 let next_days = next_days(&windows, days);
                 let next_window = WindowScope::Days(next_days);
-                match discover_in_scope(
+                match rescan_in_scope(
                     &query,
                     base_providers.as_ref(),
                     next_window,
                     zh,
-                )
-                .and_then(|(new_scan, scan_warnings)| {
-                    let selected = results(&new_scan, &query, zh)?;
-                    Ok((new_scan, scan_warnings, selected))
-                }) {
+                ) {
                     Ok((new_scan, scan_warnings, selected)) => {
-                        let current_uri =
-                            reader.selected_uri().map(str::to_owned);
-                        let count = selected.rows.len();
+                        let status = t(
+                            "READER_DAYS_WINDOW",
+                            zh,
+                            &[
+                                ("days", next_days.to_string()),
+                                ("count", selected.rows.len().to_string()),
+                            ],
+                        );
                         window = next_window;
-                        scan = new_scan;
-                        cache = SessionDataCache::default();
-                        positions = selected.positions;
-                        reader.set_results_preserving(
-                            selected.rows,
-                            &query,
-                            current_uri.as_deref(),
-                        );
+                        replace_scan(&mut scan, &mut cache, new_scan);
                         reader.set_window(window);
-                        reader.set_scope(scope(&query, window, zh));
-                        reader.partial = selected.partial;
-                        reader.status = format_status(
-                            t(
-                                "READER_DAYS_WINDOW",
-                                zh,
-                                &[
-                                    ("days", next_days.to_string()),
-                                    ("count", count.to_string()),
-                                ],
-                            ),
+                        reload_reader(
+                            &mut reader,
+                            &mut positions,
+                            selected,
+                            &query,
+                            scope(&query, window, zh),
                             &scan_warnings,
-                            &selected.notices,
+                            status,
                         );
                     }
-                    Err(error) => {
-                        reader.status = render::safe_line(&error.to_string());
-                    }
+                    Err(error) => set_error_status(&mut reader, &error),
                 }
             }
             Action::ToggleHere => {
@@ -697,19 +692,9 @@ pub fn run(
                 };
                 match results(&scan, &next, zh) {
                     Ok(selected) => {
-                        let current_uri =
-                            reader.selected_uri().map(str::to_owned);
                         let count = selected.rows.len();
                         query = next;
-                        positions = selected.positions;
-                        reader.set_results_preserving(
-                            selected.rows,
-                            &query,
-                            current_uri.as_deref(),
-                        );
-                        reader.set_scope(scope(&query, window, zh));
-                        reader.partial = selected.partial;
-                        let base = query.path.as_ref().map_or_else(
+                        let status = query.path.as_ref().map_or_else(
                             || {
                                 t(
                                     "READER_HERE_OFF",
@@ -737,49 +722,45 @@ pub fn run(
                                 )
                             },
                         );
-                        reader.status =
-                            format_status(base, &[], &selected.notices);
+                        reload_reader(
+                            &mut reader,
+                            &mut positions,
+                            selected,
+                            &query,
+                            scope(&query, window, zh),
+                            &[],
+                            status,
+                        );
                     }
-                    Err(error) => {
-                        reader.status = render::safe_line(&error.to_string());
-                    }
+                    Err(error) => set_error_status(&mut reader, &error),
                 }
             }
             Action::ToggleError => {
                 let next = toggle_error_filter(&query);
                 match results(&scan, &next, zh) {
                     Ok(selected) => {
-                        let current_uri =
-                            reader.selected_uri().map(str::to_owned);
                         let count = selected.rows.len();
                         query = next;
-                        positions = selected.positions;
-                        reader.set_results_preserving(
-                            selected.rows,
-                            &query,
-                            current_uri.as_deref(),
+                        let status = t(
+                            if query.requires_error() {
+                                "READER_ERROR_FILTER_ON"
+                            } else {
+                                "READER_ERROR_FILTER_OFF"
+                            },
+                            zh,
+                            &[("count", count.to_string())],
                         );
-                        reader.set_scope(scope(&query, window, zh));
-                        reader.partial = selected.partial;
-                        let base = if query.requires_error() {
-                            t(
-                                "READER_ERROR_FILTER_ON",
-                                zh,
-                                &[("count", count.to_string())],
-                            )
-                        } else {
-                            t(
-                                "READER_ERROR_FILTER_OFF",
-                                zh,
-                                &[("count", count.to_string())],
-                            )
-                        };
-                        reader.status =
-                            format_status(base, &[], &selected.notices);
+                        reload_reader(
+                            &mut reader,
+                            &mut positions,
+                            selected,
+                            &query,
+                            scope(&query, window, zh),
+                            &[],
+                            status,
+                        );
                     }
-                    Err(error) => {
-                        reader.status = render::safe_line(&error.to_string());
-                    }
+                    Err(error) => set_error_status(&mut reader, &error),
                 }
             }
             Action::ExportMarked(rows) => {

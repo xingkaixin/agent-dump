@@ -1,5 +1,6 @@
 use crate::providers::sqlite::connection::{connect, has_column};
 use crate::session::Session;
+use crate::storage::sqlite_cache::{self, OpenError};
 use rusqlite::{Connection, OptionalExtension, Statement, params};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -8,16 +9,6 @@ use std::time::Duration;
 
 const SCHEMA_VERSION: i64 = 1;
 const BUSY_TIMEOUT: Duration = Duration::from_millis(500);
-
-fn default_path() -> Option<PathBuf> {
-    let root = std::env::var_os("XDG_CACHE_HOME")
-        .filter(|value| !value.is_empty())
-        .map_or_else(
-            || crate::providers::files::environment_root("HOME", ".cache").ok(),
-            |value| Some(PathBuf::from(value)),
-        )?;
-    Some(root.join("agent-dump/discovery-cache.db"))
-}
 
 const fn is_corrupt_sqlite_error(error: &rusqlite::Error) -> bool {
     matches!(
@@ -167,7 +158,7 @@ impl CacheReader<'_> {
 
 impl DiscoveryCache {
     pub fn open_for_paths(source_paths: &[PathBuf]) -> Option<Self> {
-        let path = default_path()?;
+        let path = sqlite_cache::cache_path("discovery-cache.db").ok()?;
         Self::open_checked_for_paths(&path, source_paths)
     }
 
@@ -188,7 +179,9 @@ impl DiscoveryCache {
     pub fn at(path: &Path) -> Option<Self> {
         match Self::open_connection(path) {
             Ok(cache) => Some(cache),
-            Err(error) if is_corrupt_sqlite_error(&error) && path.is_file() => {
+            Err(OpenError::Sqlite(error))
+                if is_corrupt_sqlite_error(&error) && path.is_file() =>
+            {
                 remove_sqlite_files(path);
                 Self::open_connection(path).ok()
             }
@@ -196,81 +189,35 @@ impl DiscoveryCache {
         }
     }
 
-    fn open_connection(path: &Path) -> rusqlite::Result<Self> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|_| rusqlite::Error::InvalidPath(parent.to_owned()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(
-                    parent,
-                    std::fs::Permissions::from_mode(0o700),
-                );
-            }
-        }
-        let mut connection = Connection::open(path)?;
-        connection.busy_timeout(BUSY_TIMEOUT)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(
-                path,
-                std::fs::Permissions::from_mode(0o600),
-            );
-        }
-        connection.execute_batch(
-            "PRAGMA synchronous = NORMAL;              PRAGMA temp_store = MEMORY;              PRAGMA cache_size = -8000;",
+    fn open_connection(path: &Path) -> Result<Self, OpenError> {
+        let connection = sqlite_cache::open(
+            path,
+            sqlite_cache::Options {
+                busy_timeout: BUSY_TIMEOUT,
+                cache_size: -8_000,
+                empty_page_size: None,
+                schema_version: SCHEMA_VERSION,
+            },
+            schema_valid,
+            |transaction| {
+                transaction.execute_batch(
+                    "DROP TABLE IF EXISTS session_meta; DROP TABLE IF EXISTS \
+                     cache_meta;",
+                )?;
+                transaction.execute_batch(concat!(
+                    "CREATE TABLE session_meta (\n",
+                    "    provider TEXT NOT NULL,\n",
+                    "    path TEXT NOT NULL,\n",
+                    "    fingerprint TEXT NOT NULL,\n",
+                    "    session_json TEXT NOT NULL,\n",
+                    "    PRIMARY KEY (provider, path)\n",
+                    ");",
+                ))?;
+                transaction.execute_batch(&format!(
+                    "PRAGMA user_version = {SCHEMA_VERSION};"
+                ))
+            },
         )?;
-        let version: i64 =
-            connection
-                .query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        let journal_mode: String =
-            connection
-                .query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
-        if version == SCHEMA_VERSION
-            && journal_mode.eq_ignore_ascii_case("wal")
-            && schema_valid(&connection)?
-        {
-            return Ok(Self { connection });
-        }
-        if !journal_mode.eq_ignore_ascii_case("wal") {
-            let _: String = connection.query_row(
-                "PRAGMA journal_mode = WAL",
-                [],
-                |row| row.get(0),
-            )?;
-        }
-        let transaction = connection.transaction_with_behavior(
-            rusqlite::TransactionBehavior::Immediate,
-        )?;
-        let version: i64 =
-            transaction
-                .query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version != SCHEMA_VERSION || !schema_valid(&transaction)? {
-            transaction.execute_batch(
-                "DROP TABLE IF EXISTS session_meta;                  DROP TABLE IF EXISTS cache_meta;",
-            )?;
-            transaction.execute_batch(concat!(
-                "CREATE TABLE session_meta (
-",
-                "    provider TEXT NOT NULL,
-",
-                "    path TEXT NOT NULL,
-",
-                "    fingerprint TEXT NOT NULL,
-",
-                "    session_json TEXT NOT NULL,
-",
-                "    PRIMARY KEY (provider, path)
-",
-                ");",
-            ))?;
-            transaction.execute_batch(&format!(
-                "PRAGMA user_version = {SCHEMA_VERSION};"
-            ))?;
-        }
-        transaction.commit()?;
         Ok(Self { connection })
     }
 

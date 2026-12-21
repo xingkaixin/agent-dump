@@ -1,12 +1,12 @@
 use crate::compat::value::{integer, objects, string, text, truthy};
-use crate::providers::desktop::{Kind, has_tables, timestamp};
+use crate::providers::desktop::{Cutoff, Kind, has_tables, timestamp};
 use crate::providers::error::ProviderError;
-use crate::providers::sqlite::connection::rows;
+use crate::providers::sqlite::connection::{has_column, rows};
 use crate::session::timestamp::Timestamp;
 use crate::session::{
     ImagePart, Message, Part, Session, SessionData, Stats, TextPart,
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, types::ValueRef};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -76,54 +76,103 @@ fn attribute_error(value: &Value, attribute: &str) -> ProviderError {
     }
 }
 
+struct Schema {
+    has_session_deleted_at: bool,
+    has_topic_last_activity: bool,
+    has_session_last_activity: bool,
+}
+
+impl Schema {
+    fn load(connection: &Connection, path: &Path) -> crate::Result<Self> {
+        if !has_tables(
+            connection,
+            &[
+                "topic",
+                "message",
+                "agent_session",
+                "agent_session_message",
+                "agent_workspace",
+            ],
+        )? {
+            return Err(ProviderError::capability(
+                [
+                    "This database does not contain the supported Cherry Studio \
+                    session tables.",
+                    "数据库不包含受支持的 Cherry Studio 会话表。",
+                ],
+                [
+                    "Use the Cherry Studio 2.x Data/cherrystudio.sqlite database. \
+                    Legacy IndexedDB data is not supported.",
+                    "请使用 Cherry Studio 2.x 的 Data/cherrystudio.sqlite \
+                    数据库，暂不支持旧版 IndexedDB 数据。",
+                ],
+                vec![crate::storage::source_io::path_text(path)],
+            )
+            .into());
+        }
+        Ok(Self {
+            has_session_deleted_at: has_column(
+                connection,
+                "agent_session",
+                "deleted_at",
+            )?,
+            has_topic_last_activity: has_column(
+                connection,
+                "topic",
+                "last_activity_at",
+            )?,
+            has_session_last_activity: has_column(
+                connection,
+                "agent_session",
+                "last_activity_at",
+            )?,
+        })
+    }
+}
+
 fn records(
     connection: &Connection,
     path: &Path,
     id: Option<&str>,
-    cutoff: Option<i64>,
+    cutoff: Option<Cutoff>,
 ) -> crate::Result<Vec<Value>> {
-    if !has_tables(
-        connection,
-        &[
-            "topic",
-            "message",
-            "agent_session",
-            "agent_session_message",
-            "agent_workspace",
-        ],
-    )? {
-        return Err(ProviderError::capability(
-            [
-                "This database does not contain the supported Cherry Studio \
-                session tables.",
-                "数据库不包含受支持的 Cherry Studio 会话表。",
-            ],
-            [
-                "Use the Cherry Studio 2.x Data/cherrystudio.sqlite database. \
-                Legacy IndexedDB data is not supported.",
-                "请使用 Cherry Studio 2.x 的 Data/cherrystudio.sqlite \
-                数据库，暂不支持旧版 IndexedDB 数据。",
-            ],
-            vec![crate::storage::source_io::path_text(path)],
-        )
-        .into());
-    }
-    let filter = if has_column(connection, "agent_session", "deleted_at")? {
+    let schema = Schema::load(connection, path)?;
+    records_with_schema(connection, &schema, id, cutoff)
+}
+
+fn records_with_schema(
+    connection: &Connection,
+    schema: &Schema,
+    id: Option<&str>,
+    cutoff: Option<Cutoff>,
+) -> crate::Result<Vec<Value>> {
+    let filter = if schema.has_session_deleted_at {
         "WHERE s.deleted_at IS NULL"
     } else {
         ""
     };
-    let activity = |table, column| {
-        Ok::<_, crate::Error>(
-            if has_column(connection, table, "last_activity_at")? {
-                column
-            } else {
-                "NULL"
-            },
-        )
+    let topic = if schema.has_topic_last_activity {
+        "last_activity_at"
+    } else {
+        "NULL"
     };
-    let topic = activity("topic", "last_activity_at")?;
-    let session = activity("agent_session", "s.last_activity_at")?;
+    let session = if schema.has_session_last_activity {
+        "s.last_activity_at"
+    } else {
+        "NULL"
+    };
+    let (cutoff_clause, cutoff_value) = match cutoff {
+        None => ("", None),
+        Some(Cutoff::Created(value)) => ("AND created_at >= ?", Some(value)),
+        Some(Cutoff::Updated(value)) => (
+            "AND COALESCE(last_activity_at, updated_at) >= ?",
+            Some(value),
+        ),
+    };
+    let mut params: Vec<&dyn rusqlite::ToSql> = vec![&id, &id];
+    if let Some(value) = &cutoff_value {
+        params.push(value);
+    }
     rows(
         connection,
         &format!(
@@ -134,22 +183,9 @@ fn records(
             'session', s.id, s.name, s.created_at, s.updated_at, {session}, \
             NULL, w.path FROM agent_session s LEFT JOIN agent_workspace w ON \
             w.id = s.workspace_id {filter}) WHERE (? IS NULL OR session_id = \
-            ?) AND (? IS NULL OR created_at >= ?) ORDER BY created_at DESC, \
-            session_id"
+            ?) {cutoff_clause} ORDER BY created_at DESC, session_id"
         ),
-        &[&id, &id, &cutoff, &cutoff],
-    )
-}
-
-fn has_column(
-    connection: &Connection,
-    table: &str,
-    column: &str,
-) -> crate::Result<bool> {
-    Ok(
-        rows(connection, &format!("PRAGMA table_info({table})"), &[])?
-            .iter()
-            .any(|row| row["name"] == column),
+        &params,
     )
 }
 
@@ -159,6 +195,12 @@ fn updated(row: &Value) -> &Value {
     } else {
         &row["last_activity_at"]
     }
+}
+
+fn normalized_title(candidate: &str) -> Option<String> {
+    crate::providers::text::clean(candidate)
+        .lines()
+        .find_map(crate::providers::title::normalize_title)
 }
 
 fn title(row: &Value, messages: &[Message]) -> String {
@@ -172,24 +214,273 @@ fn title(row: &Value, messages: &[Message]) -> String {
         });
     [text(&row["name"]), first.unwrap_or_default()]
         .into_iter()
-        .find_map(|candidate| {
-            crate::providers::text::clean(candidate)
-                .lines()
-                .find_map(crate::providers::title::normalize_title)
-        })
+        .find_map(normalized_title)
         .unwrap_or_else(|| "Cherry Studio".into())
+}
+
+enum JsonCell {
+    Null,
+    Text(String),
+    NonObject,
+}
+
+struct DiscoveryMessage {
+    id: String,
+    parent_id: Option<String>,
+    role: String,
+    data: JsonCell,
+    model_id: String,
+    message_snapshot: JsonCell,
+    stats: JsonCell,
+}
+
+fn read_text(cell: ValueRef<'_>) -> crate::Result<String> {
+    Ok(match cell {
+        ValueRef::Text(bytes) => std::str::from_utf8(bytes)?.to_owned(),
+        _ => String::new(),
+    })
+}
+
+fn read_parent_id(cell: ValueRef<'_>) -> crate::Result<Option<String>> {
+    Ok(match cell {
+        ValueRef::Null => None,
+        ValueRef::Text(bytes) => Some(std::str::from_utf8(bytes)?.to_owned()),
+        _ => Some(String::new()),
+    })
+}
+
+fn read_json_cell(cell: ValueRef<'_>) -> crate::Result<JsonCell> {
+    Ok(match cell {
+        ValueRef::Null => JsonCell::Null,
+        ValueRef::Text(bytes) => {
+            JsonCell::Text(std::str::from_utf8(bytes)?.to_owned())
+        }
+        _ => JsonCell::NonObject,
+    })
+}
+
+fn load_agent_messages(
+    connection: &Connection,
+    schema: &Schema,
+    id: Option<&str>,
+    cutoff: Option<Cutoff>,
+) -> crate::Result<HashMap<String, Vec<DiscoveryMessage>>> {
+    let has_deleted_at =
+        has_column(connection, "agent_session_message", "deleted_at")?;
+    let has_stats = has_column(connection, "agent_session_message", "stats")?;
+    let stats_col = if has_stats { "m.stats" } else { "NULL" };
+    let mut clauses = Vec::new();
+    let mut params: Vec<&dyn rusqlite::ToSql> = Vec::new();
+    if schema.has_session_deleted_at {
+        clauses.push("s.deleted_at IS NULL");
+    }
+    if has_deleted_at {
+        clauses.push("m.deleted_at IS NULL");
+    }
+    if let Some(session_id) = &id {
+        clauses.push("('session-' || s.id) = ?");
+        params.push(session_id);
+    }
+    let cutoff_value = match cutoff {
+        None => None,
+        Some(Cutoff::Created(value)) => {
+            clauses.push("s.created_at >= ?");
+            Some(value)
+        }
+        Some(Cutoff::Updated(value)) => {
+            clauses.push(if schema.has_session_last_activity {
+                "COALESCE(s.last_activity_at, s.updated_at) >= ?"
+            } else {
+                "s.updated_at >= ?"
+            });
+            Some(value)
+        }
+    };
+    if let Some(value) = &cutoff_value {
+        params.push(value);
+    }
+    let where_clause = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", clauses.join(" AND "))
+    };
+    let sql = format!(
+        "SELECT m.session_id, m.role, m.data, m.model_id, m.message_snapshot, \
+        {stats_col} FROM agent_session_message m JOIN agent_session s ON s.id \
+        = m.session_id {where_clause} ORDER BY m.session_id, m.created_at, \
+        m.id"
+    );
+    let mut statement = connection.prepare(&sql)?;
+    let mut query_rows = statement.query(params.as_slice())?;
+    let mut grouped: HashMap<String, Vec<DiscoveryMessage>> = HashMap::new();
+    while let Some(row) = query_rows.next()? {
+        let session_id = read_text(row.get_ref(0)?)?;
+        grouped
+            .entry(session_id)
+            .or_default()
+            .push(DiscoveryMessage {
+                id: String::new(),
+                parent_id: None,
+                role: read_text(row.get_ref(1)?)?,
+                data: read_json_cell(row.get_ref(2)?)?,
+                model_id: read_text(row.get_ref(3)?)?,
+                message_snapshot: read_json_cell(row.get_ref(4)?)?,
+                stats: read_json_cell(row.get_ref(5)?)?,
+            });
+    }
+    Ok(grouped)
+}
+
+fn load_topic_messages(
+    connection: &Connection,
+    schema: &Schema,
+    id: Option<&str>,
+    cutoff: Option<Cutoff>,
+) -> crate::Result<HashMap<String, Vec<DiscoveryMessage>>> {
+    let has_stats = has_column(connection, "message", "stats")?;
+    let stats_col = if has_stats { "m.stats" } else { "NULL" };
+    let mut clauses = vec![
+        "deleted_at IS NULL",
+        "active_node_id IS NOT NULL",
+        "active_node_id != ''",
+    ];
+    let mut params: Vec<&dyn rusqlite::ToSql> = Vec::new();
+    if let Some(session_id) = &id {
+        clauses.push("('topic-' || id) = ?");
+        params.push(session_id);
+    }
+    let cutoff_value = match cutoff {
+        None => None,
+        Some(Cutoff::Created(value)) => {
+            clauses.push("created_at >= ?");
+            Some(value)
+        }
+        Some(Cutoff::Updated(value)) => {
+            clauses.push(if schema.has_topic_last_activity {
+                "COALESCE(last_activity_at, updated_at) >= ?"
+            } else {
+                "updated_at >= ?"
+            });
+            Some(value)
+        }
+    };
+    if let Some(value) = &cutoff_value {
+        params.push(value);
+    }
+    let topic_where = clauses.join(" AND ");
+    let sql = format!(
+        "WITH RECURSIVE matched_topic(id, active_node_id) AS (SELECT id, \
+        active_node_id FROM topic WHERE {topic_where}), branch(topic_id, id, \
+        parent_id) AS (SELECT m.topic_id, m.id, m.parent_id FROM message m \
+        JOIN matched_topic t ON m.topic_id = t.id AND m.id = t.active_node_id \
+        WHERE m.deleted_at IS NULL UNION SELECT m.topic_id, m.id, m.parent_id \
+        FROM message m JOIN branch b ON m.topic_id = b.topic_id AND m.id = \
+        b.parent_id WHERE m.deleted_at IS NULL) SELECT m.topic_id, m.id, \
+        m.parent_id, m.role, m.data, m.model_id, m.message_snapshot, \
+        {stats_col} FROM message m JOIN branch b ON m.topic_id = b.topic_id \
+        AND m.id = b.id"
+    );
+    let mut statement = connection.prepare(&sql)?;
+    let mut query_rows = statement.query(params.as_slice())?;
+    let mut grouped: HashMap<String, Vec<DiscoveryMessage>> = HashMap::new();
+    while let Some(row) = query_rows.next()? {
+        let topic_id = read_text(row.get_ref(0)?)?;
+        grouped.entry(topic_id).or_default().push(DiscoveryMessage {
+            id: read_text(row.get_ref(1)?)?,
+            parent_id: read_parent_id(row.get_ref(2)?)?,
+            role: read_text(row.get_ref(3)?)?,
+            data: read_json_cell(row.get_ref(4)?)?,
+            model_id: read_text(row.get_ref(5)?)?,
+            message_snapshot: read_json_cell(row.get_ref(6)?)?,
+            stats: read_json_cell(row.get_ref(7)?)?,
+        });
+    }
+    Ok(grouped)
+}
+
+fn resolve_topic_branch<'a>(
+    id: &str,
+    active: &'a str,
+    records: &'a [DiscoveryMessage],
+) -> crate::Result<Vec<&'a DiscoveryMessage>> {
+    let by_id: HashMap<&str, &DiscoveryMessage> =
+        records.iter().map(|row| (row.id.as_str(), row)).collect();
+    let mut seen = HashSet::new();
+    let mut chain = Vec::new();
+    let mut node = active;
+    while !node.is_empty() {
+        if !seen.insert(node) {
+            return Err(ProviderError::invalid(format!(
+                "Invalid Cherry Studio active branch: {id}"
+            ))
+            .into());
+        }
+        let row = *by_id.get(node).ok_or_else(|| {
+            ProviderError::invalid(format!(
+                "Invalid Cherry Studio active branch: {id}"
+            ))
+        })?;
+        if row.role == "root" {
+            if row.parent_id.is_some() {
+                return Err(ProviderError::invalid(format!(
+                    "Invalid Cherry Studio root: {id}"
+                ))
+                .into());
+            }
+            chain.reverse();
+            return Ok(chain);
+        }
+        chain.push(row);
+        node = row.parent_id.as_deref().unwrap_or("");
+    }
+    Err(
+        ProviderError::invalid(format!("Missing Cherry Studio root: {id}"))
+            .into(),
+    )
 }
 
 pub fn sessions(
     connection: &Connection,
     path: &Path,
     id: Option<&str>,
-    cutoff: Option<i64>,
+    cutoff: Option<Cutoff>,
 ) -> crate::Result<crate::providers::contract::Discovery> {
+    let schema = Schema::load(connection, path)?;
+    let matched_rows = records_with_schema(connection, &schema, id, cutoff)?;
     let mut result =
         crate::providers::contract::Discovery::available(Vec::new());
-    for row in records(connection, path, id, cutoff)? {
-        match session(connection, path, &row) {
+    if matched_rows.is_empty() {
+        return Ok(result);
+    }
+    let has_sessions = matched_rows.iter().any(|row| row["kind"] == "session");
+    let has_active_topics = matched_rows
+        .iter()
+        .any(|row| row["kind"] == "topic" && truthy(&row["active_node_id"]));
+    let mut agent_messages = if has_sessions {
+        load_agent_messages(connection, &schema, id, cutoff)?
+    } else {
+        HashMap::new()
+    };
+    let mut topic_messages = if has_active_topics {
+        load_topic_messages(connection, &schema, id, cutoff)?
+    } else {
+        HashMap::new()
+    };
+    for row in &matched_rows {
+        let raw_id = text(&row["id"]);
+        let outcome = if row["kind"] == "session" {
+            let messages = agent_messages.remove(raw_id).unwrap_or_default();
+            let refs: Vec<&DiscoveryMessage> = messages.iter().collect();
+            discover_session(path, row, &refs)
+        } else if !truthy(&row["active_node_id"]) {
+            Ok(None)
+        } else {
+            let nodes = topic_messages.remove(raw_id).unwrap_or_default();
+            let active = text(&row["active_node_id"]);
+            resolve_topic_branch(raw_id, active, &nodes)
+                .and_then(|branch| discover_session(path, row, &branch))
+        };
+        match outcome {
             Ok(Some(session)) => result.sessions.push(session),
             Ok(None) => {}
             Err(error) if id.is_none() => result.failures.push(
@@ -204,30 +495,32 @@ pub fn sessions(
     Ok(result)
 }
 
-fn session(
-    connection: &Connection,
+fn discover_session(
     path: &Path,
     row: &Value,
+    records: &[&DiscoveryMessage],
 ) -> crate::Result<Option<Session>> {
-    let records = message_rows(connection, row)?;
     let mut model = String::new();
-    for message in records.iter().rev().filter(|m| m["role"] == "assistant") {
-        let (candidate, _) = message_model(message)?;
+    for message in records.iter().rev().filter(|m| m.role == "assistant") {
+        let (candidate, _) =
+            message_model_cell(&message.message_snapshot, &message.model_id)?;
         if truthy(&candidate) {
             model = text(&candidate).into();
             break;
         }
     }
-    let mut messages = Vec::new();
+    let mut resolved_title = normalized_title(text(&row["name"]));
     let mut count = 0;
-    for record in &records {
-        match decode(record) {
-            Ok(Some(message)) => {
+    for record in records {
+        let need_title = resolved_title.is_none() && record.role == "user";
+        match classify_message(record, need_title) {
+            MessageDisposition::Skip => {}
+            MessageDisposition::Count(user_text) => {
                 count += 1;
-                messages.push(message);
+                if let Some(candidate) = user_text {
+                    resolved_title = normalized_title(&candidate);
+                }
             }
-            Ok(None) => {}
-            Err(_) => count += 1,
         }
     }
     if count == 0 {
@@ -235,7 +528,7 @@ fn session(
     }
     let mut session = Session::new(
         string(&row["session_id"]),
-        title(row, &messages),
+        resolved_title.unwrap_or_else(|| "Cherry Studio".into()),
         path.to_owned(),
         timestamp(&row["created_at"]).unwrap_or(Timestamp::UNIX_EPOCH),
         timestamp(updated(row)).unwrap_or(Timestamp::UNIX_EPOCH),
@@ -244,6 +537,241 @@ fn session(
     session.model = model.trim().into();
     session.message_count = Some(count);
     Ok(Some(session))
+}
+
+enum MessageDisposition {
+    Skip,
+    Count(Option<String>),
+}
+
+enum PartDisposition {
+    Dropped,
+    Survives(Option<String>),
+}
+
+fn json_cell_object(cell: &JsonCell) -> crate::Result<Value> {
+    match cell {
+        JsonCell::Null => Ok(json!({})),
+        JsonCell::Text(raw) => {
+            let parsed = crate::compat::json::from_str(raw)?;
+            if parsed.is_object() {
+                Ok(parsed)
+            } else {
+                Err("Expected a Cherry Studio JSON object".into())
+            }
+        }
+        JsonCell::NonObject => {
+            Err("Expected a Cherry Studio JSON object".into())
+        }
+    }
+}
+
+fn message_model_cell(
+    snapshot_cell: &JsonCell,
+    model_id: &str,
+) -> crate::Result<(Value, Value)> {
+    let snapshot = json_cell_object(snapshot_cell)?;
+    let model = object(&snapshot["model"])?;
+    if truthy(&model["id"]) {
+        return Ok((model["id"].clone(), model["provider"].clone()));
+    }
+    Ok(match model_id.split_once("::") {
+        Some((provider, model)) => (model.into(), provider.into()),
+        None => (
+            if model_id.is_empty() {
+                Value::Null
+            } else {
+                model_id.into()
+            },
+            Value::Null,
+        ),
+    })
+}
+
+fn has_usage(usage: &Usage) -> bool {
+    usage.tokens.iter().any(|&count| count > 0)
+        || usage.reasoning.is_some_and(|count| count > 0)
+        || usage.cost > 0.0
+}
+
+fn text_survives(raw: &str, is_user: bool) -> bool {
+    if !raw.contains('<') {
+        return !raw.trim().is_empty();
+    }
+    if is_user {
+        !crate::providers::text::clean_user(raw).is_empty()
+    } else {
+        !crate::providers::text::clean(raw).is_empty()
+    }
+}
+
+fn validate_part(part: &Value) -> crate::Result<()> {
+    let kind = part
+        .get("type")
+        .map_or(Some("unknown"), Value::as_str)
+        .ok_or("Invalid part type")?;
+    if matches!(
+        kind,
+        "data-code" | "data-translation" | "data-error" | "data-compact"
+    ) {
+        let _ = object(&part["data"])?;
+    }
+    Ok(())
+}
+
+fn part_disposition(
+    part: &Value,
+    is_user: bool,
+    capture_text: bool,
+) -> crate::Result<PartDisposition> {
+    let kind = part
+        .get("type")
+        .map_or(Some("unknown"), Value::as_str)
+        .ok_or("Invalid part type")?;
+    Ok(match kind {
+        "text" => {
+            let raw = text(&part["text"]);
+            if capture_text {
+                let cleaned = crate::providers::text::clean_user(raw);
+                if cleaned.is_empty() {
+                    PartDisposition::Dropped
+                } else {
+                    PartDisposition::Survives(Some(cleaned))
+                }
+            } else if text_survives(raw, is_user) {
+                PartDisposition::Survives(None)
+            } else {
+                PartDisposition::Dropped
+            }
+        }
+        "reasoning" => {
+            if text_survives(text(&part["text"]), false) {
+                PartDisposition::Survives(None)
+            } else {
+                PartDisposition::Dropped
+            }
+        }
+        kind if kind == "dynamic-tool" || kind.starts_with("tool-") => {
+            PartDisposition::Survives(None)
+        }
+        "file" => {
+            let url = text(&part["url"]);
+            let mime = text(&part["mediaType"]);
+            if !url.is_empty() && mime.starts_with("image/") {
+                PartDisposition::Survives(None)
+            } else {
+                let label = Some(text(&part["filename"]))
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or(url);
+                if label.is_empty() {
+                    PartDisposition::Dropped
+                } else if capture_text {
+                    let cleaned = crate::providers::text::clean_user(&format!(
+                        "Attachment: {label}"
+                    ));
+                    if cleaned.is_empty() {
+                        PartDisposition::Dropped
+                    } else {
+                        PartDisposition::Survives(Some(cleaned))
+                    }
+                } else {
+                    PartDisposition::Survives(None)
+                }
+            }
+        }
+        "data-code" | "data-translation" | "data-error" | "data-compact" => {
+            let data = object(&part["data"])?;
+            let raw = text(
+                &data[if kind == "data-error" {
+                    "message"
+                } else {
+                    "content"
+                }],
+            );
+            if capture_text {
+                let cleaned = crate::providers::text::clean_user(raw);
+                if cleaned.is_empty() {
+                    PartDisposition::Dropped
+                } else {
+                    PartDisposition::Survives(Some(cleaned))
+                }
+            } else if text_survives(raw, is_user) {
+                PartDisposition::Survives(None)
+            } else {
+                PartDisposition::Dropped
+            }
+        }
+        _ => PartDisposition::Survives(None),
+    })
+}
+
+fn classify_message(
+    record: &DiscoveryMessage,
+    need_title: bool,
+) -> MessageDisposition {
+    let is_user = match record.role.as_str() {
+        "user" => true,
+        "assistant" => false,
+        _ => return MessageDisposition::Skip,
+    };
+    let Ok(stats) = json_cell_object(&record.stats) else {
+        return MessageDisposition::Count(None);
+    };
+    if !is_user {
+        let Ok(parsed_usage) = usage(&stats) else {
+            return MessageDisposition::Count(None);
+        };
+        if has_usage(&parsed_usage) {
+            return MessageDisposition::Count(None);
+        }
+    }
+    if message_model_cell(&record.message_snapshot, &record.model_id).is_err() {
+        return MessageDisposition::Count(None);
+    }
+    let Ok(data) = json_cell_object(&record.data) else {
+        return MessageDisposition::Count(None);
+    };
+    let parts = match data.get("parts") {
+        Some(value) => match objects(value) {
+            Ok(parts) => parts,
+            Err(_) => return MessageDisposition::Count(None),
+        },
+        None => &[],
+    };
+    if !need_title {
+        for part in parts {
+            match part_disposition(part, is_user, false) {
+                Ok(PartDisposition::Dropped) => {}
+                Ok(PartDisposition::Survives(_)) | Err(_) => {
+                    return MessageDisposition::Count(None);
+                }
+            }
+        }
+        return MessageDisposition::Skip;
+    }
+    let mut survived = false;
+    let mut first_text: Option<String> = None;
+    for part in parts {
+        if first_text.is_some() {
+            if validate_part(part).is_err() {
+                return MessageDisposition::Count(None);
+            }
+            continue;
+        }
+        match part_disposition(part, true, true) {
+            Ok(PartDisposition::Dropped) => {}
+            Ok(PartDisposition::Survives(text_opt)) => {
+                survived = true;
+                first_text = text_opt;
+            }
+            Err(_) => return MessageDisposition::Count(None),
+        }
+    }
+    if survived {
+        MessageDisposition::Count(first_text)
+    } else {
+        MessageDisposition::Skip
+    }
 }
 
 fn message_rows(
@@ -447,9 +975,7 @@ fn decode(row: &Value) -> crate::Result<Option<Message>> {
     for part in objects(data.get("parts").unwrap_or(&json!([])))? {
         message.parts.extend(decode_part(part, time)?);
     }
-    let used = usage.tokens.iter().any(|&count| count > 0)
-        || usage.reasoning.is_some_and(|count| count > 0)
-        || usage.cost > 0.0;
+    let used = has_usage(&usage);
     let mut cleaned = vec![message];
     crate::providers::text::clean_messages(&mut cleaned);
     Ok(cleaned
@@ -594,4 +1120,68 @@ fn decode_part(part: &Value, time: i64) -> crate::Result<Option<Part>> {
         }
         _ => Part::event(format!("cherry_{kind}"), part.clone(), time),
     }))
+}
+
+#[cfg(test)]
+pub(super) fn reference_sessions(
+    connection: &Connection,
+    path: &Path,
+    id: Option<&str>,
+    cutoff: Option<Cutoff>,
+) -> crate::Result<crate::providers::contract::Discovery> {
+    let mut result =
+        crate::providers::contract::Discovery::available(Vec::new());
+    for row in records(connection, path, id, cutoff)? {
+        let outcome = (|| -> crate::Result<Option<Session>> {
+            let records = message_rows(connection, &row)?;
+            let mut model = String::new();
+            for message in
+                records.iter().rev().filter(|m| m["role"] == "assistant")
+            {
+                let (candidate, _) = message_model(message)?;
+                if truthy(&candidate) {
+                    model = text(&candidate).into();
+                    break;
+                }
+            }
+            let mut messages = Vec::new();
+            let mut count = 0;
+            for record in &records {
+                match decode(record) {
+                    Ok(Some(message)) => {
+                        count += 1;
+                        messages.push(message);
+                    }
+                    Ok(None) => {}
+                    Err(_) => count += 1,
+                }
+            }
+            if count == 0 {
+                return Ok(None);
+            }
+            let mut session = Session::new(
+                string(&row["session_id"]),
+                title(&row, &messages),
+                path.to_owned(),
+                timestamp(&row["created_at"]).unwrap_or(Timestamp::UNIX_EPOCH),
+                timestamp(updated(&row)).unwrap_or(Timestamp::UNIX_EPOCH),
+            );
+            session.directory = text(&row["directory"]).into();
+            session.model = model.trim().into();
+            session.message_count = Some(count);
+            Ok(Some(session))
+        })();
+        match outcome {
+            Ok(Some(session)) => result.sessions.push(session),
+            Ok(None) => {}
+            Err(error) if id.is_none() => result.failures.push(
+                crate::providers::contract::SessionFailure {
+                    source: string(&row["session_id"]),
+                    error,
+                },
+            ),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(result)
 }

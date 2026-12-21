@@ -381,21 +381,7 @@ const titleJoined = locale === "en" ? `${t.heroTitle} ` : t.heroTitle;
   import { copyText } from "../lib/clipboard";
   import { trackEvent } from "../lib/analytics";
   import { playSound } from "../lib/sound";
-
-  function bindTablistArrows(tabs: HTMLButtonElement[], vertical = false) {
-    const nextKey = vertical ? "ArrowDown" : "ArrowRight";
-    const prevKey = vertical ? "ArrowUp" : "ArrowLeft";
-    tabs.forEach((tab, idx) => {
-      tab.addEventListener("keydown", (event) => {
-        if (event.key !== nextKey && event.key !== prevKey) return;
-        event.preventDefault();
-        const delta = event.key === nextKey ? 1 : -1;
-        const next = tabs[(idx + delta + tabs.length) % tabs.length];
-        next.focus();
-        next.click();
-      });
-    });
-  }
+  import { bindTablistArrows } from "../lib/tablist";
 
   for (const quick of document.querySelectorAll<HTMLElement>("[data-hero-quick]")) {
     const modeTabs = Array.from(quick.querySelectorAll<HTMLButtonElement>("[data-hero-mode]"));

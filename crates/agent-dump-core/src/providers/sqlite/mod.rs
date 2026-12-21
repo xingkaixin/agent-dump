@@ -26,6 +26,12 @@ pub struct Facts {
     pub title: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+enum Cutoff {
+    Created(i64),
+    Updated(i64),
+}
+
 struct Layout {
     v2: bool,
     legacy: Option<Legacy>,
@@ -566,16 +572,30 @@ impl Provider for SqliteProvider {
         let Some(path) = &self.database else {
             return Ok(crate::providers::contract::Discovery::default());
         };
-        let cutoff = window
-            .created_days()
-            .map(Timestamp::days_ago)
-            .transpose()?
-            .map(Timestamp::as_millisecond);
+        let cutoff = match window {
+            Window::All => None,
+            Window::Created(days) => Some(Cutoff::Created(
+                Timestamp::days_ago(days)?.as_millisecond(),
+            )),
+            Window::Updated(days) => Some(Cutoff::Updated(
+                Timestamp::days_ago(days)?.as_millisecond(),
+            )),
+        };
         let connection = connect(path)?;
-        if let Some(cutoff) = cutoff {
-            self.select(&connection, path, "s.time_created >= ?", &[&cutoff])
-        } else {
-            self.select(&connection, path, "1", &[])
+        match cutoff {
+            Some(Cutoff::Created(cutoff)) => self.select(
+                &connection,
+                path,
+                "s.time_created >= ?",
+                &[&cutoff],
+            ),
+            Some(Cutoff::Updated(cutoff)) => self.select(
+                &connection,
+                path,
+                "COALESCE(s.time_updated, s.time_created) >= ?",
+                &[&cutoff],
+            ),
+            None => self.select(&connection, path, "1", &[]),
         }
         .map(crate::providers::contract::Discovery::available)
     }
@@ -868,6 +888,19 @@ mod tests {
             .sessions
     }
 
+    fn discovered_ids(
+        provider: &mut SqliteProvider,
+        window: Window,
+    ) -> HashSet<String> {
+        provider
+            .discover(window, &mut |_| Ok(()))
+            .unwrap()
+            .sessions
+            .into_iter()
+            .map(|session| session.id)
+            .collect()
+    }
+
     #[test]
     fn zcode_skips_subagent_children_without_parent_column() {
         let sql = [
@@ -977,5 +1010,174 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(error.to_string(), "OpenCode session is missing: ses_a");
+    }
+
+    #[test]
+    fn opencode_v2_updated_window_filters_and_preserves_child_reachability() {
+        let recent = Timestamp::days_ago(1).unwrap().as_millisecond();
+        let stale = Timestamp::days_ago(30).unwrap().as_millisecond();
+        let mut sql = String::from(
+            "CREATE TABLE session_v2 (id TEXT, title TEXT, \
+             time_created INTEGER, time_updated INTEGER, slug TEXT, \
+             directory TEXT, version TEXT, summary_files TEXT, model TEXT, \
+             project_id TEXT, parent_id TEXT); \
+             CREATE TABLE session_message (id TEXT, session_id TEXT, \
+             type TEXT, seq INTEGER, time_created INTEGER, data TEXT);",
+        );
+        let rows = [
+            ("old_updated", stale, Some(recent), None),
+            ("stale_both", stale, Some(stale), None),
+            ("null_updated_recent", recent, None, None),
+            ("null_updated_stale", stale, None, None),
+            ("stale_parent", stale, Some(stale), None),
+            ("recent_child", stale, Some(recent), Some("stale_parent")),
+        ];
+        for (id, created, updated, parent) in rows {
+            let updated_sql = updated
+                .map_or_else(|| "NULL".to_owned(), |value| value.to_string());
+            let parent_sql = parent.map_or_else(
+                || "NULL".to_owned(),
+                |value| format!("'{value}'"),
+            );
+            write!(
+                sql,
+                "INSERT INTO session_v2 VALUES \
+                 ('{id}', '{id}', {created}, {updated_sql}, NULL, '/p', \
+                 NULL, NULL, NULL, NULL, {parent_sql}); \
+                 INSERT INTO session_message VALUES \
+                 ('m-{id}', '{id}', 'user', 1, {created}, '{{\"text\":\"hi\"}}');"
+            )
+            .unwrap();
+        }
+        let (_directory, mut provider) = database(&sql, Kind::OpenCode);
+        assert_eq!(
+            discovered_ids(&mut provider, Window::Updated(7)),
+            HashSet::from([
+                "old_updated".to_owned(),
+                "null_updated_recent".to_owned(),
+                "recent_child".to_owned(),
+            ])
+        );
+        assert_eq!(
+            discovered_ids(&mut provider, Window::Created(7)),
+            HashSet::from(["null_updated_recent".to_owned()])
+        );
+        assert_eq!(discovered_ids(&mut provider, Window::All).len(), 6);
+    }
+
+    #[test]
+    fn legacy_and_zcode_updated_window_filters_and_preserves_child_reachability()
+     {
+        let recent = Timestamp::days_ago(1).unwrap().as_millisecond();
+        let stale = Timestamp::days_ago(30).unwrap().as_millisecond();
+        let mut sql = String::from(LEGACY);
+        let rows = [
+            ("old_updated", stale, Some(recent), None),
+            ("stale_both", stale, Some(stale), None),
+            ("null_updated_recent", recent, None, None),
+            ("null_updated_stale", stale, None, None),
+            ("stale_parent", stale, Some(stale), None),
+            ("recent_child", stale, Some(recent), Some("stale_parent")),
+            ("orphan_child", stale, Some(recent), Some("missing_parent")),
+        ];
+        for (id, created, updated, parent) in rows {
+            let updated_sql = updated
+                .map_or_else(|| "NULL".to_owned(), |value| value.to_string());
+            let parent_sql = parent.map_or_else(
+                || "NULL".to_owned(),
+                |value| format!("'{value}'"),
+            );
+            write!(
+                sql,
+                "INSERT INTO session VALUES \
+                 ('{id}', '{id}', {created}, {updated_sql}, NULL, '/p', \
+                 NULL, NULL, {parent_sql});"
+            )
+            .unwrap();
+            sql.push_str(&message(
+                id,
+                id,
+                created,
+                r#"{"role":"user"}"#,
+                &[r#"{"type":"text","text":"hi"}"#],
+            ));
+        }
+        for kind in [Kind::OpenCode, Kind::ZCode] {
+            let (_directory, mut provider) = database(&sql, kind);
+            assert_eq!(
+                discovered_ids(&mut provider, Window::Updated(7)),
+                HashSet::from([
+                    "old_updated".to_owned(),
+                    "null_updated_recent".to_owned(),
+                    "recent_child".to_owned(),
+                ])
+            );
+            assert_eq!(
+                discovered_ids(&mut provider, Window::Created(7)),
+                HashSet::from(["null_updated_recent".to_owned()])
+            );
+            assert_eq!(discovered_ids(&mut provider, Window::All).len(), 6);
+        }
+    }
+
+    #[test]
+    fn migration_cursor_applies_updated_window_parameter_order() {
+        let recent = Timestamp::days_ago(1).unwrap().as_millisecond();
+        let stale = Timestamp::days_ago(30).unwrap().as_millisecond();
+        let mut sql = [
+            LEGACY,
+            "CREATE TABLE session_v2 (id TEXT, title TEXT, \
+             time_created INTEGER, time_updated INTEGER, slug TEXT, \
+             directory TEXT, version TEXT, summary_files TEXT, model TEXT, \
+             project_id TEXT, parent_id TEXT); \
+             CREATE TABLE session_message (id TEXT, session_id TEXT, \
+             type TEXT, seq INTEGER, time_created INTEGER, data TEXT); \
+             CREATE TABLE kv (key TEXT, value TEXT);",
+            "INSERT INTO kv VALUES ('migration.v1-v2', \
+             '{\"phase\":\"copying\",\"cursor\":\"ses_c\"}');",
+        ]
+        .concat();
+        for (id, created, updated) in [
+            ("ses_v2_recent", stale, recent),
+            ("ses_v2_stale", stale, stale),
+        ] {
+            write!(
+                sql,
+                "INSERT INTO session_v2 VALUES \
+                 ('{id}', '{id}', {created}, {updated}, NULL, '/p', \
+                 NULL, NULL, NULL, NULL, NULL); \
+                 INSERT INTO session_message VALUES \
+                 ('m-{id}', '{id}', 'user', 1, {created}, '{{\"text\":\"hi\"}}');"
+            )
+            .unwrap();
+        }
+        for (id, created, updated) in [
+            ("ses_a_recent", stale, recent),
+            ("ses_b_stale", stale, stale),
+            ("ses_d_copied", recent, recent),
+        ] {
+            write!(
+                sql,
+                "INSERT INTO session VALUES \
+                 ('{id}', '{id}', {created}, {updated}, NULL, '/p', \
+                 NULL, NULL, NULL);"
+            )
+            .unwrap();
+            sql.push_str(&message(
+                id,
+                id,
+                created,
+                r#"{"role":"user"}"#,
+                &[r#"{"type":"text","text":"hi"}"#],
+            ));
+        }
+        let (_directory, mut provider) = database(&sql, Kind::OpenCode);
+        assert_eq!(
+            discovered_ids(&mut provider, Window::Updated(7)),
+            HashSet::from([
+                "ses_v2_recent".to_owned(),
+                "ses_a_recent".to_owned(),
+            ])
+        );
     }
 }
