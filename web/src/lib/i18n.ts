@@ -83,11 +83,10 @@ type UiStrings = {
   ogImageAlt: string;
   skipLink: string;
   langLabel: string;
-  themeLabel: string;
+  darkThemeLabel: string;
   themeLight: string;
   themeDark: string;
-  soundMute: string;
-  soundUnmute: string;
+  soundLabel: string;
   eyebrow: string;
   heroTitle: string;
   heroTitleAccent: string;
@@ -182,11 +181,10 @@ export const ui: Record<Locale, UiStrings> = {
     ogImageAlt: "Agent Dump: find, read, and export your AI coding conversations",
     skipLink: "Skip to content",
     langLabel: "Language",
-    themeLabel: "Toggle theme",
+    darkThemeLabel: "Dark theme",
     themeLight: "Light",
     themeDark: "Dark",
-    soundMute: "Mute sound effects",
-    soundUnmute: "Enable sound effects",
+    soundLabel: "Sound effects",
     eyebrow: "Local AI session CLI",
     heroTitle: "Local AI sessions,",
     heroTitleAccent: "ready for your next Agent.",
@@ -468,11 +466,10 @@ export const ui: Record<Locale, UiStrings> = {
     ogImageAlt: "Agent Dump：搜索、阅读和导出 AI 编码对话",
     skipLink: "跳到正文",
     langLabel: "语言",
-    themeLabel: "切换主题",
+    darkThemeLabel: "深色主题",
     themeLight: "浅色",
     themeDark: "深色",
-    soundMute: "关闭交互音效",
-    soundUnmute: "开启交互音效",
+    soundLabel: "交互音效",
     eyebrow: "本地 AI 会话 CLI",
     heroTitle: "让本地 AI 对话，",
     heroTitleAccent: "随时接力给下一个 Agent。",
@@ -754,11 +751,10 @@ export const ui: Record<Locale, UiStrings> = {
     ogImageAlt: "Agent Dump：AIコーディングの対話を検索・閲覧・エクスポート",
     skipLink: "本文へ移動",
     langLabel: "言語",
-    themeLabel: "テーマを切り替える",
+    darkThemeLabel: "ダークテーマ",
     themeLight: "ライト",
     themeDark: "ダーク",
-    soundMute: "効果音をミュート",
-    soundUnmute: "効果音を有効にする",
+    soundLabel: "効果音",
     eyebrow: "ローカル AI セッション CLI",
     heroTitle: "ローカルの AI 対話を、",
     heroTitleAccent: "次の Agent の文脈へ。",

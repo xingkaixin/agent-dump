@@ -37,13 +37,7 @@ export const isSoundEnabled = (): boolean => {
 };
 
 export const syncSoundToggle = (button: HTMLButtonElement): void => {
-  const enabled = isSoundEnabled();
-  const label = enabled
-    ? (button.dataset.muteLabel ?? "Mute sound effects")
-    : (button.dataset.unmuteLabel ?? "Enable sound effects");
-  button.setAttribute("aria-pressed", String(enabled));
-  button.setAttribute("aria-label", label);
-  button.setAttribute("title", label);
+  button.setAttribute("aria-pressed", String(isSoundEnabled()));
 };
 
 export const setSoundEnabled = (enabled: boolean): void => {
