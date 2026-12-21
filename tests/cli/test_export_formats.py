@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 
 from cli_fixture import IDENTITY, header, message, write_jsonl
 import pytest
@@ -564,7 +565,7 @@ def test_html_export_single_readable_and_excerpt(cli):
     assert cli.fixtures.source_manifest(cli.root) == before
 
 
-def test_providers_json_includes_html_and_headless_open_warns_cleanly(cli, monkeypatch):
+def test_providers_json_includes_html(cli):
     providers = cli.run("providers", "--json")
     assert providers.returncode == 0, providers.stderr
     records = json.loads(providers.stdout)["data"]
@@ -572,9 +573,12 @@ def test_providers_json_includes_html_and_headless_open_warns_cleanly(cli, monke
     for record in records:
         assert "html" in record["formats"], record
 
+
+@pytest.mark.skipif(sys.platform != "linux", reason="DISPLAY/WAYLAND_DISPLAY headless check is Linux-specific")
+def test_headless_open_warns_cleanly(cli):
     cli.write([header(), message("user", "Headless preview"), message("assistant", "Done")])
-    monkeypatch.delenv("DISPLAY", raising=False)
-    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    cli.environment.pop("DISPLAY", None)
+    cli.environment.pop("WAYLAND_DISPLAY", None)
     res = cli.run("export", f"codex://{IDENTITY}", "--format", "html", "--open", "--output", "open-out", "--lang", "en")
     assert res.returncode == 0, res.stdout + res.stderr
     assert (cli.root / "open-out" / "codex" / f"{IDENTITY}.html").is_file()
