@@ -29,3 +29,6 @@ url.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 nix.workspace = true
+
+[dev-dependencies]
+rusqlite = { workspace = true, features = ["trace"] }

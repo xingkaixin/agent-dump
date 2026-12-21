@@ -12,6 +12,21 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy)]
+pub(super) enum Cutoff {
+    Created(i64),
+    Updated(i64),
+}
+
+impl Cutoff {
+    const fn created(self) -> Option<i64> {
+        match self {
+            Self::Created(cutoff) => Some(cutoff),
+            Self::Updated(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub enum Kind {
     DeepChat,
     Cherry,
@@ -81,14 +96,14 @@ impl Desktop {
         &self,
         connection: &Connection,
         id: Option<&str>,
-        cutoff: Option<i64>,
+        cutoff: Option<Cutoff>,
     ) -> crate::Result<crate::providers::contract::Discovery> {
         match self.kind {
             Kind::DeepChat => crate::providers::desktop::deepchat::sessions(
                 connection,
                 &self.database,
                 id,
-                cutoff,
+                cutoff.and_then(Cutoff::created),
             )
             .map(crate::providers::contract::Discovery::available),
             Kind::Cherry => crate::providers::desktop::cherry::sessions(
@@ -101,7 +116,7 @@ impl Desktop {
                 connection,
                 &self.database,
                 id,
-                cutoff,
+                cutoff.and_then(Cutoff::created),
             ),
         }
     }
@@ -166,11 +181,15 @@ impl Provider for Desktop {
         if !self.select_database()? {
             return Ok(crate::providers::contract::Discovery::default());
         }
-        let cutoff = window
-            .created_days()
-            .map(Timestamp::days_ago)
-            .transpose()?
-            .map(Timestamp::as_millisecond);
+        let cutoff = match window {
+            Window::All => None,
+            Window::Created(days) => Some(Cutoff::Created(
+                Timestamp::days_ago(days)?.as_millisecond(),
+            )),
+            Window::Updated(days) => Some(Cutoff::Updated(
+                Timestamp::days_ago(days)?.as_millisecond(),
+            )),
+        };
         self.with_database(&self.database, |connection| {
             self.sessions(connection, None, cutoff)
         })
