@@ -2,6 +2,29 @@
 
 ## [未发布]
 
+## [1.3.0] - 2026-12-21
+
+### 新增功能
+
+- 为 `agent-dump stats` 新增已记录 Token 与费用汇总（含输入、输出、缓存读取/写入、总 Token 及已记录美元费用，明确统计未标价会话而不做估算）、`--group-by <provider|model|day|week|month|session>` 分组视图与持久化 SQLite 用量缓存（`usage-cache.db`，`stats` 与 `reindex` 期间并行刷新），支持逐消息多模型归属并向后兼容地扩展 schema v1 `--json` 字段 (#665)。
+- 新增零网络请求的离线单文件 HTML5 导出（`--format html`），覆盖完整会话与 `--message` 片段，提供可折叠的工具调用/思考/计划块、轮次跳转、浅色/深色主题与 XSS/双向控制字符转义；配套新增 `--open` 默认浏览器预览（批量导出最多打开一个标签页，无图形界面环境输出警告且不影响导出）(#664)。
+- 重新设计 `browse` 会话阅读器与交互式 `config edit` 终端界面：清晰区分键盘焦点、已标记会话、搜索命中与当前导出目标，按任务分组快捷键；编辑配置时保持所有字段可见、遮罩 API Key，并支持左右方向键切换水平选项 (#634)。
+- 增强 Codex 解析：将 `event_msg.item_completed` 工具完成事件与 V8 exec 调用、异步单元、wait 调用及后台 PTY 对齐，保留 MCP 服务命名空间，解析 `response_item.agent_message` 及用户/计划/yield 图片，识别非零退出码与 JSON 工具错误，跟踪 `thread_settings_applied.model`，并跳过派生子会话重放的父会话标题 (#640)。
+- 增强 Antigravity CLI 解析：解析 step 15 规划器推理内容、step 101 swarm/任务系统通知（不计入 collect，仅在无用户提问时作为回退标题）以及 step 17 API 错误提示，并过滤非正值的 Go 零值时间戳以回退到正向步骤时间或文件修改时间 (#636)。
+
+### 问题修复
+
+- 在 Unix 终端通过 OSC 11 配合 DA1 哨兵自动检测终端真实背景色（不支持或非 Unix 时回退至 `COLORFGBG`），使未设置 `COLORFGBG` 的浅色终端（Ghostty、macOS Terminal、WezTerm、Alacritty、Kitty、VS Code 等）自动选用浅色 TUI 配色 (#635)。
+- 读取 OpenCode V2 `session_part` 记录 (#637)；关联 Grok 并行子 Agent、规范化搜索工具并采用 `timestamp_us` (#638)；支持 Pi / oh-my-pi 的 `context_edit`（含大文件活跃分支标题与模型解析）、推理用量、codemode 调用与错误轮次 (#639)。
+- 剥离 T3 Code 用户提示词包装标签（忽略 Markdown 行内代码中的标签），跳过 Claude Code `<synthetic>` 模型并关联并行子 Agent，规范化 DeepChat `imgcache` 引用、派生调用与错误块，并升级解析缓存与搜索索引签名版本 (#641)。
+
+### 变更
+
+- 全面加速会话发现、索引、查询与 MCP 循环：新增带命名空间键与符号链接防护的持久化增量 SQLite 发现元数据缓存 (#631)；搜索索引 schema 升级至 v7（`detail=column`、`tokenize='ascii'`），在并行 Rust worker 中完成三元组与 CJK 分词去重并提供范围无关的 BM25 风格排序 (#630)；纯结构化 facet 查询在建索引前先按路径过滤 (#644)；向 Codex、Claude Code、Grok、DeepChat、Antigravity、Cursor、SQLite、Cherry Studio 与 Gemini CLI 发现链路下推 `Window::Updated` 时间窗并采用零 DOM 流式扫描或批量查询 (#632, #649, #660, #663, #666)；在 `mcp` 服务循环中缓存已解析会话与修订版本 (#650)。
+- 重构内部公共能力：抽离路径包含检查、文件时间戳、SQLite 缓存初始化与 serde 流式读取公共辅助函数，使 Provider 注册与打开工厂不可失败，抽取 `browse` 重载/重扫辅助逻辑，并统一经由 `write_transcript` 渲染对话 (#645–#647, #658, #659, #661)。
+- 更新产品落地页与中/英/日文指南（全面采用子命令、补充 MCP / `--emit-bundle` / `--frontmatter` / `--readable-names`、修复 Obsidian 指南失效锚点并同步 `llms.txt`），新增可选的 Web Audio 触感音效及顶栏开关，并强化键盘与无障碍体验（深色焦点/对比度 token、可聚焦命令块与表格、共享暂停控制、live region、稳定 `aria-pressed` 开关以及功能演示 tablist 漫游 tabindex 与方向键导航）(#643, #648, #652, #653, #655–#657)。
+- PR CI 移除容易排队超时的 macOS runner，同时保留 `main` 分支 macOS arm64 与发版全平台矩阵验证 (#642)；更新 Rust、Python（`ty`）、Web（`astro` 7.5.2、字体、`pnpm`）及 GitHub Actions 依赖 (#627–#629, #633, #654)。
+
 ## [1.2.14] - 2026-12-11
 
 ### 新增功能
@@ -1475,3 +1498,4 @@
 [1.2.12]: https://github.com/xingkaixin/agent-dump/releases/tag/v1.2.12
 [1.2.13]: https://github.com/xingkaixin/agent-dump/releases/tag/v1.2.13
 [1.2.14]: https://github.com/xingkaixin/agent-dump/releases/tag/v1.2.14
+[1.3.0]: https://github.com/xingkaixin/agent-dump/releases/tag/v1.3.0

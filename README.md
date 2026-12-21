@@ -121,7 +121,7 @@ Supported npm native targets:
 curl -sSfL https://github.com/xingkaixin/agent-dump/releases/latest/download/install.sh | sh
 
 # Pin version or directory:
-curl -sSfL https://github.com/xingkaixin/agent-dump/releases/latest/download/install.sh | AGENT_DUMP_VERSION=1.2.14 AGENT_DUMP_INSTALL_DIR="$HOME/.local/bin" sh
+curl -sSfL https://github.com/xingkaixin/agent-dump/releases/latest/download/install.sh | AGENT_DUMP_VERSION=1.3.0 AGENT_DUMP_INSTALL_DIR="$HOME/.local/bin" sh
 ```
 
 **Homebrew** (macOS x64/arm64 and Linux x64):
@@ -320,7 +320,7 @@ agent-dump codex://SESSION_ID --message 'REVISION:POSITION' --json
 agent-dump export codex://SESSION_ID --message 'REVISION:POSITION' --before 2 --after 3 --format json,markdown --frontmatter --output ./excerpts
 ```
 
-Pass `locations[].locator` unchanged to `--message`. Context defaults to 3 messages before and after (clamped at boundaries). Stale locators fail before creating files. Context file exports write `<stem>.messages-<start>-<end>.json` / `.md` (preserving canonical URI, locator, range, and status) and support only `json` and `markdown`.
+Pass `locations[].locator` unchanged to `--message`. Context defaults to 3 messages before and after (clamped at boundaries). Stale locators fail before creating files. Context file exports write `<stem>.messages-<start>-<end>.json` / `.md` / `.html` (preserving canonical URI, locator, range, and status) and support `json`, `markdown`, and `html`.
 
 ### On-demand reading and Agent read prompts
 
@@ -417,11 +417,13 @@ deny = ["/path/to/private/project"] # collect-only directory exclusions
 | `--time-field` | `updated` or `created` for `list`/`search`/`browse`/`interactive` | `updated` |
 | `--query`, `-q` | Keyword and structured filter (`provider:`, `role:`, `path:`, `file:`, `model:`, `has:`, `limit:`) | - |
 | `--here` | Filter to current working directory (`path:.`) | off |
-| `--format` | Comma-separated: `json`, `markdown` (`md`), `raw`, `print` | URI `print`, `export <URI>` / interactive `json` |
+| `--format` | Comma-separated: `json`, `markdown` (`md`), `html`, `raw`, `print` | URI `print`, `export <URI>` / interactive `json` |
 | `--output` | Export base directory, `--emit-prompt` path, or `--emit-bundle` directory | config `export.output` or `./sessions` |
+| `--open` | Open exported HTML page in default browser (requires `html` in `--format`) | off |
 | `--frontmatter` | Prepend YAML metadata frontmatter to exported Markdown files | off |
 | `--readable-names` | Use `<YYYY-MM-DD>-<slug>~<hash16>` export filenames | off |
 | `--summary` | Add AI summary to URI JSON export (requires config and `json` format) | off |
+| `--group-by` | Group `stats` rollups by `provider`, `model`, `day`, `week`, `month`, or `session` | `provider` |
 | `--json` | Machine-readable JSON envelope on stdout | off |
 | `--locate` | Include message locators in `search` results | off |
 | `--message`, `--before`, `--after` | Read or export context around a locator (`before`/`after` default `3`) | - |

@@ -4,6 +4,29 @@
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-21
+
+### Added
+
+- Add recorded token and cost rollups (input, output, cache read/write, total tokens, and recorded USD cost with explicit unpriced-session counts), `--group-by <provider|model|day|week|month|session>` views, and a persistent SQLite usage cache (`usage-cache.db`, refreshed in parallel during `stats` and `reindex`) to `agent-dump stats`, with per-message multi-model attribution and additive schema v1 `--json` fields (#665).
+- Add standalone, zero-network HTML5 export (`--format html`) for full sessions and `--message` excerpts with collapsible tool calls, reasoning traces, and plans, turn navigation, light/dark themes, and XSS/bidi-control escaping, plus `--open` browser preview (at most one tab on batch exports; warns without failing in headless environments) (#664).
+- Redesign the `browse` session reader and interactive `config edit` TUI to clarify keyboard focus, marked sessions, search matches, and active export scope, group shortcuts by task, keep config fields visible while editing with masked API keys, and support left/right arrow selection on horizontal choices (#634).
+- Reconcile Codex `event_msg.item_completed` tool completions across V8 exec calls, async cells, wait calls, and background PTYs; preserve MCP server namespaces; parse `response_item.agent_message` and user/plan/yield images; detect nonzero exit codes and JSON tool errors; track `thread_settings_applied.model`; and skip replayed parent titles on forked subsessions (#640).
+- Parse Antigravity CLI step 15 planner reasoning, step 101 swarm/task system notifications (excluded from collect and used only as fallback title), and step 17 API error notices, while filtering out non-positive Go zero timestamps in favor of positive step times or file mtime (#636).
+
+### Fixed
+
+- Auto-detect terminal background color via OSC 11 with a DA1 sentinel on Unix (falling back to `COLORFGBG`) so light-background terminals without `COLORFGBG` (Ghostty, macOS Terminal, WezTerm, Alacritty, Kitty, VS Code) automatically pick the light TUI palette (#635).
+- Read OpenCode V2 `session_part` rows (#637); link parallel Grok subagents, normalize Grok search tools, and use `timestamp_us` (#638); support Pi/oh-my-pi `context_edit` (including large-file active-branch title/model resolution), reasoning usage, codemode calls, and error turns (#639).
+- Strip T3 Code user prompt wrappers (ignoring tags inside Markdown code spans), ignore Claude Code `<synthetic>` models and link parallel subagents, normalize DeepChat `imgcache` references, spawns, and error blocks, and bump parser cache/search index signature versions (#641).
+
+### Changed
+
+- Accelerate discovery, indexing, queries, and MCP loops: add a persistent incremental SQLite discovery metadata cache with namespaced keys and symlink guards (#631); upgrade search index schema to v7 (`detail=column`, `tokenize='ascii'`) with parallel Rust trigram and CJK tokenization/deduplication and scope-invariant BM25-style ranking (#630); pre-filter facet-only queries by path before indexing (#644); push `Window::Updated` cutoffs and zero-DOM streaming or batched scans into Codex, Claude Code, Grok, DeepChat, Antigravity, Cursor, SQLite, Cherry Studio, and Gemini CLI discovery (#632, #649, #660, #663, #666); and cache resolved sessions and revisions in the `mcp` server loop (#650).
+- Refactor shared core and provider helpers: share path containment, file timestamp, SQLite cache bootstrap, and serde streaming helpers, make provider registry and open factories infallible, extract `browse` reload/rescan helpers, and route transcript rendering through `write_transcript` (#645–#647, #658, #659, #661).
+- Refresh EN/ZH/JA landing-page guides for subcommands, MCP, `--emit-bundle`, and `--frontmatter`/`--readable-names`, fix a broken Obsidian guide anchor, sync `llms.txt`, add optional tactile Web Audio feedback with a header toggle, and harden keyboard/ARIA accessibility (dark-surface focus and contrast tokens, focusable command boxes and guide tables, shared pause controls, live regions, stable `aria-pressed` toggles, and roving-tabindex tablist navigation) (#643, #648, #652, #653, #655–#657).
+- Drop macOS runners on PR CI while keeping macOS arm64 on `main` and full release matrix verification (#642); update Rust, Python (`ty`), Web (`astro` 7.5.2, fonts, `pnpm`), and GitHub Actions dependencies (#627–#629, #633, #654).
+
 ## [1.2.14] - 2026-12-11
 
 ### Added
@@ -1472,3 +1495,4 @@
 [1.2.12]: https://github.com/xingkaixin/agent-dump/releases/tag/v1.2.12
 [1.2.13]: https://github.com/xingkaixin/agent-dump/releases/tag/v1.2.13
 [1.2.14]: https://github.com/xingkaixin/agent-dump/releases/tag/v1.2.14
+[1.3.0]: https://github.com/xingkaixin/agent-dump/releases/tag/v1.3.0
