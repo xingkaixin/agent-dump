@@ -65,6 +65,7 @@ Run `agent-dump providers --json` to check detected roots and supported formats 
 | **Droid** | `droid://<id>` | `FACTORY_HOME_OVERRIDE/.factory` / `~/.factory` | [Rules](docs/providers/README.md#path-discovery) |
 | **Grok** | `grok://<id>` | `GROK_HOME` / `~/.grok` | [Rules](docs/providers/grok.md) |
 | **Pi** | `pi://<id>` | `PI_CODING_AGENT_SESSION_DIR` / `~/.pi/agent/sessions` | [Rules](docs/providers/README.md#pi-and-oh-my-pi) |
+| **Pi Roam** | `pi-roam://<id>` | `PI_ROAM_DATA_DIR` / platform Pi `pis/<name>` (`server/store.sqlite` + `workers/<id>/store.sqlite`) | [Rules](docs/providers/pi-roam.md) |
 | **oh-my-pi** | `omp://<id>` | `XDG_DATA_HOME/omp/sessions` / `~/.omp/agent/sessions` | [Rules](docs/providers/README.md#pi-and-oh-my-pi) |
 | **Gemini CLI** | `gemini-cli://<id>` | `GEMINI_CLI_HOME/.gemini/tmp` / `~/.gemini/tmp` | [Guide](https://agent-dump.xingkaixin.me/guides/export-gemini-cli-sessions/) |
 | **DSH** | `dsh://<id>` | `DSH_HOME` / `~/.dsh` | [Rules](docs/providers/README.md#dsh) |
