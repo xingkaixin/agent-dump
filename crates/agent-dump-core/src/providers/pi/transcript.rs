@@ -374,6 +374,14 @@ fn append(
     Ok(())
 }
 
+pub fn pi_stats(messages: &[Message]) -> crate::Result<Stats> {
+    stats(messages, &PrunedUsage::new())
+}
+
+pub fn apply_pi_usage(message: &mut Message, raw_usage: &Value) {
+    usage(message, raw_usage, Kind::Pi);
+}
+
 fn stats(messages: &[Message], pruned: &PrunedUsage) -> crate::Result<Stats> {
     let mut stats = Stats {
         message_count: messages.len(),
@@ -806,7 +814,7 @@ fn agent_message(
     Ok(Some(message))
 }
 
-fn parse_codemode_args(raw: &str) -> Value {
+pub fn parse_codemode_args(raw: &str) -> Value {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return json!({});
@@ -1012,6 +1020,10 @@ fn codemode_nested_parts(
         }
     }
     parts
+}
+
+pub fn pi_content_parts(content: &Value, time: i64) -> Vec<Part> {
+    content_parts(content, time)
 }
 
 fn content_parts(content: &Value, time: i64) -> Vec<Part> {

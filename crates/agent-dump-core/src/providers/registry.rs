@@ -152,6 +152,16 @@ static REGISTRATIONS: &[Registration] = &[
     },
     Registration {
         info: ProviderInfo {
+            name: "pi-roam",
+            display_name: "Pi Roam",
+            scheme: "pi-roam",
+            identifier_label: "<session_id>",
+            uri_prefixes: &[],
+        },
+        open: || Box::new(crate::providers::pi_roam::PiRoam::open()),
+    },
+    Registration {
+        info: ProviderInfo {
             name: "omp",
             display_name: "oh-my-pi",
             scheme: "omp",

@@ -15,6 +15,7 @@ pub(crate) mod jsonl;
 pub(crate) mod kimi;
 pub(crate) mod kimi_code;
 pub(crate) mod pi;
+pub(crate) mod pi_roam;
 pub mod registry;
 pub(crate) mod serde_stream;
 pub(crate) mod sqlite;
