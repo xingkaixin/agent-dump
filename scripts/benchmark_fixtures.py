@@ -72,6 +72,7 @@ def isolated_environment(root: Path) -> dict[str, str]:
         "FACTORY_HOME_OVERRIDE": "sources/droid",
         "GROK_HOME": "sources/grok",
         "PI_HOME": "sources/pi",
+        "PI_ROAM_DATA_DIR": "sources/pi-roam",
         "GEMINI_CLI_HOME": "sources/gemini-cli",
         "DSH_HOME": "sources/dsh",
         "AGY_CONVERSATIONS_DIR": "sources/antigravity-cli/conversations",

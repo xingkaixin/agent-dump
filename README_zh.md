@@ -65,6 +65,7 @@ agent-dump mcp
 | **Droid** | `droid://<id>` | `FACTORY_HOME_OVERRIDE/.factory` / `~/.factory` | [路径发现](docs/providers/README.md#路径发现) |
 | **Grok** | `grok://<id>` | `GROK_HOME` / `~/.grok` | [读取规则](docs/providers/grok.md) |
 | **Pi** | `pi://<id>` | `PI_CODING_AGENT_SESSION_DIR` / `~/.pi/agent/sessions` | [读取规则](docs/providers/README.md#pi-与-oh-my-pi) |
+| **Pi Roam** | `pi-roam://<id>` | `PI_ROAM_DATA_DIR` / 平台 Pi `pis/<name>`（`server/store.sqlite` + `workers/<id>/store.sqlite`） | [读取规则](docs/providers/pi-roam.md) |
 | **oh-my-pi** | `omp://<id>` | `XDG_DATA_HOME/omp/sessions` / `~/.omp/agent/sessions` | [读取规则](docs/providers/README.md#pi-与-oh-my-pi) |
 | **Gemini CLI** | `gemini-cli://<id>` | `GEMINI_CLI_HOME/.gemini/tmp` / `~/.gemini/tmp` | [导出指南](https://agent-dump.xingkaixin.me/zh/guides/export-gemini-cli-sessions/) |
 | **DSH** | `dsh://<id>` | `DSH_HOME` / `~/.dsh` | [读取规则](docs/providers/README.md#dsh-1) |
