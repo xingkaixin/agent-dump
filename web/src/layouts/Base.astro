@@ -312,5 +312,9 @@ const jsonLd = {
       </>
     )}
     <slot />
+    <script>
+      import { initScrollAreas } from "../lib/scroll-area";
+      initScrollAreas();
+    </script>
   </body>
 </html>

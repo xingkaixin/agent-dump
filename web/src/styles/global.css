@@ -89,6 +89,11 @@ a {
   --mono:
     "IBM Plex Mono", "SF Mono", Menlo, Consolas, "PingFang SC",
     "Hiragino Sans", "Noto Sans JP", monospace;
+  --sb-thumb: rgb(23 26 25 / 0.22);
+  --sb-thumb-overlay: rgb(23 26 25 / 0.16);
+  --sb-thumb-hover: rgb(23 26 25 / 0.38);
+  --sb-thumb-drag: rgb(23 26 25 / 0.56);
+  --sb-track-hover: rgb(23 26 25 / 0.06);
 }
 [data-theme="dark"] {
   color-scheme: dark;
@@ -130,9 +135,20 @@ a {
   --sh-pop: 0 6px 20px 0 rgb(0 0 0 / 0.5);
   --sh-dialog: 0 24px 48px -12px rgb(0 0 0 / 0.6);
   --sh-term: 0 30px 60px -24px rgb(0 0 0 / 0.8);
+  --sb-thumb: rgb(219 227 223 / 0.24);
+  --sb-thumb-overlay: rgb(219 227 223 / 0.18);
+  --sb-thumb-hover: rgb(219 227 223 / 0.42);
+  --sb-thumb-drag: rgb(74 222 128 / 0.65);
+  --sb-track-hover: rgb(255 255 255 / 0.06);
 }
 [data-surface="dark"] {
+  color-scheme: dark;
   --focus-ring: var(--signal);
+  --sb-thumb: rgb(219 227 223 / 0.24);
+  --sb-thumb-overlay: rgb(219 227 223 / 0.18);
+  --sb-thumb-hover: rgb(219 227 223 / 0.42);
+  --sb-thumb-drag: rgb(74 222 128 / 0.68);
+  --sb-track-hover: rgb(255 255 255 / 0.07);
 }
 
 html {
@@ -1108,14 +1124,16 @@ html.js .hdr-overlay:not(.scrolled)::before {
   font-weight: 600;
   flex: none;
 }
-.ftr-install code {
+.ftr-install-scroll {
   flex: 1;
+  min-width: 0;
+}
+.ftr-install code {
+  display: block;
+  width: 100%;
+  padding-block: 4px;
   overflow-x: auto;
   white-space: nowrap;
-  min-width: 0;
-  padding-right: 12px;
-  -webkit-mask-image: linear-gradient(90deg, #000 88%, transparent 100%);
-  mask-image: linear-gradient(90deg, #000 88%, transparent 100%);
 }
 .ftr-copy {
   flex: none;
@@ -1216,6 +1234,251 @@ html.js .hdr-overlay:not(.scrolled)::before {
   .ftr-install {
     display: flex;
     width: 100%;
+  }
+}
+
+/* shared overlay scroll area */
+:where(.sa-root) {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+}
+.sa-viewport {
+  overflow: auto;
+}
+html.js .sa-root[data-sa-mounted="1"] > .sa-viewport {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+html.js .sa-root[data-sa-mounted="1"] > .sa-viewport::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+.sa-root[data-scroll-fade] > .sa-viewport {
+  --fl: 0px;
+  --fr: 0px;
+  --ft: 0px;
+  --fb: 0px;
+}
+.sa-root[data-can-left="1"] > .sa-viewport {
+  --fl: 22px;
+}
+.sa-root[data-can-right="1"] > .sa-viewport {
+  --fr: 26px;
+}
+.sa-root[data-can-top="1"] > .sa-viewport {
+  --ft: 16px;
+}
+.sa-root[data-can-bottom="1"] > .sa-viewport {
+  --fb: 26px;
+}
+.sa-root[data-scroll-fade="x"] > .sa-viewport {
+  -webkit-mask-image: linear-gradient(
+    90deg,
+    transparent 0,
+    #000 var(--fl),
+    #000 calc(100% - var(--fr)),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    90deg,
+    transparent 0,
+    #000 var(--fl),
+    #000 calc(100% - var(--fr)),
+    transparent 100%
+  );
+}
+.sa-root[data-scroll-fade="y"] > .sa-viewport {
+  -webkit-mask-image: linear-gradient(
+    180deg,
+    transparent 0,
+    #000 var(--ft),
+    #000 calc(100% - var(--fb)),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    180deg,
+    transparent 0,
+    #000 var(--ft),
+    #000 calc(100% - var(--fb)),
+    transparent 100%
+  );
+}
+.sa-root[data-scroll-fade="both"] > .sa-viewport {
+  -webkit-mask-image:
+    linear-gradient(
+      90deg,
+      transparent 0,
+      #000 var(--fl),
+      #000 calc(100% - var(--fr)),
+      transparent 100%
+    ),
+    linear-gradient(
+      180deg,
+      transparent 0,
+      #000 var(--ft),
+      #000 calc(100% - var(--fb)),
+      transparent 100%
+    );
+  -webkit-mask-composite: source-in;
+  mask-image:
+    linear-gradient(
+      90deg,
+      transparent 0,
+      #000 var(--fl),
+      #000 calc(100% - var(--fr)),
+      transparent 100%
+    ),
+    linear-gradient(
+      180deg,
+      transparent 0,
+      #000 var(--ft),
+      #000 calc(100% - var(--fb)),
+      transparent 100%
+    );
+  mask-composite: intersect;
+}
+.sa-bar {
+  position: absolute;
+  z-index: 4;
+  user-select: none;
+  -webkit-user-select: none;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.22s var(--ease-out);
+}
+.sa-bar.has-overflow {
+  pointer-events: auto;
+}
+.sa-bar-y {
+  top: 4px;
+  right: 2px;
+  bottom: 4px;
+  width: 16px;
+}
+.sa-root[data-has-x="1"] > .sa-bar-y {
+  bottom: 14px;
+}
+.sa-bar-x {
+  left: 4px;
+  right: 4px;
+  bottom: 2px;
+  height: 16px;
+}
+.sa-root[data-has-y="1"] > .sa-bar-x {
+  right: 14px;
+}
+.sa-root[data-scroll-compact] > .sa-bar-x {
+  left: 6px;
+  right: 6px;
+  bottom: 0;
+  height: 11px;
+}
+.sa-root[data-sb-mode="always"] > .sa-bar.has-overflow,
+.sa-bar.has-overflow.is-scrolling,
+.sa-bar.has-overflow.is-hovered,
+.sa-bar.has-overflow.is-dragging {
+  opacity: 1;
+}
+.sa-track {
+  position: absolute;
+  border-radius: 999px;
+  background: transparent;
+  transition: background-color 0.16s var(--ease-out);
+}
+.sa-bar-y > .sa-track {
+  top: 0;
+  bottom: 0;
+  right: 2px;
+  width: 10px;
+}
+.sa-bar-x > .sa-track {
+  left: 0;
+  right: 0;
+  bottom: 2px;
+  height: 10px;
+}
+.sa-root[data-scroll-compact] > .sa-bar-x > .sa-track {
+  bottom: 1px;
+  height: 7px;
+}
+.sa-bar.is-hovered > .sa-track,
+.sa-bar.is-dragging > .sa-track {
+  background: var(--sb-track-hover);
+}
+.sa-thumb {
+  position: absolute;
+  border-radius: 999px;
+  background: var(--sb-thumb);
+  transition:
+    width 0.15s var(--ease-out),
+    height 0.15s var(--ease-out),
+    background-color 0.15s var(--ease-out);
+  will-change: transform;
+}
+.sa-root[data-sb-mode="overlay"] > .sa-bar > .sa-thumb {
+  background: var(--sb-thumb-overlay);
+}
+.sa-bar-y > .sa-thumb {
+  top: 0;
+  right: 4px;
+  width: 4px;
+  height: 36px;
+}
+.sa-bar-y.is-hovered > .sa-thumb,
+.sa-bar-y.is-dragging > .sa-thumb {
+  right: 3px;
+  width: 8px;
+  background: var(--sb-thumb-hover);
+}
+.sa-bar-y.is-dragging > .sa-thumb {
+  background: var(--sb-thumb-drag);
+}
+.sa-bar-x > .sa-thumb {
+  left: 0;
+  bottom: 4px;
+  height: 4px;
+  width: 48px;
+}
+.sa-bar-x.is-hovered > .sa-thumb,
+.sa-bar-x.is-dragging > .sa-thumb {
+  bottom: 3px;
+  height: 8px;
+  background: var(--sb-thumb-hover);
+}
+.sa-bar-x.is-dragging > .sa-thumb {
+  background: var(--sb-thumb-drag);
+}
+.sa-root[data-scroll-compact] > .sa-bar-x > .sa-thumb {
+  bottom: 2px;
+  height: 3px;
+}
+.sa-root[data-scroll-compact] > .sa-bar-x.is-hovered > .sa-thumb,
+.sa-root[data-scroll-compact] > .sa-bar-x.is-dragging > .sa-thumb {
+  bottom: 1.5px;
+  height: 6px;
+}
+@media (hover: none) and (pointer: coarse) {
+  .sa-bar {
+    display: none !important;
+  }
+  html.js .sa-root[data-sa-mounted="1"] > .sa-viewport {
+    scrollbar-width: auto;
+  }
+  html.js .sa-root[data-sa-mounted="1"] > .sa-viewport::-webkit-scrollbar {
+    display: initial;
+  }
+}
+@media (forced-colors: active) {
+  .sa-bar {
+    display: none !important;
+  }
+  html.js .sa-root[data-sa-mounted="1"] > .sa-viewport {
+    scrollbar-width: auto !important;
+  }
+  html.js .sa-root[data-sa-mounted="1"] > .sa-viewport::-webkit-scrollbar {
+    display: initial !important;
   }
 }
 

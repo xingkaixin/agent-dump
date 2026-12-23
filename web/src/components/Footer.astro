@@ -58,7 +58,15 @@ const outbound = [
         <p class="ftr-desc">{t.footerTagline}</p>
         <div class="ftr-install">
           <span class="ftr-sig" aria-hidden="true">$</span>
-          <code>{brewCmd}</code>
+          <div
+            class="ftr-install-scroll sa-root"
+            data-scroll-area
+            data-scroll-axes="x"
+            data-scroll-compact
+            data-scroll-fade="x"
+          >
+            <code class="sa-viewport">{brewCmd}</code>
+          </div>
           <button
             type="button"
             class="ftr-copy"
