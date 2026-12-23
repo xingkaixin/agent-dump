@@ -31,7 +31,20 @@ const agentSteps = [
               <p class="lbl" id={`dev-step-${index + 1}`}>
                 <span class="kbd">0{index + 1}</span>{a.developer.steps[index]}
               </p>
-              <p class="cbox" tabindex="0" role="region" aria-labelledby={`dev-step-${index + 1}`}><code>{command}</code></p>
+              <div
+                class="cbox-shell sa-root"
+                data-scroll-area
+                data-scroll-axes="x"
+                data-scroll-compact
+                data-scroll-fade="x"
+              >
+                <p
+                  class="cbox sa-viewport"
+                  tabindex="0"
+                  role="region"
+                  aria-labelledby={`dev-step-${index + 1}`}
+                ><code>{command}</code></p>
+              </div>
             </li>
           ))}
         </ol>

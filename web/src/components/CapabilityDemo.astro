@@ -103,9 +103,18 @@ const splitQuote = (text: string) => {
     aria-labelledby="capability-tab-0"
     data-cap-panel-wrap
   >
-    <div class="win-cmd">
-      <span class="tok">$</span>
-      <span data-cap-cmd-text>{commands[0]}</span>
+    <div
+      class="win-cmd-shell sa-root"
+      data-surface="dark"
+      data-scroll-area
+      data-scroll-axes="x"
+      data-scroll-compact
+      data-scroll-fade="x"
+    >
+      <div class="win-cmd sa-viewport">
+        <span class="tok">$</span>
+        <span data-cap-cmd-text>{commands[0]}</span>
+      </div>
     </div>
 
     <div data-cap-pane="0">
@@ -147,7 +156,16 @@ const splitQuote = (text: string) => {
     <div data-cap-pane="1" hidden>
       <div class="win-body">
         <div class="rd stg">
-          <div class="code">{`{\n  `}<span class="tm">"kind"</span>: <span class="tok">"read"</span>, <span class="tm">"status"</span>: <span class="tok">"ok"</span>{`,\n  `}<span class="tm">"data"</span>{`: {\n    `}<span class="tm">"total_messages"</span>: <span class="tam">38</span>{`,\n    `}<span class="tm">"messages"</span>{`: [ … ],\n    `}<span class="tm">"next_cursor"</span>: <span class="tok">"r1.7b2275…"</span>{`\n  },\n  `}<span class="tm">"has_more"</span>: <span class="tam">true</span>{`\n}`}</div>
+          <div
+            class="code-shell sa-root"
+            data-surface="dark"
+            data-scroll-area
+            data-scroll-axes="x"
+            data-scroll-compact
+            data-scroll-fade="x"
+          >
+            <div class="code sa-viewport">{`{\n  `}<span class="tm">"kind"</span>: <span class="tok">"read"</span>, <span class="tm">"status"</span>: <span class="tok">"ok"</span>{`,\n  `}<span class="tm">"data"</span>{`: {\n    `}<span class="tm">"total_messages"</span>: <span class="tam">38</span>{`,\n    `}<span class="tm">"messages"</span>{`: [ … ],\n    `}<span class="tm">"next_cursor"</span>: <span class="tok">"r1.7b2275…"</span>{`\n  },\n  `}<span class="tm">"has_more"</span>: <span class="tam">true</span>{`\n}`}</div>
+          </div>
           <ol class="rail">
             <li><b>PAGE 1</b><span>msg 1–16 · cursor →</span></li>
             <li><b>PAGE 2</b><span>msg 17–32 · cursor →</span></li>
@@ -201,9 +219,9 @@ const splitQuote = (text: string) => {
           <div class="stdout">
             <span class="tok">→ stdout</span> {demo.collectStdout}
           </div>
-          <span class="okpill">
+          <span class="okpill" data-collect-status>
             <span class="pdot" />
-            status: complete
+            <span data-collect-status-text>status: complete</span>
           </span>
         </div>
       </div>
@@ -212,9 +230,11 @@ const splitQuote = (text: string) => {
 </div>
 
 <script>
-  import { createMotionController } from "../lib/motion-controller";
+  import { createMotionController, prefersReducedMotion } from "../lib/motion-controller";
   import { playSound } from "../lib/sound";
   import { bindTablistArrows } from "../lib/tablist";
+
+  const COLLECT_FINISH_MS = 2250;
 
   for (const root of document.querySelectorAll<HTMLElement>("[data-cap-demo]")) {
     const ms = Number(root.dataset.autoplayMs) || 6000;
@@ -222,11 +242,34 @@ const splitQuote = (text: string) => {
     const panes = Array.from(root.querySelectorAll<HTMLElement>("[data-cap-pane]"));
     const wrap = root.querySelector<HTMLElement>("[data-cap-panel-wrap]");
     const cmdText = root.querySelector<HTMLElement>("[data-cap-cmd-text]");
+    const collectPill = root.querySelector<HTMLElement>("[data-collect-status]");
+    const collectPillText = root.querySelector<HTMLElement>("[data-collect-status-text]");
     let active = 0;
     let timer: number | undefined;
+    let collectTimer: number | undefined;
     let remainingMs = ms;
     let startedAt = 0;
     let progressActive = false;
+
+    const setCollectState = (reading: boolean) => {
+      if (!collectPill || !collectPillText) return;
+      collectPill.classList.toggle("is-reading", reading);
+      collectPillText.textContent = reading ? "status: reading…" : "status: complete";
+    };
+
+    const syncCollectStatus = (index: number) => {
+      clearTimeout(collectTimer);
+      collectTimer = undefined;
+      if (index !== 3 || prefersReducedMotion()) {
+        setCollectState(false);
+        return;
+      }
+      setCollectState(true);
+      collectTimer = window.setTimeout(() => {
+        collectTimer = undefined;
+        setCollectState(false);
+      }, COLLECT_FINISH_MS);
+    };
 
     const restartProgress = (tab: HTMLButtonElement | undefined) => {
       const prog = tab?.querySelector<HTMLElement>(".prog");
@@ -262,6 +305,7 @@ const splitQuote = (text: string) => {
       });
       if (wrap) wrap.setAttribute("aria-labelledby", `capability-tab-${index}`);
       if (cmdText) cmdText.textContent = tabs[index]?.dataset.capCmd ?? "";
+      syncCollectStatus(index);
     };
 
     const schedule = (delayMs: number) => {

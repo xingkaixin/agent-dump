@@ -142,7 +142,15 @@ const titleJoined = locale === "en" ? `${t.heroTitle} ` : t.heroTitle;
             data-hero-panel
           >
             <span class="hero-cmd-sig" aria-hidden="true">$</span>
-            <code data-hero-cmd-text>{cliCmd}</code>
+            <div
+              class="hero-cmd-scroll sa-root"
+              data-scroll-area
+              data-scroll-axes="x"
+              data-scroll-compact
+              data-scroll-fade="x"
+            >
+              <code class="sa-viewport" data-hero-cmd-text>{cliCmd}</code>
+            </div>
             <button
               type="button"
               class="hero-cmd-copy"
@@ -210,9 +218,17 @@ const titleJoined = locale === "en" ? `${t.heroTitle} ` : t.heroTitle;
           </aside>
 
           <div class="wb-shell">
-            <div class="wb-cmd">
-              <span class="tok" aria-hidden="true">$</span>
-              <span>agent-dump search "auth timeout" --locate --days 30</span>
+            <div
+              class="wb-cmd-shell sa-root"
+              data-scroll-area
+              data-scroll-axes="x"
+              data-scroll-compact
+              data-scroll-fade="x"
+            >
+              <div class="wb-cmd sa-viewport">
+                <span class="tok" aria-hidden="true">$</span>
+                <span>agent-dump search "auth timeout" --locate --days 30</span>
+              </div>
             </div>
             <div
               class="wb-hits"
@@ -329,7 +345,14 @@ const titleJoined = locale === "en" ? `${t.heroTitle} ` : t.heroTitle;
               data-wb-pane="json"
               hidden
             >
-              <pre class="wb-out-code"><code data-wb-json-code>{firstReadJson}</code></pre>
+              <div
+                class="wb-out-code-shell sa-root"
+                data-scroll-area
+                data-scroll-axes="both"
+                data-scroll-fade="both"
+              >
+                <pre class="wb-out-code sa-viewport"><code data-wb-json-code>{firstReadJson}</code></pre>
+              </div>
               <div class="wb-out-foot">
                 <Icon name="check" small />
                 <span>{l.stage.jsonFooter}</span>
