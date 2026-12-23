@@ -188,7 +188,14 @@
   font-weight: 600;
   flex: none;
 }
+.hero-cmd-scroll {
+  flex: 1;
+  min-width: 0;
+}
 .hero-cmd code {
+  display: block;
+  width: 100%;
+  padding-block: 4px;
   white-space: nowrap;
   overflow-x: auto;
   min-width: 0;
@@ -328,6 +335,9 @@
   gap: 14px;
   min-width: 0;
 }
+.wb-cmd-shell {
+  min-width: 0;
+}
 .wb-cmd {
   display: flex;
   align-items: center;
@@ -336,9 +346,7 @@
   font-weight: 500;
   overflow-x: auto;
   white-space: nowrap;
-  padding-right: 18px;
-  -webkit-mask-image: linear-gradient(90deg, #000 90%, transparent 100%);
-  mask-image: linear-gradient(90deg, #000 90%, transparent 100%);
+  padding-bottom: 4px;
 }
 .wb-hits {
   display: flex;
@@ -480,12 +488,15 @@
   color: var(--t-fg);
   font-weight: 600;
 }
-.wb-out-code {
-  margin: 0;
-  padding: 12px 14px;
+.wb-out-code-shell {
   border-radius: 10px;
   background: rgb(8 11 10 / 0.72);
   border: 1px solid var(--t-line);
+  overflow: hidden;
+}
+.wb-out-code {
+  margin: 0;
+  padding: 12px 24px 22px 14px;
   font: 12px/1.65 var(--mono);
   color: var(--t-fg);
   max-height: 240px;
@@ -509,10 +520,13 @@
 }
 .wb-out-msg-tag {
   display: inline-block;
+  min-width: 6ch;
+  text-align: center;
   padding: 1px 6px;
   border-radius: 5px;
   background: rgb(255 255 255 / 0.08);
   font: 500 11px/1.4 var(--mono);
+  font-variant-numeric: tabular-nums;
   color: var(--t-amber);
   vertical-align: 1px;
 }
@@ -561,8 +575,10 @@
     width: 100%;
     justify-content: space-between;
   }
-  .hero-cmd code {
+  .hero-cmd-scroll {
     flex: 1;
+  }
+  .hero-cmd code {
     text-align: left;
   }
 }
@@ -1035,10 +1051,12 @@
   box-shadow: var(--sh-dialog);
   overflow: hidden;
 }
+.win-cmd-shell {
+  background: var(--t-bg);
+}
 .win-cmd {
   display: flex;
   gap: 10px;
-  background: var(--t-bg);
   color: var(--t-fg);
   font: 12.5px/1.6 var(--mono);
   padding: 14px 18px;
@@ -1158,10 +1176,13 @@
   grid-template-columns: minmax(0, 1.2fr) minmax(0, 0.8fr);
   gap: 16px;
 }
-.code {
+.code-shell {
   background: var(--t-bg);
-  color: var(--t-fg);
   border-radius: 12px;
+  overflow: hidden;
+}
+.code {
+  color: var(--t-fg);
   padding: 16px 18px;
   font: 12.5px/1.75 var(--mono);
   white-space: pre;
@@ -1381,9 +1402,21 @@
   color: var(--signal-deep);
   font: 600 12px/1 var(--mono);
   white-space: nowrap;
+  transition:
+    background-color 0.2s var(--ease-out),
+    border-color 0.2s var(--ease-out),
+    color 0.2s var(--ease-out);
+}
+.okpill.is-reading {
+  background: var(--card);
+  border-color: var(--line-strong);
+  color: var(--fg2);
 }
 .okpill .pdot {
   animation: none;
+}
+.okpill.is-reading .pdot {
+  background: var(--mfg);
 }
 
 /* browse */
@@ -1603,13 +1636,17 @@
   background: #18201d;
   border: 1px solid #34403b;
   border-radius: 14px;
-  padding: 18px 20px;
+  box-shadow: 0 24px 48px rgb(0 0 0 / 0.5);
+  overflow: hidden;
+  animation: rise 0.2s var(--ease-settle) both;
+}
+.thelp-inner {
+  height: 100%;
+  padding: 18px 26px 24px 20px;
   font-size: 12px;
   line-height: 1.8;
   white-space: pre-line;
-  box-shadow: 0 24px 48px rgb(0 0 0 / 0.5);
   overflow: auto;
-  animation: rise 0.2s var(--ease-settle) both;
 }
 .thelp b {
   display: block;
@@ -1721,13 +1758,16 @@
   font-size: 13.5px;
   font-weight: 500;
 }
-.cbox {
+.cbox-shell {
   margin-top: 12px;
-  font: 12.5px/1.6 var(--mono);
   background: var(--panel);
   border: 1px solid var(--line);
   border-radius: 10px;
-  padding: 10px 12px;
+}
+.cbox {
+  font: 12px/1.6 var(--mono);
+  border-radius: inherit;
+  padding: 10px 14px 12px;
   overflow-x: auto;
   white-space: nowrap;
   color: var(--fg2);
@@ -2294,18 +2334,20 @@
   border: 1px solid var(--line);
   color: var(--fg2);
 }
-.cline {
-  display: block;
+.cline-shell {
   margin-top: 18px;
   background: var(--t-bg);
-  color: var(--t-fg);
+  border: 1px solid var(--t-edge);
   border-radius: 12px;
-  padding: 12px 28px 12px 16px;
+  overflow: hidden;
+}
+.cline {
+  display: block;
+  color: var(--t-fg);
+  padding: 12px 16px;
   font: 13px/1.6 var(--mono);
   overflow-x: auto;
   white-space: nowrap;
-  -webkit-mask-image: linear-gradient(90deg, #000 90%, transparent 100%);
-  mask-image: linear-gradient(90deg, #000 90%, transparent 100%);
 }
 .cline b {
   color: var(--signal);

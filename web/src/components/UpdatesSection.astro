@@ -46,7 +46,16 @@ const older = rest.slice(2);
           {latest.tags.map((tag) => <span>{tag}</span>)}
         </div>
         {latest.command && (
-          <code class="cline"><b>$ </b>{latest.command}</code>
+          <div
+            class="cline-shell sa-root"
+            data-surface="dark"
+            data-scroll-area
+            data-scroll-axes="x"
+            data-scroll-compact
+            data-scroll-fade="x"
+          >
+            <code class="cline sa-viewport"><b>$ </b>{latest.command}</code>
+          </div>
         )}
       </div>
     </article>

@@ -239,3 +239,60 @@ test("browser language suggests translations only when they exist", async ({
   await expect(page.locator("[data-locale-banner]")).toBeHidden();
   await context.close();
 });
+
+test("overlay scroll areas adapt to overflow, clamp thumbs, and avoid masking solid shells", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/zh/");
+
+  const wb = page.locator("[data-hero-workbench]");
+  const surfaceScheme = await wb.evaluate((el) => getComputedStyle(el).colorScheme);
+  expect(surfaceScheme).toBe("dark");
+
+  await wb.getByRole("tab", { name: "JSON", exact: true }).click();
+  const codeShell = wb.locator(".wb-out-code-shell");
+  const codeViewport = codeShell.locator(".wb-out-code");
+  await expect(codeShell).toHaveAttribute("data-sa-mounted", "1");
+  await expect(codeShell).toHaveAttribute("data-has-y", "1");
+  await expect(codeShell).toHaveAttribute("data-can-bottom", "1");
+  await expect(codeShell).toHaveAttribute("data-can-top", "0");
+
+  const barMetrics = await codeShell.evaluate((el) => {
+    const barY = el.querySelector<HTMLElement>(".sa-bar-y");
+    const thumbY = barY?.querySelector<HTMLElement>(".sa-thumb");
+    return {
+      ariaHidden: barY?.getAttribute("aria-hidden"),
+      tabIndex: barY?.tabIndex,
+      trackH: barY?.clientHeight ?? 0,
+      thumbH: thumbY?.clientHeight ?? 0,
+    };
+  });
+  expect(barMetrics.ariaHidden).toBe("true");
+  expect(barMetrics.tabIndex).toBe(-1);
+  expect(barMetrics.thumbH).toBeGreaterThanOrEqual(32);
+  expect(barMetrics.thumbH).toBeLessThanOrEqual(Math.ceil(barMetrics.trackH * 0.4) + 1);
+
+  await codeViewport.evaluate((el) => {
+    el.scrollTop = el.scrollHeight;
+  });
+  await expect(codeShell).toHaveAttribute("data-can-bottom", "0");
+  await expect(codeShell).toHaveAttribute("data-can-top", "1");
+
+  // Updates .cline shell never masks its own dark background when text fits on desktop
+  const clineShell = page.locator("#updates .cline-shell");
+  await expect(clineShell).toHaveAttribute("data-has-x", "0");
+  await expect(clineShell).toHaveAttribute("data-can-right", "0");
+  const shellMask = await clineShell.evaluate((el) => getComputedStyle(el).maskImage);
+  expect(shellMask).toBe("none");
+
+  // Capabilities Collect status syncs with chunk fill and settles to complete
+  const capTab3 = page.locator('#capabilities [data-cap-tab="3"]');
+  await capTab3.scrollIntoViewIfNeeded();
+  await capTab3.click();
+  const collectPill = page.locator("[data-collect-status]");
+  await expect(collectPill).toHaveClass(/is-reading/);
+  await expect(collectPill).toContainText("status: reading…");
+  await expect(collectPill).toContainText("status: complete", { timeout: 4000 });
+  await expect(collectPill).not.toHaveClass(/is-reading/);
+});

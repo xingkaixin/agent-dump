@@ -61,7 +61,7 @@ const chips: [string, string][] = [
 ---
 
 <div data-browse-demo data-lang={lang} data-motion-state="playing">
-  <div class="tui">
+  <div class="tui" data-surface="dark">
     <div class="term-bar" data-surface="dark">
       <span class="tab">
         <span class="prompt-mark">&gt;_</span>
@@ -134,9 +134,19 @@ const chips: [string, string][] = [
         <span class="l" aria-live="off" aria-atomic="true" data-bd-status>{t.ready}</span>
         <span class="r">{t.scope}</span>
       </div>
-      <div class="thelp" data-bd-help hidden>
-        <b>{t.helpTitle}</b>
-        {t.helpFull}
+      <div
+        class="thelp sa-root"
+        data-surface="dark"
+        data-bd-help
+        hidden
+        data-scroll-area
+        data-scroll-axes="y"
+        data-scroll-fade="y"
+      >
+        <div class="thelp-inner sa-viewport">
+          <b>{t.helpTitle}</b>
+          {t.helpFull}
+        </div>
       </div>
     </div>
   </div>
