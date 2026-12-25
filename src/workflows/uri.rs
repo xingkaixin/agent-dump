@@ -10,14 +10,44 @@ use agent_dump_core::providers::contract::{
 use agent_dump_core::providers::registry;
 use agent_dump_core::query::context;
 use agent_dump_core::query::read as query_read;
+use agent_dump_core::query::transcript;
 use agent_dump_core::session::cache as session_cache;
-use agent_dump_core::session::{Session, SessionData};
+use agent_dump_core::session::{Message, Part, Session, SessionData};
+use agent_dump_core::storage::private_files;
 use agent_dump_core::storage::source_io::path_text;
+use serde::Serialize;
 use std::collections::VecDeque;
-use std::io::Write;
+use std::fs::{File, OpenOptions};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
+
+const HEAD_CACHE_LIMIT: usize = 512;
+const NEGATIVE_HEAD_CACHE_LIMIT: usize = 128;
+const MAX_TREE_ENTRIES: usize = 8_192;
+const MAX_TREE_DEPTH: usize = 6;
+
+const DISK_CACHE_MAGIC_READ: &[u8; 8] = b"ADRC0001";
+const DISK_CACHE_MAGIC_CTX: &[u8; 8] = b"ADCC0001";
+const DISK_CACHE_MAX_BYTES: u64 = 192 << 20;
+const DISK_CACHE_MAX_ENTRIES: usize = 8;
+const DISK_CACHE_MIN_PERSIST_BYTES: usize = 64 * 1024;
+const READ_INDEX_ENTRY_BYTES: usize = 25;
+const CTX_INDEX_ENTRY_BYTES: usize = 12;
+
+const STANDARD_ROLES: [&str; 9] = [
+    "user",
+    "assistant",
+    "developer",
+    "system",
+    "tool",
+    "branch_summary",
+    "compaction",
+    "custom",
+    "unknown",
+];
 
 pub enum ReadOperation {
     Prompt,
@@ -72,23 +102,288 @@ fn snapshot_sources(paths: Vec<PathBuf>) -> Vec<SourceStat> {
     sources
 }
 
+fn sources_valid(sources: &[SourceStat]) -> bool {
+    !sources.is_empty()
+        && sources
+            .iter()
+            .all(|source| session_cache::stat_path(&source.path) == source.stat)
+}
+
+fn system_time_to_nanos(time: SystemTime) -> i128 {
+    match time.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(duration) => {
+            i128::try_from(duration.as_nanos()).unwrap_or(i128::MAX)
+        }
+        Err(error) => {
+            -i128::try_from(error.duration().as_nanos()).unwrap_or(i128::MAX)
+        }
+    }
+}
+
+pub struct ProviderTreeSnapshot {
+    watched_roots: Vec<PathBuf>,
+    search_roots: Vec<PathBuf>,
+    pub fingerprint: String,
+}
+
+impl ProviderTreeSnapshot {
+    pub fn is_unchanged(&self) -> bool {
+        compute_tree_fingerprint(&self.watched_roots, &self.search_roots)
+            .is_some_and(|fp| fp == self.fingerprint)
+    }
+}
+
+pub fn snapshot_provider_tree(
+    scheme: &str,
+    provider: &mut dyn Provider,
+) -> Option<ProviderTreeSnapshot> {
+    let search_roots: Vec<PathBuf> = provider
+        .search_roots()
+        .ok()?
+        .into_iter()
+        .map(|(_, path)| path)
+        .collect();
+    let protected = provider.protected_roots().ok()?;
+    let mut watched_roots = Vec::with_capacity(protected.len() + 2);
+    for root in protected {
+        if !watched_roots.contains(&root) {
+            watched_roots.push(root.clone());
+        }
+        if scheme == "codex"
+            && let Some(parent) = root.parent()
+        {
+            for sibling in ["archived_sessions", "session_index.jsonl"] {
+                let candidate = parent.join(sibling);
+                if !watched_roots.contains(&candidate) {
+                    watched_roots.push(candidate);
+                }
+            }
+        }
+    }
+    let fingerprint = compute_tree_fingerprint(&watched_roots, &search_roots)?;
+    Some(ProviderTreeSnapshot {
+        watched_roots,
+        search_roots,
+        fingerprint,
+    })
+}
+
+#[inline]
+const fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn hash_bytes_64(seed: u64, bytes: &[u8]) -> u64 {
+    let mut h = seed ^ (bytes.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let word = u64::from_le_bytes(chunk.try_into().unwrap());
+        h = mix64(h ^ word);
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..rem.len()].copy_from_slice(rem);
+        h = mix64(h ^ u64::from_le_bytes(tail));
+    }
+    h
+}
+
+#[inline]
+fn metadata_stat(
+    meta: &std::fs::Metadata,
+) -> (Option<i128>, Option<i128>, u64) {
+    let modified = meta.modified().ok().map(system_time_to_nanos);
+    #[cfg(unix)]
+    let changed = {
+        use std::os::unix::fs::MetadataExt;
+        Some(
+            i128::from(meta.ctime()) * 1_000_000_000
+                + i128::from(meta.ctime_nsec()),
+        )
+    };
+    #[cfg(not(unix))]
+    let changed = meta.created().ok().map(system_time_to_nanos);
+    (modified, changed, meta.len())
+}
+
+#[inline]
+fn mix_i128(h1: &mut u64, h2: &mut u64, value: i128, salt1: u64, salt2: u64) {
+    let bytes = value.to_le_bytes();
+    let lo = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+    let hi = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+    *h1 = mix64(*h1 ^ lo ^ salt1);
+    *h2 = mix64(*h2 ^ hi ^ salt2);
+}
+
+#[inline]
+fn mix_entry(
+    acc: &mut [u64; 3],
+    parent_hash: u64,
+    name_bytes: &[u8],
+    stat: (Option<i128>, Option<i128>, Option<u64>),
+) {
+    let mut h1 = hash_bytes_64(parent_hash ^ 0x517c_c1b7_2722_0a95, name_bytes);
+    let mut h2 = hash_bytes_64(parent_hash ^ 0x94d0_49bb_1331_11eb, name_bytes);
+    if let Some(m) = stat.0 {
+        mix_i128(&mut h1, &mut h2, m, 1, 3);
+    }
+    if let Some(c) = stat.1 {
+        mix_i128(&mut h1, &mut h2, c, 5, 7);
+    }
+    if let Some(size) = stat.2 {
+        h1 = mix64(h1 ^ size ^ 11);
+        h2 = mix64(h2 ^ size.rotate_left(17) ^ 13);
+    }
+    acc[0] = acc[0].wrapping_add(h1);
+    acc[1] ^= h2;
+    acc[2] = acc[2].wrapping_add(mix64(h1 ^ h2));
+}
+
+fn compute_tree_fingerprint(
+    watched_roots: &[PathBuf],
+    search_roots: &[PathBuf],
+) -> Option<String> {
+    let mut acc = [0u64; 3];
+    let mut entry_count = 0usize;
+
+    for (idx, root) in search_roots.iter().enumerate() {
+        let bytes = root.as_os_str().as_encoded_bytes();
+        let h = hash_bytes_64(
+            (idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                ^ u64::from(root.exists()),
+            bytes,
+        );
+        acc[0] = acc[0].wrapping_add(h);
+        acc[1] ^= mix64(h);
+    }
+
+    for (root_idx, root) in watched_roots.iter().enumerate() {
+        let root_seed = hash_bytes_64(
+            (root_idx as u64) ^ 0xa076_1d64_78bd_642f,
+            root.as_os_str().as_encoded_bytes(),
+        );
+        let Ok(root_meta) = std::fs::metadata(root) else {
+            mix_entry(&mut acc, root_seed, b"", (None, None, None));
+            entry_count += 1;
+            continue;
+        };
+        let (m, c, s) = metadata_stat(&root_meta);
+        mix_entry(&mut acc, root_seed, b"", (m, c, Some(s)));
+        entry_count += 1;
+        if root_meta.is_file() {
+            for suffix in ["-wal", "-shm"] {
+                let mut sidecar = root.as_os_str().to_owned();
+                sidecar.push(suffix);
+                let sidecar_path = PathBuf::from(sidecar);
+                let stat = session_cache::stat_path(&sidecar_path);
+                mix_entry(
+                    &mut acc,
+                    root_seed,
+                    suffix.as_bytes(),
+                    (stat.0.map(system_time_to_nanos), stat.1, stat.2),
+                );
+                entry_count += 1;
+            }
+            continue;
+        }
+        if !root_meta.is_dir() {
+            continue;
+        }
+        let mut stack = vec![(root.clone(), root_seed, 0usize)];
+        while let Some((dir, dir_hash, depth)) = stack.pop() {
+            if entry_count > MAX_TREE_ENTRIES || depth >= MAX_TREE_DEPTH {
+                return None;
+            }
+            let read_dir = std::fs::read_dir(&dir).ok()?;
+            for item in read_dir {
+                let item = item.ok()?;
+                let name = item.file_name();
+                let name_bytes = name.as_encoded_bytes();
+                let file_type = item.file_type().ok()?;
+                let is_symlink = file_type.is_symlink();
+                if file_type.is_dir() || (is_symlink && item.path().is_dir()) {
+                    let path = item.path();
+                    let meta = if is_symlink {
+                        std::fs::metadata(&path).ok()
+                    } else {
+                        item.metadata().ok()
+                    };
+                    let stat = meta.as_ref().map_or((None, None, None), |m| {
+                        let (mt, ct, sz) = metadata_stat(m);
+                        (mt, ct, Some(sz))
+                    });
+                    let child_hash = hash_bytes_64(dir_hash, name_bytes);
+                    mix_entry(&mut acc, dir_hash, name_bytes, stat);
+                    entry_count += 1;
+                    if entry_count > MAX_TREE_ENTRIES {
+                        return None;
+                    }
+                    stack.push((path, child_hash, depth + 1));
+                } else {
+                    let meta = if is_symlink {
+                        std::fs::metadata(item.path()).ok()
+                    } else {
+                        item.metadata().ok()
+                    };
+                    let stat = meta.as_ref().map_or((None, None, None), |m| {
+                        let (mt, ct, sz) = metadata_stat(m);
+                        (mt, ct, Some(sz))
+                    });
+                    mix_entry(&mut acc, dir_hash, name_bytes, stat);
+                    entry_count += 1;
+                    if entry_count > MAX_TREE_ENTRIES {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    Some(format!(
+        "{:016x}{:016x}{:016x}{:016x}",
+        acc[0], acc[1], acc[2], entry_count as u64
+    ))
+}
+
 struct CachedSession {
     sources: Vec<SourceStat>,
     data: Arc<SessionData>,
     revision: String,
     bytes: usize,
+    incomplete: bool,
+    warnings: Vec<u8>,
+    zh: bool,
+    read_cache: Mutex<query_read::ReadCache>,
 }
 
 struct CacheInsert {
     sources: Vec<SourceStat>,
     data: Arc<SessionData>,
     revision: String,
+    bytes: usize,
     incomplete: bool,
-    has_warnings: bool,
+    warnings: Vec<u8>,
+    zh: bool,
+}
+
+#[derive(Clone)]
+struct CachedHead {
+    sources: Vec<SourceStat>,
+    session: Session,
+    incomplete: bool,
+    warnings: Vec<u8>,
+    zh: bool,
 }
 
 pub struct SessionCache {
     entries: VecDeque<((String, String), Arc<CachedSession>)>,
+    heads: VecDeque<((String, String), CachedHead)>,
+    misses: VecDeque<((String, String), ProviderTreeSnapshot)>,
     entry_limit: usize,
     byte_limit: usize,
 }
@@ -106,21 +401,26 @@ impl SessionCache {
     pub const fn new(entry_limit: usize, byte_limit: usize) -> Self {
         Self {
             entries: VecDeque::new(),
+            heads: VecDeque::new(),
+            misses: VecDeque::new(),
             entry_limit,
             byte_limit,
         }
     }
 
-    fn get(&mut self, scheme: &str, id: &str) -> Option<Arc<CachedSession>> {
+    fn get(
+        &mut self,
+        scheme: &str,
+        id: &str,
+        zh: bool,
+    ) -> Option<Arc<CachedSession>> {
         let position = self
             .entries
             .iter()
             .position(|((s, i), _)| s == scheme && i == id)?;
         let (key, entry) = self.entries.remove(position)?;
-        let valid = !entry.sources.is_empty()
-            && entry.sources.iter().all(|source| {
-                session_cache::stat_path(&source.path) == source.stat
-            });
+        let valid = sources_valid(&entry.sources)
+            && (entry.warnings.is_empty() || entry.zh == zh);
         if valid {
             self.entries.push_back((key, Arc::clone(&entry)));
             Some(entry)
@@ -139,64 +439,1093 @@ impl SessionCache {
         }
     }
 
+    fn evict_head(&mut self, scheme: &str, id: &str) {
+        if let Some(position) = self
+            .heads
+            .iter()
+            .position(|((s, i), _)| s == scheme && i == id)
+        {
+            self.heads.remove(position);
+        }
+    }
+
+    fn evict_miss(&mut self, scheme: &str, id: &str) {
+        if let Some(position) = self
+            .misses
+            .iter()
+            .position(|((s, i), _)| s == scheme && i == id)
+        {
+            self.misses.remove(position);
+        }
+    }
+
     fn total_bytes(&self) -> usize {
         self.entries.iter().map(|(_, entry)| entry.bytes).sum()
     }
 
-    fn insert(&mut self, scheme: &str, id: &str, entry: CacheInsert) {
+    fn insert(
+        &mut self,
+        scheme: &str,
+        id: &str,
+        entry: CacheInsert,
+    ) -> Option<Arc<CachedSession>> {
         self.evict(scheme, id);
+        self.evict_miss(scheme, id);
         if self.entry_limit == 0
+            || self.byte_limit == 0
             || entry.sources.is_empty()
-            || entry.incomplete
-            || entry.has_warnings
         {
-            return;
+            return None;
         }
-        let bytes = session_cache::serialized_len(&entry.data);
-        if bytes > self.byte_limit {
-            return;
-        }
+        let bytes = entry.bytes.saturating_add(entry.warnings.len());
         let cached = Arc::new(CachedSession {
             sources: entry.sources,
             data: entry.data,
             revision: entry.revision,
             bytes,
+            incomplete: entry.incomplete,
+            warnings: entry.warnings,
+            zh: entry.zh,
+            read_cache: Mutex::new(query_read::ReadCache::default()),
         });
-        self.entries
-            .push_back(((scheme.to_owned(), id.to_owned()), cached));
+        if bytes > self.byte_limit {
+            // Retain at most one active oversized session so multi-page reads
+            // avoid thrashing disk while memory remains strictly bounded.
+            self.entries.clear();
+            self.entries.push_back((
+                (scheme.to_owned(), id.to_owned()),
+                Arc::clone(&cached),
+            ));
+            return Some(cached);
+        }
+        self.entries.push_back((
+            (scheme.to_owned(), id.to_owned()),
+            Arc::clone(&cached),
+        ));
         while self.entries.len() > self.entry_limit
-            || self.total_bytes() > self.byte_limit
+            || (self.entries.len() > 1 && self.total_bytes() > self.byte_limit)
         {
             self.entries.pop_front();
         }
+        Some(cached)
+    }
+
+    fn get_head(
+        &mut self,
+        scheme: &str,
+        id: &str,
+        zh: bool,
+    ) -> Option<CachedHead> {
+        let position = self
+            .heads
+            .iter()
+            .position(|((s, i), _)| s == scheme && i == id)?;
+        let (key, entry) = self.heads.remove(position)?;
+        let valid = sources_valid(&entry.sources)
+            && (entry.warnings.is_empty() || entry.zh == zh);
+        if valid {
+            self.heads.push_back((key, entry.clone()));
+            Some(entry)
+        } else {
+            self.evict(scheme, id);
+            None
+        }
+    }
+
+    fn insert_head(&mut self, scheme: &str, id: &str, entry: CachedHead) {
+        self.evict_head(scheme, id);
+        self.evict_miss(scheme, id);
+        if self.entry_limit == 0
+            || self.byte_limit == 0
+            || entry.sources.is_empty()
+        {
+            return;
+        }
+        self.heads
+            .push_back(((scheme.to_owned(), id.to_owned()), entry));
+        while self.heads.len() > HEAD_CACHE_LIMIT {
+            self.heads.pop_front();
+        }
+    }
+
+    fn get_miss(&mut self, scheme: &str, id: &str) -> bool {
+        let Some(position) = self
+            .misses
+            .iter()
+            .position(|((s, i), _)| s == scheme && i == id)
+        else {
+            return false;
+        };
+        let Some((key, snapshot)) = self.misses.remove(position) else {
+            return false;
+        };
+        if snapshot.is_unchanged() {
+            self.misses.push_back((key, snapshot));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn insert_miss(
+        &mut self,
+        scheme: &str,
+        id: &str,
+        snapshot: ProviderTreeSnapshot,
+    ) {
+        self.evict_miss(scheme, id);
+        if self.entry_limit == 0 || self.byte_limit == 0 {
+            return;
+        }
+        self.misses
+            .push_back(((scheme.to_owned(), id.to_owned()), snapshot));
+        while self.misses.len() > NEGATIVE_HEAD_CACHE_LIMIT {
+            self.misses.pop_front();
+        }
+    }
+
+    pub fn get_or_load_for_locate_with(
+        &mut self,
+        scheme: &str,
+        open_provider: impl FnOnce() -> Box<dyn Provider>,
+        session: &Session,
+        zh: bool,
+        warnings: &mut impl Write,
+    ) -> crate::Result<(Arc<SessionData>, String)> {
+        if let Some(cached) = self.get(scheme, &session.id, zh) {
+            if !cached.warnings.is_empty() {
+                warnings.write_all(&cached.warnings)?;
+            }
+            return Ok((Arc::clone(&cached.data), cached.revision.clone()));
+        }
+        let provider = open_provider();
+        let sources = snapshot_sources(provider.change_sources(session));
+        let mut incomplete = false;
+        let mut warning_capture = WarningCapture::new(warnings);
+        let data = Arc::new(read(
+            provider.as_ref(),
+            session,
+            &mut incomplete,
+            zh,
+            &mut warning_capture,
+        )?);
+        let (revision, bytes) = context::revision_and_bytes(&data)?;
+        let _ = self.insert(
+            scheme,
+            &session.id,
+            CacheInsert {
+                sources,
+                data: Arc::clone(&data),
+                revision: revision.clone(),
+                bytes,
+                incomplete,
+                warnings: warning_capture.captured,
+                zh,
+            },
+        );
+        Ok((data, revision))
     }
 }
 
-struct WarningTracker<'a, W: ?Sized> {
+struct WarningCapture<'a, W: ?Sized> {
     inner: &'a mut W,
-    wrote: bool,
+    captured: Vec<u8>,
 }
 
-impl<'a, W: ?Sized> WarningTracker<'a, W> {
+impl<'a, W: ?Sized> WarningCapture<'a, W> {
     const fn new(inner: &'a mut W) -> Self {
         Self {
             inner,
-            wrote: false,
+            captured: Vec::new(),
         }
     }
 }
 
-impl<W: Write + ?Sized> Write for WarningTracker<'_, W> {
+impl<W: Write + ?Sized> Write for WarningCapture<'_, W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if !buf.is_empty() {
-            self.wrote = true;
-        }
-        self.inner.write(buf)
+        let written = self.inner.write(buf)?;
+        self.captured.extend_from_slice(&buf[..written]);
+        Ok(written)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
         self.inner.flush()
     }
+}
+
+#[derive(Serialize)]
+struct ContextEnvelope<'a> {
+    schema_version: u8,
+    kind: &'static str,
+    status: &'static str,
+    data: ContextData<'a>,
+}
+
+#[derive(Serialize)]
+struct ContextData<'a> {
+    uri: &'a str,
+    locator: &'a str,
+    total_messages: usize,
+    start: usize,
+    end: usize,
+    messages: Vec<ContextMessage<'a>>,
+}
+
+#[derive(Serialize)]
+struct ContextMessage<'a> {
+    position: usize,
+    message: &'a Message,
+}
+
+struct DiskCacheHeader {
+    revision: String,
+    incomplete: bool,
+    zh: bool,
+    warnings: Vec<u8>,
+    sources: Vec<DiskSourceStat>,
+    total_messages: usize,
+}
+
+struct DiskSourceStat {
+    path: PathBuf,
+    modified: Option<i128>,
+    changed: Option<i128>,
+    size: Option<u64>,
+}
+
+impl DiskSourceStat {
+    fn is_valid(&self) -> bool {
+        let current = session_cache::stat_path(&self.path);
+        current.0.map(system_time_to_nanos) == self.modified
+            && current.1 == self.changed
+            && current.2 == self.size
+    }
+}
+
+pub fn cache_path(filename: &str) -> Option<PathBuf> {
+    let root = if let Some(value) =
+        std::env::var_os("XDG_CACHE_HOME").filter(|value| !value.is_empty())
+    {
+        PathBuf::from(value)
+    } else {
+        let home = if cfg!(windows) {
+            std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+        } else {
+            std::env::var_os("HOME")
+        }
+        .filter(|value| !value.is_empty())?;
+        PathBuf::from(home).join(".cache")
+    };
+    Some(root.join("agent-dump").join(filename))
+}
+
+fn disk_cache_dir() -> Option<PathBuf> {
+    cache_path("read-cache")
+}
+
+fn disk_cache_file_path(
+    dir: &Path,
+    scheme: &str,
+    source_root: &Path,
+    id: &str,
+    suffix: &str,
+) -> PathBuf {
+    let key = format!("{scheme}\0{}\0{id}", path_text(source_root));
+    let digest = private_files::sha256_hex(key.as_bytes());
+    dir.join(format!("{digest}.{suffix}.adrc"))
+}
+
+fn write_u8(w: &mut impl Write, v: u8) -> std::io::Result<()> {
+    w.write_all(&[v])
+}
+
+fn write_u32(w: &mut impl Write, v: u32) -> std::io::Result<()> {
+    w.write_all(&v.to_le_bytes())
+}
+
+fn write_u64(w: &mut impl Write, v: u64) -> std::io::Result<()> {
+    w.write_all(&v.to_le_bytes())
+}
+
+fn write_i64(w: &mut impl Write, v: i64) -> std::io::Result<()> {
+    w.write_all(&v.to_le_bytes())
+}
+
+fn write_i128(w: &mut impl Write, v: i128) -> std::io::Result<()> {
+    w.write_all(&v.to_le_bytes())
+}
+
+fn write_bytes_prefixed(
+    w: &mut impl Write,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    let len = u32::try_from(bytes.len())
+        .map_err(|_| std::io::Error::other("length exceeds u32"))?;
+    write_u32(w, len)?;
+    w.write_all(bytes)
+}
+
+fn read_u8(r: &mut impl Read) -> Option<u8> {
+    let mut b = [0u8; 1];
+    r.read_exact(&mut b).ok()?;
+    Some(b[0])
+}
+
+fn read_u32(r: &mut impl Read) -> Option<u32> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b).ok()?;
+    Some(u32::from_le_bytes(b))
+}
+
+fn read_u64(r: &mut impl Read) -> Option<u64> {
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b).ok()?;
+    Some(u64::from_le_bytes(b))
+}
+
+fn read_i64(r: &mut impl Read) -> Option<i64> {
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b).ok()?;
+    Some(i64::from_le_bytes(b))
+}
+
+fn read_i128(r: &mut impl Read) -> Option<i128> {
+    let mut b = [0u8; 16];
+    r.read_exact(&mut b).ok()?;
+    Some(i128::from_le_bytes(b))
+}
+
+fn read_bytes_prefixed(r: &mut impl Read, max_len: usize) -> Option<Vec<u8>> {
+    let len = usize::try_from(read_u32(r)?).ok()?;
+    if len > max_len {
+        return None;
+    }
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf).ok()?;
+    Some(buf)
+}
+
+fn read_string_prefixed(r: &mut impl Read, max_len: usize) -> Option<String> {
+    String::from_utf8(read_bytes_prefixed(r, max_len)?).ok()
+}
+
+struct DiskHeaderWrite<'a> {
+    magic: [u8; 8],
+    scheme: &'a str,
+    source_root: &'a Path,
+    id: &'a str,
+    revision: &'a str,
+    incomplete: bool,
+    zh: bool,
+    warnings: &'a [u8],
+    sources: &'a [SourceStat],
+    total_messages: usize,
+}
+
+fn write_disk_header(
+    w: &mut impl Write,
+    header: &DiskHeaderWrite<'_>,
+) -> std::io::Result<()> {
+    w.write_all(&header.magic)?;
+    write_bytes_prefixed(w, header.scheme.as_bytes())?;
+    write_bytes_prefixed(w, path_text(header.source_root).as_bytes())?;
+    write_bytes_prefixed(w, header.id.as_bytes())?;
+    write_bytes_prefixed(w, header.revision.as_bytes())?;
+    let flags = u8::from(header.incomplete) | (u8::from(header.zh) << 1);
+    write_u8(w, flags)?;
+    write_bytes_prefixed(w, header.warnings)?;
+    let source_count = u32::try_from(header.sources.len())
+        .map_err(|_| std::io::Error::other("too many sources"))?;
+    write_u32(w, source_count)?;
+    for source in header.sources {
+        write_bytes_prefixed(w, path_text(&source.path).as_bytes())?;
+        match source.stat.0 {
+            Some(modified) => {
+                write_u8(w, 1)?;
+                write_i128(w, system_time_to_nanos(modified))?;
+            }
+            None => write_u8(w, 0)?,
+        }
+        match source.stat.1 {
+            Some(changed) => {
+                write_u8(w, 1)?;
+                write_i128(w, changed)?;
+            }
+            None => write_u8(w, 0)?,
+        }
+        match source.stat.2 {
+            Some(size) => {
+                write_u8(w, 1)?;
+                write_u64(w, size)?;
+            }
+            None => write_u8(w, 0)?,
+        }
+    }
+    write_u64(w, header.total_messages as u64)?;
+    Ok(())
+}
+
+fn read_and_validate_disk_header(
+    file: &mut File,
+    expected_magic: [u8; 8],
+    expected_scheme: &str,
+    expected_root: &Path,
+    expected_id: &str,
+    zh: bool,
+) -> Option<(DiskCacheHeader, u64)> {
+    let mut reader = BufReader::with_capacity(4096, &mut *file);
+    let mut magic = [0u8; 8];
+    reader.read_exact(&mut magic).ok()?;
+    if magic != expected_magic {
+        return None;
+    }
+    let scheme = read_string_prefixed(&mut reader, 256)?;
+    let root = read_string_prefixed(&mut reader, 16_384)?;
+    let id = read_string_prefixed(&mut reader, 4096)?;
+    if scheme != expected_scheme
+        || root != path_text(expected_root)
+        || id != expected_id
+    {
+        return None;
+    }
+    let revision = read_string_prefixed(&mut reader, 256)?;
+    let flags = read_u8(&mut reader)?;
+    let incomplete = (flags & 1) != 0;
+    let cached_zh = (flags & 2) != 0;
+    let warnings = read_bytes_prefixed(&mut reader, 1024 * 1024)?;
+    if !warnings.is_empty() && cached_zh != zh {
+        return None;
+    }
+    let source_count = usize::try_from(read_u32(&mut reader)?).ok()?;
+    if source_count == 0 || source_count > 1024 {
+        return None;
+    }
+    let mut sources = Vec::with_capacity(source_count);
+    for _ in 0..source_count {
+        let path = PathBuf::from(read_string_prefixed(&mut reader, 16_384)?);
+        let modified = match read_u8(&mut reader)? {
+            0 => None,
+            1 => Some(read_i128(&mut reader)?),
+            _ => return None,
+        };
+        let changed = match read_u8(&mut reader)? {
+            0 => None,
+            1 => Some(read_i128(&mut reader)?),
+            _ => return None,
+        };
+        let size = match read_u8(&mut reader)? {
+            0 => None,
+            1 => Some(read_u64(&mut reader)?),
+            _ => return None,
+        };
+        sources.push(DiskSourceStat {
+            path,
+            modified,
+            changed,
+            size,
+        });
+    }
+    let total_messages = usize::try_from(read_u64(&mut reader)?).ok()?;
+    let index_offset = reader.stream_position().ok()?;
+    drop(reader);
+    if !sources.iter().all(DiskSourceStat::is_valid) {
+        return None;
+    }
+    Some((
+        DiskCacheHeader {
+            revision,
+            incomplete,
+            zh: cached_zh,
+            warnings,
+            sources,
+            total_messages,
+        },
+        index_offset,
+    ))
+}
+
+fn role_to_tag(role: &str) -> u8 {
+    STANDARD_ROLES
+        .iter()
+        .position(|&candidate| candidate == role)
+        .and_then(|idx| u8::try_from(idx).ok())
+        .unwrap_or(255)
+}
+
+fn tag_to_role(tag: u8) -> Option<&'static str> {
+    STANDARD_ROLES.get(usize::from(tag)).copied()
+}
+
+fn create_private_temp_file(dir: &Path) -> Option<(PathBuf, File)> {
+    private_files::ensure_directory(dir).ok()?;
+    let tmp_path = dir.join(format!(".adrc-{}.tmp", uuid::Uuid::new_v4()));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&tmp_path).ok()?;
+    Some((tmp_path, file))
+}
+
+fn prune_disk_cache_dir(dir: &Path, keep: &Path) {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut total_bytes = 0u64;
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        let is_cache = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("adrc"));
+        if !is_cache {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let size = meta.len();
+        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        total_bytes = total_bytes.saturating_add(size);
+        files.push((path, size, modified));
+    }
+    if files.len() <= DISK_CACHE_MAX_ENTRIES
+        && total_bytes <= DISK_CACHE_MAX_BYTES
+    {
+        return;
+    }
+    files.sort_by_key(|(_, _, modified)| *modified);
+    let mut count = files.len();
+    for (path, size, _) in files {
+        if count <= DISK_CACHE_MAX_ENTRIES
+            && total_bytes <= DISK_CACHE_MAX_BYTES
+        {
+            break;
+        }
+        if path == keep {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            count -= 1;
+            total_bytes = total_bytes.saturating_sub(size);
+        }
+    }
+}
+
+fn can_write_disk_cache(dir: &Path) -> bool {
+    !registry::inside_source(dir).unwrap_or(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_disk_read_cache(
+    dir: &Path,
+    scheme: &str,
+    source_root: &Path,
+    id: &str,
+    revision: &str,
+    incomplete: bool,
+    zh: bool,
+    warnings: &[u8],
+    sources: &[SourceStat],
+    data: &SessionData,
+) {
+    if sources.is_empty() || !can_write_disk_cache(dir) {
+        return;
+    }
+    let Some((tmp_path, mut file)) = create_private_temp_file(dir) else {
+        return;
+    };
+    let result = (|| -> std::io::Result<u64> {
+        let mut header_buf = Vec::with_capacity(512);
+        write_disk_header(
+            &mut header_buf,
+            &DiskHeaderWrite {
+                magic: *DISK_CACHE_MAGIC_READ,
+                scheme,
+                source_root,
+                id,
+                revision,
+                incomplete,
+                zh,
+                warnings,
+                sources,
+                total_messages: data.messages.len(),
+            },
+        )?;
+        let index_offset = header_buf.len() as u64;
+        let index_size = data.messages.len() * READ_INDEX_ENTRY_BYTES;
+        let mut index_buf = vec![0u8; index_size];
+        let mut payload_pos = index_offset + index_size as u64;
+
+        file.write_all(&header_buf)?;
+        file.write_all(&index_buf)?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, &mut file);
+        let mut rec_buf = Vec::with_capacity(4096);
+
+        for (idx, message) in data.messages.iter().enumerate() {
+            let role_tag = role_to_tag(&message.role);
+            rec_buf.clear();
+            if role_tag == 255 {
+                write_bytes_prefixed(&mut rec_buf, message.role.as_bytes())?;
+            }
+            let segments = transcript::visible_segments(message);
+            let seg_count = u32::try_from(segments.len())
+                .map_err(|_| std::io::Error::other("too many segments"))?;
+            write_u32(&mut rec_buf, seg_count)?;
+            for (seg_text, time) in &segments {
+                match time {
+                    Some(ts) => {
+                        write_u8(&mut rec_buf, 1)?;
+                        write_i64(&mut rec_buf, ts.as_microsecond())?;
+                    }
+                    None => write_u8(&mut rec_buf, 0)?,
+                }
+                write_bytes_prefixed(&mut rec_buf, seg_text.as_bytes())?;
+            }
+            let vis_offset = payload_pos;
+            let vis_len = u32::try_from(rec_buf.len())
+                .map_err(|_| std::io::Error::other("record too large"))?;
+            writer.write_all(&rec_buf)?;
+            payload_pos = payload_pos.saturating_add(rec_buf.len() as u64);
+
+            let has_extra_details = message.parts.iter().any(|p| {
+                matches!(p, Part::Reasoning(_) | Part::Plan(_) | Part::Tool(_))
+            });
+            let (det_offset, det_len) = if has_extra_details {
+                let details_body = render::reader_message(message, true);
+                let len = u32::try_from(details_body.len())
+                    .map_err(|_| std::io::Error::other("details too large"))?;
+                let off = payload_pos;
+                writer.write_all(details_body.as_bytes())?;
+                payload_pos =
+                    payload_pos.saturating_add(details_body.len() as u64);
+                (off, len)
+            } else {
+                (0u64, 0u32)
+            };
+
+            if payload_pos > DISK_CACHE_MAX_BYTES {
+                return Err(std::io::Error::other("cache entry exceeds limit"));
+            }
+
+            let slot = &mut index_buf[idx * READ_INDEX_ENTRY_BYTES
+                ..(idx + 1) * READ_INDEX_ENTRY_BYTES];
+            slot[0] = role_tag;
+            slot[1..9].copy_from_slice(&vis_offset.to_le_bytes());
+            slot[9..13].copy_from_slice(&vis_len.to_le_bytes());
+            slot[13..21].copy_from_slice(&det_offset.to_le_bytes());
+            slot[21..25].copy_from_slice(&det_len.to_le_bytes());
+        }
+        writer.flush()?;
+        drop(writer);
+        file.seek(SeekFrom::Start(index_offset))?;
+        file.write_all(&index_buf)?;
+        file.flush()?;
+        Ok(payload_pos)
+    })();
+    drop(file);
+    match result {
+        Ok(size) if size <= DISK_CACHE_MAX_BYTES => {
+            let final_path =
+                disk_cache_file_path(dir, scheme, source_root, id, "read");
+            if std::fs::rename(&tmp_path, &final_path).is_ok() {
+                prune_disk_cache_dir(dir, &final_path);
+            } else {
+                let _ = std::fs::remove_file(&tmp_path);
+            }
+        }
+        _ => {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+    }
+}
+
+fn read_disk_index_entry(
+    file: &mut File,
+    index_offset: u64,
+    msg_idx: usize,
+) -> std::io::Result<(u8, u64, u32, u64, u32)> {
+    let pos = index_offset + (msg_idx * READ_INDEX_ENTRY_BYTES) as u64;
+    file.seek(SeekFrom::Start(pos))?;
+    let mut raw = [0u8; READ_INDEX_ENTRY_BYTES];
+    file.read_exact(&mut raw)?;
+    let role_tag = raw[0];
+    let vis_offset = u64::from_le_bytes(raw[1..9].try_into().unwrap());
+    let vis_len = u32::from_le_bytes(raw[9..13].try_into().unwrap());
+    let det_offset = u64::from_le_bytes(raw[13..21].try_into().unwrap());
+    let det_len = u32::from_le_bytes(raw[21..25].try_into().unwrap());
+    Ok((role_tag, vis_offset, vis_len, det_offset, det_len))
+}
+
+fn decode_visible_record(
+    role_tag: u8,
+    raw: &[u8],
+) -> Option<(String, Vec<query_read::StoredSegment>)> {
+    let mut cursor = std::io::Cursor::new(raw);
+    let role = if let Some(known) = tag_to_role(role_tag) {
+        known.to_owned()
+    } else {
+        read_string_prefixed(&mut cursor, 1024)?
+    };
+    let seg_count = usize::try_from(read_u32(&mut cursor)?).ok()?;
+    let mut segments = Vec::with_capacity(seg_count);
+    for _ in 0..seg_count {
+        let time_micros = match read_u8(&mut cursor)? {
+            0 => None,
+            1 => Some(read_i64(&mut cursor)?),
+            _ => return None,
+        };
+        let text = read_string_prefixed(&mut cursor, raw.len())?;
+        segments.push(query_read::StoredSegment { text, time_micros });
+    }
+    Some((role, segments))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_read_disk_page(
+    dir: &Path,
+    scheme: &str,
+    source_root: &Path,
+    id: &str,
+    uri: &str,
+    request: &query_read::Request,
+    json: bool,
+    zh: bool,
+    out: &mut impl Write,
+    warnings: &mut impl Write,
+) -> Option<crate::Result<()>> {
+    let path = disk_cache_file_path(dir, scheme, source_root, id, "read");
+    let mut file = File::open(&path).ok()?;
+    let (header, index_offset) = read_and_validate_disk_header(
+        &mut file,
+        *DISK_CACHE_MAGIC_READ,
+        scheme,
+        source_root,
+        id,
+        zh,
+    )?;
+    let _ = &header.sources;
+    let _ = header.zh;
+    let file_len = file.metadata().ok()?.len();
+    let index_end = index_offset
+        .checked_add((header.total_messages * READ_INDEX_ENTRY_BYTES) as u64)?;
+    if index_end > file_len {
+        return None;
+    }
+
+    let file_cell = std::cell::RefCell::new(file);
+    let corrupt = std::cell::Cell::new(false);
+    let page_result = query_read::page_indexed(
+        uri,
+        header.total_messages,
+        &header.revision,
+        request,
+        zh,
+        |idx| {
+            let mut f = file_cell.borrow_mut();
+            let Ok((role_tag, _, _, _, _)) =
+                read_disk_index_entry(&mut f, index_offset, idx)
+            else {
+                corrupt.set(true);
+                return Err("disk read cache corrupt".into());
+            };
+            Ok(tag_to_role(role_tag).map(str::to_owned))
+        },
+        |idx, details| {
+            let mut f = file_cell.borrow_mut();
+            let Ok((role_tag, vis_off, vis_len, det_off, det_len)) =
+                read_disk_index_entry(&mut f, index_offset, idx)
+            else {
+                corrupt.set(true);
+                return Err("disk read cache corrupt".into());
+            };
+            if details && det_off != 0 {
+                let role = if let Some(known) = tag_to_role(role_tag) {
+                    known.to_owned()
+                } else {
+                    let vis_end = vis_off.saturating_add(u64::from(vis_len));
+                    if vis_end > file_len {
+                        corrupt.set(true);
+                        return Err("disk read cache corrupt".into());
+                    }
+                    let mut raw = vec![0u8; vis_len as usize];
+                    if f.seek(SeekFrom::Start(vis_off)).is_err()
+                        || f.read_exact(&mut raw).is_err()
+                    {
+                        corrupt.set(true);
+                        return Err("disk read cache corrupt".into());
+                    }
+                    let Some((role, _)) = decode_visible_record(role_tag, &raw)
+                    else {
+                        corrupt.set(true);
+                        return Err("disk read cache corrupt".into());
+                    };
+                    role
+                };
+                let det_end = det_off.saturating_add(u64::from(det_len));
+                if det_end > file_len {
+                    corrupt.set(true);
+                    return Err("disk read cache corrupt".into());
+                }
+                let mut buf = vec![0u8; det_len as usize];
+                if f.seek(SeekFrom::Start(det_off)).is_err()
+                    || f.read_exact(&mut buf).is_err()
+                {
+                    corrupt.set(true);
+                    return Err("disk read cache corrupt".into());
+                }
+                let Ok(safe_body) = String::from_utf8(buf) else {
+                    corrupt.set(true);
+                    return Err("disk read cache corrupt".into());
+                };
+                return Ok(query_read::StoredMessage::Details {
+                    role,
+                    safe_body,
+                });
+            }
+            let vis_end = vis_off.saturating_add(u64::from(vis_len));
+            if vis_end > file_len {
+                corrupt.set(true);
+                return Err("disk read cache corrupt".into());
+            }
+            let mut raw = vec![0u8; vis_len as usize];
+            if f.seek(SeekFrom::Start(vis_off)).is_err()
+                || f.read_exact(&mut raw).is_err()
+            {
+                corrupt.set(true);
+                return Err("disk read cache corrupt".into());
+            }
+            let Some((role, segments)) = decode_visible_record(role_tag, &raw)
+            else {
+                corrupt.set(true);
+                return Err("disk read cache corrupt".into());
+            };
+            if details {
+                let mut body = String::new();
+                for (i, seg) in segments.iter().enumerate() {
+                    if i > 0 {
+                        body.push_str("\n\n");
+                    }
+                    render::push_safe_body(&mut body, &seg.text);
+                }
+                return Ok(query_read::StoredMessage::Details {
+                    role,
+                    safe_body: body,
+                });
+            }
+            Ok(query_read::StoredMessage::Visible { role, segments })
+        },
+    );
+    if corrupt.get() {
+        return None;
+    }
+    match page_result {
+        Ok(page) => {
+            let write_res = (|| -> crate::Result<()> {
+                if !header.warnings.is_empty() {
+                    warnings.write_all(&header.warnings)?;
+                }
+                super::read::write_page(&page, json, header.incomplete, zh, out)
+            })();
+            Some(write_res)
+        }
+        Err(error) => {
+            if !header.warnings.is_empty() {
+                let _ = warnings.write_all(&header.warnings);
+            }
+            Some(Err(error))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_disk_ctx_cache(
+    dir: &Path,
+    scheme: &str,
+    source_root: &Path,
+    id: &str,
+    revision: &str,
+    incomplete: bool,
+    zh: bool,
+    warnings: &[u8],
+    sources: &[SourceStat],
+    data: &SessionData,
+) {
+    if sources.is_empty() || !can_write_disk_cache(dir) {
+        return;
+    }
+    let Some((tmp_path, mut file)) = create_private_temp_file(dir) else {
+        return;
+    };
+    let result = (|| -> std::io::Result<u64> {
+        let mut header_buf = Vec::with_capacity(512);
+        write_disk_header(
+            &mut header_buf,
+            &DiskHeaderWrite {
+                magic: *DISK_CACHE_MAGIC_CTX,
+                scheme,
+                source_root,
+                id,
+                revision,
+                incomplete,
+                zh,
+                warnings,
+                sources,
+                total_messages: data.messages.len(),
+            },
+        )?;
+        let index_offset = header_buf.len() as u64;
+        let index_size = data.messages.len() * CTX_INDEX_ENTRY_BYTES;
+        let mut index_buf = vec![0u8; index_size];
+        let mut payload_pos = index_offset + index_size as u64;
+
+        file.write_all(&header_buf)?;
+        file.write_all(&index_buf)?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, &mut file);
+        let mut msg_buf = Vec::with_capacity(4096);
+
+        for (idx, message) in data.messages.iter().enumerate() {
+            msg_buf.clear();
+            serde_json::to_writer(&mut msg_buf, message)
+                .map_err(std::io::Error::other)?;
+            let offset = payload_pos;
+            let len = u32::try_from(msg_buf.len())
+                .map_err(|_| std::io::Error::other("message too large"))?;
+            writer.write_all(&msg_buf)?;
+            payload_pos = payload_pos.saturating_add(msg_buf.len() as u64);
+            if payload_pos > DISK_CACHE_MAX_BYTES {
+                return Err(std::io::Error::other("cache entry exceeds limit"));
+            }
+            let slot = &mut index_buf[idx * CTX_INDEX_ENTRY_BYTES
+                ..(idx + 1) * CTX_INDEX_ENTRY_BYTES];
+            slot[0..8].copy_from_slice(&offset.to_le_bytes());
+            slot[8..12].copy_from_slice(&len.to_le_bytes());
+        }
+        writer.flush()?;
+        drop(writer);
+        file.seek(SeekFrom::Start(index_offset))?;
+        file.write_all(&index_buf)?;
+        file.flush()?;
+        Ok(payload_pos)
+    })();
+    drop(file);
+    match result {
+        Ok(size) if size <= DISK_CACHE_MAX_BYTES => {
+            let final_path =
+                disk_cache_file_path(dir, scheme, source_root, id, "ctx");
+            if std::fs::rename(&tmp_path, &final_path).is_ok() {
+                prune_disk_cache_dir(dir, &final_path);
+            } else {
+                let _ = std::fs::remove_file(&tmp_path);
+            }
+        }
+        _ => {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_read_disk_context_json(
+    dir: &Path,
+    scheme: &str,
+    source_root: &Path,
+    id: &str,
+    operation: &UriOperation,
+    locator: &str,
+    zh: bool,
+    out: &mut impl Write,
+    warnings: &mut impl Write,
+) -> Option<crate::Result<()>> {
+    let path = disk_cache_file_path(dir, scheme, source_root, id, "ctx");
+    let mut file = File::open(&path).ok()?;
+    let (header, index_offset) = read_and_validate_disk_header(
+        &mut file,
+        *DISK_CACHE_MAGIC_CTX,
+        scheme,
+        source_root,
+        id,
+        zh,
+    )?;
+    let file_len = file.metadata().ok()?.len();
+    let index_end = index_offset
+        .checked_add((header.total_messages * CTX_INDEX_ENTRY_BYTES) as u64)?;
+    if index_end > file_len {
+        return None;
+    }
+    let range = match context::window_with_revision_len(
+        header.total_messages,
+        &header.revision,
+        locator,
+        operation.before,
+        operation.after,
+        zh,
+    ) {
+        Ok(range) => range,
+        Err(error) => {
+            if !header.warnings.is_empty() {
+                let _ = warnings.write_all(&header.warnings);
+            }
+            return Some(Err(error));
+        }
+    };
+    let mut raw_messages = Vec::with_capacity(range.len());
+    for msg_idx in range.clone() {
+        let pos = index_offset + (msg_idx * CTX_INDEX_ENTRY_BYTES) as u64;
+        file.seek(SeekFrom::Start(pos)).ok()?;
+        let mut entry = [0u8; CTX_INDEX_ENTRY_BYTES];
+        file.read_exact(&mut entry).ok()?;
+        let offset = u64::from_le_bytes(entry[0..8].try_into().unwrap());
+        let len = u32::from_le_bytes(entry[8..12].try_into().unwrap());
+        if offset.saturating_add(u64::from(len)) > file_len {
+            return None;
+        }
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        let mut buf = vec![0u8; len as usize];
+        file.read_exact(&mut buf).ok()?;
+        raw_messages.push((msg_idx + 1, buf));
+    }
+    let write_res = (|| -> crate::Result<()> {
+        if !header.warnings.is_empty() {
+            warnings.write_all(&header.warnings)?;
+        }
+        out.write_all(
+            b"{\"schema_version\":1,\"kind\":\"context\",\"status\":",
+        )?;
+        out.write_all(if header.incomplete {
+            b"\"partial\""
+        } else {
+            b"\"ok\""
+        })?;
+        out.write_all(b",\"data\":{\"uri\":")?;
+        serde_json::to_writer(&mut *out, &operation.uri)?;
+        out.write_all(b",\"locator\":")?;
+        serde_json::to_writer(&mut *out, locator)?;
+        write!(
+            out,
+            ",\"total_messages\":{},\"start\":{},\"end\":{},\"messages\":[",
+            header.total_messages,
+            range.start + 1,
+            range.end
+        )?;
+        for (idx, (position, raw_json)) in raw_messages.iter().enumerate() {
+            if idx > 0 {
+                out.write_all(b",")?;
+            }
+            write!(out, "{{\"position\":{position},\"message\":")?;
+            out.write_all(raw_json)?;
+            out.write_all(b"}")?;
+        }
+        out.write_all(b"]}}\n")?;
+        Ok(())
+    })();
+    Some(write_res)
 }
 
 struct ResolvedTarget<'a, O, R> {
@@ -227,14 +1556,20 @@ pub fn run_classified(
     run_classified_inner(operation, None, zh, out, warnings)
 }
 
-pub fn run_classified_with_cache(
+pub fn run_classified_with_cache_vec(
     operation: &UriOperation,
     cache: &mut SessionCache,
     zh: bool,
-    out: &mut impl Write,
     warnings: &mut impl Write,
-) -> crate::Result<RunOutcome> {
-    run_classified_inner(operation, Some(cache), zh, out, warnings)
+) -> crate::Result<(RunOutcome, Vec<u8>)> {
+    let mut buffer = Vec::new();
+    let outcome = run_inner(operation, Some(cache), zh, &mut buffer, warnings)?;
+    if matches!(outcome, RunOutcome::Succeeded) {
+        Ok((outcome, buffer))
+    } else {
+        warnings.write_all(&buffer)?;
+        Ok((outcome, Vec::new()))
+    }
 }
 
 fn run_classified_inner(
@@ -278,15 +1613,17 @@ fn run_inner(
         write!(out, "{}", super::read::prompt(uri, zh)?)?;
         return Ok(RunOutcome::Succeeded);
     }
+    let disk_cache = cache.is_none().then(disk_cache_dir).flatten();
     run_for_target(
         operation,
         ResolvedTarget {
             info: &registration.info,
             id,
             open: registration.open,
-            revision: context::revision,
+            revision: context::revision_and_bytes,
         },
         cache,
+        disk_cache.as_deref(),
         zh,
         out,
         warnings,
@@ -297,13 +1634,14 @@ fn run_for_target<O, R>(
     operation: &UriOperation,
     target: ResolvedTarget<'_, O, R>,
     mut cache: Option<&mut SessionCache>,
+    disk_cache: Option<&Path>,
     zh: bool,
     out: &mut impl Write,
     warnings: &mut impl Write,
 ) -> crate::Result<RunOutcome>
 where
     O: FnOnce() -> Box<dyn Provider>,
-    R: FnOnce(&SessionData) -> crate::Result<String>,
+    R: FnOnce(&SessionData) -> crate::Result<(String, usize)>,
 {
     let is_page = matches!(&operation.read, Some(ReadOperation::Page(_)));
     let is_context_print = !operation.head
@@ -311,21 +1649,74 @@ where
         && operation.message.is_some()
         && operation.formats.contains(&OutputFormat::Print)
         && operation.formats.iter().all(|f| *f == OutputFormat::Print);
+
+    if operation.head
+        && let Some(cache_ref) = cache.as_deref_mut()
+    {
+        if let Some(cached) =
+            cache_ref.get_head(target.info.scheme, target.id, zh)
+        {
+            if !cached.warnings.is_empty() {
+                warnings.write_all(&cached.warnings)?;
+            }
+            return Ok(
+                if head(
+                    operation,
+                    target.info,
+                    &cached.session,
+                    cached.incomplete,
+                    zh,
+                    out,
+                )? {
+                    RunOutcome::Succeeded
+                } else {
+                    RunOutcome::Failed
+                },
+            );
+        }
+        if cache_ref.get_miss(target.info.scheme, target.id) {
+            let diagnostic = match registry::search_roots() {
+                Ok(roots) => Diagnostic::missing_session(
+                    &operation.uri,
+                    target.info.scheme,
+                    target.id,
+                    roots,
+                    zh,
+                ),
+                Err(error) => Diagnostic::unexpected(error.as_ref(), zh),
+            };
+            write!(out, "{}", diagnostic.render(zh))?;
+            return Ok(RunOutcome::SessionNotFound);
+        }
+    }
+
     if (is_page || is_context_print)
         && let Some(cached) = cache
             .as_deref_mut()
-            .and_then(|c| c.get(target.info.scheme, target.id))
+            .and_then(|c| c.get(target.info.scheme, target.id, zh))
     {
+        if !cached.warnings.is_empty() {
+            warnings.write_all(&cached.warnings)?;
+        }
         if let Some(ReadOperation::Page(request)) = &operation.read {
             let uri = format!("{}://{}", target.info.scheme, target.id);
-            let page = query_read::page_with_revision(
+            let mut read_cache = cached.read_cache.lock().unwrap();
+            let page = query_read::page_with_cache(
                 &uri,
                 &cached.data,
                 &cached.revision,
                 request,
+                &mut read_cache,
                 zh,
             )?;
-            super::read::write_page(&page, operation.json, false, zh, out)?;
+            drop(read_cache);
+            super::read::write_page(
+                &page,
+                operation.json,
+                cached.incomplete,
+                zh,
+                out,
+            )?;
             return Ok(RunOutcome::Succeeded);
         }
         if let Some(locator) = &operation.message {
@@ -343,7 +1734,7 @@ where
                     locator,
                     &cached.data,
                     range,
-                    false,
+                    cached.incomplete,
                     zh,
                     out,
                 )? {
@@ -355,21 +1746,85 @@ where
         }
     }
 
+    let mut provider = (target.open)();
+    let source_root = if cache.is_none()
+        && disk_cache.is_some()
+        && (is_page || (is_context_print && operation.json))
+    {
+        provider
+            .select_source()
+            .ok()
+            .flatten()
+            .map(Path::to_path_buf)
+    } else {
+        None
+    };
+
+    if let (Some(cache_dir), Some(root)) = (disk_cache, source_root.as_deref())
+    {
+        if let Some(ReadOperation::Page(request)) = &operation.read {
+            let uri = format!("{}://{}", target.info.scheme, target.id);
+            if let Some(result) = try_read_disk_page(
+                cache_dir,
+                target.info.scheme,
+                root,
+                target.id,
+                &uri,
+                request,
+                operation.json,
+                zh,
+                out,
+                warnings,
+            ) {
+                result?;
+                return Ok(RunOutcome::Succeeded);
+            }
+        } else if is_context_print
+            && operation.json
+            && let Some(locator) = &operation.message
+            && let Some(result) = try_read_disk_context_json(
+                cache_dir,
+                target.info.scheme,
+                root,
+                target.id,
+                operation,
+                locator,
+                zh,
+                out,
+                warnings,
+            )
+        {
+            result?;
+            return Ok(RunOutcome::Succeeded);
+        }
+    }
+
     let mut incomplete = false;
     let mut lookup_failed = false;
-    let mut warning_tracker = WarningTracker::new(warnings);
-    let Some((provider, session)) = find_with(
+    let mut warning_capture = WarningCapture::new(warnings);
+    let Some(session) = find_with_provider(
         target.info,
-        target.open,
+        provider.as_mut(),
         target.id,
         &mut incomplete,
         &mut lookup_failed,
         zh,
-        &mut warning_tracker,
+        &mut warning_capture,
     )?
     else {
-        if let Some(cache) = cache {
-            cache.evict(target.info.scheme, target.id);
+        if let Some(cache_ref) = cache {
+            cache_ref.evict(target.info.scheme, target.id);
+            cache_ref.evict_head(target.info.scheme, target.id);
+            if operation.head
+                && !lookup_failed
+                && warning_capture.captured.is_empty()
+                && let Some(snapshot) = snapshot_provider_tree(
+                    target.info.scheme,
+                    provider.as_mut(),
+                )
+            {
+                cache_ref.insert_miss(target.info.scheme, target.id, snapshot);
+            }
         }
         let diagnostic = match registry::search_roots() {
             Ok(roots) => Diagnostic::missing_session(
@@ -388,6 +1843,22 @@ where
             RunOutcome::SessionNotFound
         });
     };
+
+    if let Some(cache_ref) = cache.as_deref_mut() {
+        let head_sources = snapshot_sources(provider.change_sources(&session));
+        cache_ref.insert_head(
+            target.info.scheme,
+            target.id,
+            CachedHead {
+                sources: head_sources,
+                session: session.clone(),
+                incomplete,
+                warnings: warning_capture.captured.clone(),
+                zh,
+            },
+        );
+    }
+
     if let Some(diagnostic) = Diagnostic::unsupported_formats(
         target.info,
         provider.as_ref(),
@@ -407,34 +1878,73 @@ where
         );
     }
     if let Some(ReadOperation::Page(request)) = &operation.read {
-        let sources = cache
-            .as_ref()
-            .map(|_| snapshot_sources(provider.change_sources(&session)));
+        let sources = (cache.is_some() || disk_cache.is_some())
+            .then(|| snapshot_sources(provider.change_sources(&session)));
         let data = Arc::new(read(
             provider.as_ref(),
             &session,
             &mut incomplete,
             zh,
-            &mut warning_tracker,
+            &mut warning_capture,
         )?);
-        let revision = (target.revision)(&data)?;
-        if let (Some(cache), Some(sources)) = (cache, sources) {
-            cache.insert(
+        let (revision, bytes) = (target.revision)(&data)?;
+        let captured_warnings = warning_capture.captured;
+        let uri = format!("{}://{}", target.info.scheme, target.id);
+        let page = if let (Some(cache_ref), Some(sources)) =
+            (cache, sources.as_ref())
+        {
+            let inserted = cache_ref.insert(
                 target.info.scheme,
                 target.id,
                 CacheInsert {
-                    sources,
+                    sources: sources.clone(),
                     data: Arc::clone(&data),
                     revision: revision.clone(),
+                    bytes,
                     incomplete,
-                    has_warnings: warning_tracker.wrote,
+                    warnings: captured_warnings,
+                    zh,
                 },
             );
-        }
-        let uri = format!("{}://{}", target.info.scheme, target.id);
-        let page = query_read::page_with_revision(
-            &uri, &data, &revision, request, zh,
-        )?;
+            if let Some(cached) = inserted {
+                let mut read_cache = cached.read_cache.lock().unwrap();
+                query_read::page_with_cache(
+                    &uri,
+                    &cached.data,
+                    &cached.revision,
+                    request,
+                    &mut read_cache,
+                    zh,
+                )?
+            } else {
+                query_read::page_with_revision(
+                    &uri, &data, &revision, request, zh,
+                )?
+            }
+        } else {
+            let page = query_read::page_with_revision(
+                &uri, &data, &revision, request, zh,
+            )?;
+            if let (Some(cache_dir), Some(root), Some(sources)) =
+                (disk_cache, source_root.as_deref(), sources.as_deref())
+                && (page.next_cursor.is_some()
+                    || bytes >= DISK_CACHE_MIN_PERSIST_BYTES)
+            {
+                write_disk_read_cache(
+                    cache_dir,
+                    target.info.scheme,
+                    root,
+                    target.id,
+                    &revision,
+                    incomplete,
+                    zh,
+                    &captured_warnings,
+                    sources,
+                    &data,
+                );
+            }
+            page
+        };
         super::read::write_page(&page, operation.json, incomplete, zh, out)?;
         return Ok(RunOutcome::Succeeded);
     }
@@ -447,7 +1957,7 @@ where
                 &session,
                 zh,
                 out,
-                &mut warning_tracker,
+                &mut warning_capture,
             )? {
                 RunOutcome::Succeeded
             } else {
@@ -458,26 +1968,32 @@ where
     let Some(default_output) = default_output(operation, zh, out)? else {
         return Ok(RunOutcome::Failed);
     };
-    let sources = (is_context_print && cache.is_some())
+    let sources = (is_context_print
+        && (cache.is_some() || (disk_cache.is_some() && operation.json)))
         .then(|| snapshot_sources(provider.change_sources(&session)));
     let data = Arc::new(read(
         provider.as_ref(),
         &session,
         &mut incomplete,
         zh,
-        &mut warning_tracker,
+        &mut warning_capture,
     )?);
-    let range = if let (Some(cache), Some(sources)) = (cache, sources) {
-        let revision = (target.revision)(&data)?;
-        cache.insert(
+    let captured_warnings = warning_capture.captured;
+    let range = if let (Some(cache_ref), Some(sources)) =
+        (cache, sources.as_ref())
+    {
+        let (revision, bytes) = (target.revision)(&data)?;
+        let _ = cache_ref.insert(
             target.info.scheme,
             target.id,
             CacheInsert {
-                sources,
+                sources: sources.clone(),
                 data: Arc::clone(&data),
                 revision: revision.clone(),
+                bytes,
                 incomplete,
-                has_warnings: warning_tracker.wrote,
+                warnings: captured_warnings,
+                zh,
             },
         );
         context::window_with_revision(
@@ -488,6 +2004,33 @@ where
             operation.after,
             zh,
         )?
+    } else if is_context_print
+        && operation.json
+        && let (Some(cache_dir), Some(root), Some(sources)) =
+            (disk_cache, source_root.as_deref(), sources.as_deref())
+    {
+        let (revision, _) = (target.revision)(&data)?;
+        let range = context::window_with_revision(
+            &data,
+            &revision,
+            locator,
+            operation.before,
+            operation.after,
+            zh,
+        )?;
+        write_disk_ctx_cache(
+            cache_dir,
+            target.info.scheme,
+            root,
+            target.id,
+            &revision,
+            incomplete,
+            zh,
+            &captured_warnings,
+            sources,
+            &data,
+        );
+        range
     } else {
         context::window(&data, locator, operation.before, operation.after, zh)?
     };
@@ -533,16 +2076,15 @@ where
     )
 }
 
-fn find_with(
+fn find_with_provider(
     info: &ProviderInfo,
-    open: impl FnOnce() -> Box<dyn Provider>,
+    provider: &mut dyn Provider,
     id: &str,
     incomplete: &mut bool,
     lookup_failed: &mut bool,
     zh: bool,
     warnings: &mut impl Write,
-) -> crate::Result<Option<(Box<dyn Provider>, Session)>> {
-    let mut provider = open();
+) -> crate::Result<Option<Session>> {
     let found = provider.find(id, &mut |diagnostic| {
         *incomplete = true;
         writeln!(warnings, "{}", diagnostics::record_warning(&diagnostic, zh))?;
@@ -561,7 +2103,7 @@ fn find_with(
                     diagnostics::session_warning(info, failure, zh)
                 )?;
             }
-            Ok(lookup.session.map(|session| (provider, session)))
+            Ok(lookup.session)
         }
         Err(error) => {
             *lookup_failed = true;
@@ -651,9 +2193,28 @@ fn print_excerpt(
 ) -> crate::Result<bool> {
     let uri = &operation.uri;
     if operation.json {
+        let messages: Vec<_> = range
+            .clone()
+            .map(|index| ContextMessage {
+                position: index + 1,
+                message: &data.messages[index],
+            })
+            .collect();
         serde_json::to_writer(
             &mut *out,
-            &render::context_json(uri, locator, data, range, incomplete),
+            &ContextEnvelope {
+                schema_version: 1,
+                kind: "context",
+                status: if incomplete { "partial" } else { "ok" },
+                data: ContextData {
+                    uri,
+                    locator,
+                    total_messages: data.messages.len(),
+                    start: range.start + 1,
+                    end: range.end,
+                    messages,
+                },
+            },
         )?;
         writeln!(out)?;
     } else {
@@ -950,8 +2511,8 @@ mod tests {
         DiagnosticSink, Discovery, Lookup, RecoverableDiagnostic, SearchRoots,
         Window,
     };
+    use agent_dump_core::session::Stats;
     use agent_dump_core::session::timestamp::Timestamp;
-    use agent_dump_core::session::{Message, Part, Stats};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct TestDir(PathBuf);
@@ -971,6 +2532,14 @@ mod tests {
 
     impl Drop for TestDir {
         fn drop(&mut self) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    &self.0,
+                    std::fs::Permissions::from_mode(0o700),
+                );
+            }
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
@@ -1121,6 +2690,23 @@ mod tests {
         }
     }
 
+    fn head_op(id: &str) -> UriOperation {
+        UriOperation {
+            uri: format!("test://{id}"),
+            head: true,
+            summary: false,
+            message: None,
+            before: 3,
+            after: 3,
+            json: true,
+            read: None,
+            formats: Vec::new(),
+            output: None,
+            export: export::ExportOptions::default(),
+            open: false,
+        }
+    }
+
     fn page_op(id: &str, request: query_read::Request) -> UriOperation {
         UriOperation {
             uri: format!("test://{id}"),
@@ -1160,12 +2746,13 @@ mod tests {
         }
     }
 
-    fn exec_mock(
+    fn exec_mock_with_disk(
         op: &UriOperation,
         id: &str,
         state: &MockState,
         revision_calls: &Arc<AtomicUsize>,
         cache: Option<&mut SessionCache>,
+        disk_cache: Option<&Path>,
     ) -> crate::Result<(RunOutcome, Vec<u8>, Vec<u8>)> {
         let mut out = Vec::new();
         let mut warnings = Vec::new();
@@ -1181,15 +2768,26 @@ mod tests {
                 },
                 revision: move |data: &SessionData| {
                     rev_counter.fetch_add(1, Ordering::SeqCst);
-                    context::revision(data)
+                    context::revision_and_bytes(data)
                 },
             },
             cache,
+            disk_cache,
             false,
             &mut out,
             &mut warnings,
         )?;
         Ok((outcome, out, warnings))
+    }
+
+    fn exec_mock(
+        op: &UriOperation,
+        id: &str,
+        state: &MockState,
+        revision_calls: &Arc<AtomicUsize>,
+        cache: Option<&mut SessionCache>,
+    ) -> crate::Result<(RunOutcome, Vec<u8>, Vec<u8>)> {
+        exec_mock_with_disk(op, id, state, revision_calls, cache, None)
     }
 
     #[test]
@@ -1369,16 +2967,17 @@ mod tests {
     }
 
     #[test]
-    fn skips_caching_when_empty_change_sources_incomplete_or_warnings() {
+    fn caches_and_replays_warnings_while_skipping_empty_change_sources() {
         let dir = TestDir::new();
-        std::fs::write(dir.path().join("s1"), "hello\nworld\n").unwrap();
+        let path = dir.path().join("s1");
+        std::fs::write(&path, "hello\nworld\n").unwrap();
 
         let start = page_op(
             "s1",
             query_read::Request::Start(query_read::Options::default()),
         );
 
-        // 1. Empty change_sources
+        // 1. Empty change_sources still never caches.
         let mut empty_state = MockState::new(dir.path().to_path_buf());
         empty_state.sources = SourceMode::Empty;
         let rev_calls = Arc::new(AtomicUsize::new(0));
@@ -1396,57 +2995,60 @@ mod tests {
         }
         assert_eq!(empty_state.find_calls.load(Ordering::SeqCst), 2);
         assert_eq!(empty_state.read_calls.load(Ordering::SeqCst), 2);
-        assert_eq!(rev_calls.load(Ordering::SeqCst), 2);
 
-        // 2. Warning during find (marks incomplete + emits warning)
+        // 2. Warning during find is cached and replayed identically on hit.
         let mut warn_find = MockState::new(dir.path().to_path_buf());
         warn_find.warn_on_find = true;
         let rev_calls = Arc::new(AtomicUsize::new(0));
         let mut cache = SessionCache::default();
-        for _ in 0..2 {
-            let (outcome, out, warnings) = exec_mock(
-                &start,
-                "s1",
-                &warn_find,
-                &rev_calls,
-                Some(&mut cache),
-            )
-            .unwrap();
-            assert!(matches!(outcome, RunOutcome::Succeeded));
-            assert!(!warnings.is_empty());
-            let payload: serde_json::Value =
-                serde_json::from_slice(&out).unwrap();
-            assert_eq!(payload["status"], "partial");
-        }
-        assert_eq!(warn_find.find_calls.load(Ordering::SeqCst), 2);
-        assert_eq!(warn_find.read_calls.load(Ordering::SeqCst), 2);
+        let (_, out1, w1) =
+            exec_mock(&start, "s1", &warn_find, &rev_calls, Some(&mut cache))
+                .unwrap();
+        let (_, out2, w2) =
+            exec_mock(&start, "s1", &warn_find, &rev_calls, Some(&mut cache))
+                .unwrap();
+        assert!(!w1.is_empty());
+        assert_eq!(w1, w2);
+        assert_eq!(out1, out2);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&out2).unwrap()["status"],
+            "partial"
+        );
+        assert_eq!(warn_find.find_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(warn_find.read_calls.load(Ordering::SeqCst), 1);
 
-        // 3. Warning during read (marks incomplete + emits warning)
+        // 3. Warning during read is cached, replayed, and invalidated on edit.
         let mut warn_read = MockState::new(dir.path().to_path_buf());
         warn_read.warn_on_read = true;
         let rev_calls = Arc::new(AtomicUsize::new(0));
         let mut cache = SessionCache::default();
-        for _ in 0..2 {
-            let (outcome, out, warnings) = exec_mock(
-                &start,
-                "s1",
-                &warn_read,
-                &rev_calls,
-                Some(&mut cache),
-            )
-            .unwrap();
-            assert!(matches!(outcome, RunOutcome::Succeeded));
-            assert!(!warnings.is_empty());
-            let payload: serde_json::Value =
-                serde_json::from_slice(&out).unwrap();
-            assert_eq!(payload["status"], "partial");
-        }
-        assert_eq!(warn_read.find_calls.load(Ordering::SeqCst), 2);
+        let (_, out1, w1) =
+            exec_mock(&start, "s1", &warn_read, &rev_calls, Some(&mut cache))
+                .unwrap();
+        let (_, out2, w2) =
+            exec_mock(&start, "s1", &warn_read, &rev_calls, Some(&mut cache))
+                .unwrap();
+        assert!(!w1.is_empty());
+        assert_eq!(w1, w2);
+        assert_eq!(out1, out2);
+        assert_eq!(warn_read.read_calls.load(Ordering::SeqCst), 1);
+
+        // Editing the file invalidates the warning entry cleanly.
+        warn_read.warn_on_read = false;
+        std::fs::write(&path, "hello\nworld\nfixed\n").unwrap();
+        let (_, out3, w3) =
+            exec_mock(&start, "s1", &warn_read, &rev_calls, Some(&mut cache))
+                .unwrap();
+        assert!(w3.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&out3).unwrap()["status"],
+            "ok"
+        );
         assert_eq!(warn_read.read_calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]
-    fn enforces_lru_entry_limit_byte_budget_and_skips_oversized() {
+    fn enforces_lru_entry_limit_byte_budget_and_single_oversized_slot() {
         let dir = TestDir::new();
         for id in ["a", "b", "c"] {
             std::fs::write(dir.path().join(id), format!("message-{id}\n"))
@@ -1471,23 +3073,17 @@ mod tests {
             query_read::Request::Start(query_read::Options::default()),
         );
 
-        // Insert a, then b -> [a, b]
         exec_mock(&op_a, "a", &state, &rev_calls, Some(&mut cache)).unwrap();
         exec_mock(&op_b, "b", &state, &rev_calls, Some(&mut cache)).unwrap();
-        // Touch a -> [b, a] (hit)
         exec_mock(&op_a, "a", &state, &rev_calls, Some(&mut cache)).unwrap();
         assert_eq!(state.find_calls.load(Ordering::SeqCst), 2);
-        // Insert c -> evicts b -> [a, c]
         exec_mock(&op_c, "c", &state, &rev_calls, Some(&mut cache)).unwrap();
         assert_eq!(state.find_calls.load(Ordering::SeqCst), 3);
-        // a is still cached (hit)
         exec_mock(&op_a, "a", &state, &rev_calls, Some(&mut cache)).unwrap();
         assert_eq!(state.find_calls.load(Ordering::SeqCst), 3);
-        // b was evicted (miss)
         exec_mock(&op_b, "b", &state, &rev_calls, Some(&mut cache)).unwrap();
         assert_eq!(state.find_calls.load(Ordering::SeqCst), 4);
 
-        // Measure serialized size of one entry
         let single_bytes = cache.entries.back().unwrap().1.bytes;
         assert!(single_bytes > 0);
 
@@ -1513,7 +3109,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(budget_cache.entries.len(), 1);
-        // b is retained (hit)
         exec_mock(
             &op_b,
             "b",
@@ -1523,7 +3118,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(state_budget.find_calls.load(Ordering::SeqCst), 2);
-        // a was evicted by byte budget (miss)
         exec_mock(
             &op_a,
             "a",
@@ -1534,15 +3128,205 @@ mod tests {
         .unwrap();
         assert_eq!(state_budget.find_calls.load(Ordering::SeqCst), 3);
 
-        // 3. Oversized entry is never retained
+        // 3. Oversized entry retains a single active slot and evicts others.
         let state_over = MockState::new(dir.path().to_path_buf());
         let rev_over = Arc::new(AtomicUsize::new(0));
         let mut tiny_cache = SessionCache::new(32, single_bytes - 1);
         exec_mock(&op_a, "a", &state_over, &rev_over, Some(&mut tiny_cache))
             .unwrap();
-        assert!(tiny_cache.entries.is_empty());
+        assert_eq!(tiny_cache.entries.len(), 1);
+        // Repeated pagination hits the retained oversized slot.
         exec_mock(&op_a, "a", &state_over, &rev_over, Some(&mut tiny_cache))
             .unwrap();
+        assert_eq!(state_over.find_calls.load(Ordering::SeqCst), 1);
+        // Loading another oversized session replaces the single slot cleanly.
+        exec_mock(&op_b, "b", &state_over, &rev_over, Some(&mut tiny_cache))
+            .unwrap();
+        assert_eq!(tiny_cache.entries.len(), 1);
+        assert_eq!(tiny_cache.entries[0].0.1, "b");
         assert_eq!(state_over.find_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn head_cache_hits_and_invalidates_on_edit_and_creation() {
+        let dir = TestDir::new();
+        let path = dir.path().join("s1");
+        std::fs::write(&path, "one\ntwo\n").unwrap();
+
+        let state = MockState::new(dir.path().to_path_buf());
+        let rev_calls = Arc::new(AtomicUsize::new(0));
+        let mut cache = SessionCache::default();
+
+        // Hit on existing session
+        let op = head_op("s1");
+        let (_, out1, _) =
+            exec_mock(&op, "s1", &state, &rev_calls, Some(&mut cache)).unwrap();
+        let (_, out2, _) =
+            exec_mock(&op, "s1", &state, &rev_calls, Some(&mut cache)).unwrap();
+        assert_eq!(out1, out2);
+        assert_eq!(state.find_calls.load(Ordering::SeqCst), 1);
+
+        // Edit invalidates head cache immediately
+        std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
+        exec_mock(&op, "s1", &state, &rev_calls, Some(&mut cache)).unwrap();
+        assert_eq!(state.find_calls.load(Ordering::SeqCst), 2);
+
+        // Negative miss caches while tree is unchanged, invalidates on create
+        let missing_op = head_op("missing");
+        let (o1, _, _) = exec_mock(
+            &missing_op,
+            "missing",
+            &state,
+            &rev_calls,
+            Some(&mut cache),
+        )
+        .unwrap();
+        assert!(matches!(o1, RunOutcome::SessionNotFound));
+        assert_eq!(state.find_calls.load(Ordering::SeqCst), 3);
+
+        let (o2, _, _) = exec_mock(
+            &missing_op,
+            "missing",
+            &state,
+            &rev_calls,
+            Some(&mut cache),
+        )
+        .unwrap();
+        assert!(matches!(o2, RunOutcome::SessionNotFound));
+        assert_eq!(state.find_calls.load(Ordering::SeqCst), 3);
+
+        std::fs::write(dir.path().join("missing"), "appeared\n").unwrap();
+        let (o3, _, _) = exec_mock(
+            &missing_op,
+            "missing",
+            &state,
+            &rev_calls,
+            Some(&mut cache),
+        )
+        .unwrap();
+        assert!(matches!(o3, RunOutcome::Succeeded));
+        assert_eq!(state.find_calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn cli_disk_read_cache_hits_invalidates_and_falls_back_when_readonly() {
+        let dir = TestDir::new();
+        let cache_dir = TestDir::new();
+        let session_path = dir.path().join("s1");
+        std::fs::write(&session_path, "one\ntwo\nthree\nfour\n").unwrap();
+
+        let state = MockState::new(dir.path().to_path_buf());
+        let rev_calls = Arc::new(AtomicUsize::new(0));
+        let start = page_op(
+            "s1",
+            query_read::Request::Start(query_read::Options {
+                limit: 1,
+                order: query_read::Order::Asc,
+                ..query_read::Options::default()
+            }),
+        );
+
+        // Page 1 populates disk cache.
+        let (o1, out1, _) = exec_mock_with_disk(
+            &start,
+            "s1",
+            &state,
+            &rev_calls,
+            None,
+            Some(cache_dir.path()),
+        )
+        .unwrap();
+        assert!(matches!(o1, RunOutcome::Succeeded));
+        assert_eq!(state.read_calls.load(Ordering::SeqCst), 1);
+        let page1: serde_json::Value = serde_json::from_slice(&out1).unwrap();
+        let cursor1 = page1["data"]["next_cursor"].as_str().unwrap().to_owned();
+        let locator2 =
+            format!("{}:2", page1["data"]["revision"].as_str().unwrap());
+
+        // Page 2 hits disk cache without calling find/read/revision.
+        let cont1 = page_op("s1", query_read::Request::Continue(cursor1));
+        let (o2, out2, _) = exec_mock_with_disk(
+            &cont1,
+            "s1",
+            &state,
+            &rev_calls,
+            None,
+            Some(cache_dir.path()),
+        )
+        .unwrap();
+        assert!(matches!(o2, RunOutcome::Succeeded));
+        assert_eq!(state.find_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(state.read_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(rev_calls.load(Ordering::SeqCst), 1);
+
+        // Parity with direct execution.
+        let direct_state = MockState::new(dir.path().to_path_buf());
+        let direct_rev = Arc::new(AtomicUsize::new(0));
+        let (_, direct_out2, _) =
+            exec_mock(&cont1, "s1", &direct_state, &direct_rev, None).unwrap();
+        assert_eq!(out2, direct_out2);
+
+        // Context disk cache hit + parity.
+        let ctx_op = context_op("s1", &locator2, 1, 1);
+        let (_, ctx1, _) = exec_mock_with_disk(
+            &ctx_op,
+            "s1",
+            &state,
+            &rev_calls,
+            None,
+            Some(cache_dir.path()),
+        )
+        .unwrap();
+        assert_eq!(state.read_calls.load(Ordering::SeqCst), 2);
+        let (_, ctx2, _) = exec_mock_with_disk(
+            &ctx_op,
+            "s1",
+            &state,
+            &rev_calls,
+            None,
+            Some(cache_dir.path()),
+        )
+        .unwrap();
+        assert_eq!(state.read_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(ctx1, ctx2);
+
+        // Editing source file invalidates disk cache and rejects stale cursor.
+        std::fs::write(&session_path, "one\ntwo\nthree\nfour\nfive\n").unwrap();
+        let stale = exec_mock_with_disk(
+            &cont1,
+            "s1",
+            &state,
+            &rev_calls,
+            None,
+            Some(cache_dir.path()),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(stale.to_string(), t("READ_CURSOR_STALE", false, &[]));
+        assert_eq!(state.read_calls.load(Ordering::SeqCst), 3);
+
+        // Read-only cache directory degrades silently without error.
+        let ro_dir = TestDir::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                ro_dir.path(),
+                std::fs::Permissions::from_mode(0o500),
+            )
+            .unwrap();
+        }
+        let (ro_outcome, ro_out, ro_warn) = exec_mock_with_disk(
+            &start,
+            "s1",
+            &state,
+            &rev_calls,
+            None,
+            Some(ro_dir.path()),
+        )
+        .unwrap();
+        assert!(matches!(ro_outcome, RunOutcome::Succeeded));
+        assert!(ro_warn.is_empty());
+        assert!(!ro_out.is_empty());
     }
 }

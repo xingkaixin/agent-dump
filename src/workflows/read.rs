@@ -1,8 +1,18 @@
 use agent_dump_core::output::{i18n::t, render};
 use agent_dump_core::query::read::Page;
 use agent_dump_core::storage::source_io::path_text;
+use serde::Serialize;
 use serde_json::json;
 use std::io::Write;
+
+#[derive(Serialize)]
+struct ReadEnvelope<'a> {
+    schema_version: u8,
+    kind: &'static str,
+    status: &'static str,
+    data: &'a Page,
+    has_more: bool,
+}
 
 pub fn prompt(uri: &str, zh: bool) -> crate::Result<String> {
     if uri.len() > 4096 {
@@ -47,13 +57,13 @@ pub fn write_page(
     if json {
         serde_json::to_writer(
             &mut *out,
-            &json!({
-                "schema_version": 1,
-                "kind": "read",
-                "status": if incomplete { "partial" } else { "ok" },
-                "data": page,
-                "has_more": page.next_cursor.is_some()
-            }),
+            &ReadEnvelope {
+                schema_version: 1,
+                kind: "read",
+                status: if incomplete { "partial" } else { "ok" },
+                data: page,
+                has_more: page.next_cursor.is_some(),
+            },
         )?;
         writeln!(out)?;
     } else {
