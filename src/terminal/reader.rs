@@ -26,6 +26,7 @@ use ratatui::{
 };
 use serde_json::Value;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::time::Duration;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -33,7 +34,15 @@ const MAX_COLLAPSED_TOOLS: usize = 6;
 // Long enough to swallow key repeat while scrolling the list, short enough
 // that a single keypress still feels immediate.
 const SETTLE: Duration = Duration::from_millis(120);
+const LAZY_TEXT_THRESHOLD: usize = 16 * 1024;
+const BLOCK_TARGET_BYTES: usize = 16 * 1024;
+const BLOCK_MAX_ROWS: usize = 200;
+const MAX_CACHED_BLOCKS: usize = 8;
+const MAX_CACHED_TOOL_JSON_BYTES: usize = 4 * 1024 * 1024;
+const JSON_STRING_FAST_THRESHOLD: usize = 32 * 1024;
+const MAX_PATCH_SCAN_BYTES: usize = 64 * 1024;
 
+#[derive(Clone)]
 pub struct Entry {
     pub title: String,
     pub provider: String,
@@ -143,9 +152,12 @@ struct View {
 #[derive(Default)]
 struct Body {
     chunks: Vec<Chunk>,
-    rows: Vec<Option<Vec<Row>>>,
+    rows: Vec<Option<ChunkRows>>,
     notice: String,
     provider: String,
+    source_ptr: usize,
+    source_id: String,
+    source_error: Option<String>,
     width: usize,
     top: (usize, usize),
     active: Option<(usize, usize)>,
@@ -153,6 +165,65 @@ struct Body {
     total: usize,
     built: bool,
     zh: bool,
+}
+
+enum ChunkRows {
+    Eager(Vec<Row>),
+    Lazy(Box<LazyChunk>),
+}
+
+struct TextBlock {
+    byte_start: usize,
+    byte_end: usize,
+    row_start: usize,
+    row_count: usize,
+    ascii_single_line: bool,
+}
+
+struct CachedBlock {
+    block_index: usize,
+    rows: Vec<String>,
+}
+
+struct LazyText {
+    effective_end: usize,
+    indexed_byte: usize,
+    indexed_rows: usize,
+    done: bool,
+    blocks: Vec<TextBlock>,
+    cache: Vec<CachedBlock>,
+}
+
+enum LazySegment {
+    Fixed(Vec<Row>),
+    MessagePart {
+        msg_index: usize,
+        part_index: usize,
+        text: LazyText,
+    },
+    OwnedText {
+        source: String,
+        text: LazyText,
+    },
+    ToolJson {
+        msg_index: usize,
+        part_index: usize,
+        formatted: Option<String>,
+        text: Option<LazyText>,
+        known_rows: Option<usize>,
+    },
+    FoldedMessage {
+        msg_index: usize,
+        built: Option<Vec<Self>>,
+        known_rows: Option<usize>,
+    },
+}
+
+struct LazyChunk {
+    segments: Vec<LazySegment>,
+    tool_json_lru: Vec<(usize, Option<usize>)>,
+    tool_json_bytes: usize,
+    last_locate: Option<(Vec<String>, Option<usize>)>,
 }
 
 #[derive(Default)]
@@ -173,8 +244,9 @@ struct State {
 pub struct Reader {
     terminal: ratatui::DefaultTerminal,
     _restore: tui::Restore,
-    entries: Vec<Entry>,
+    entries: Vec<Arc<Entry>>,
     slots: Vec<Slot>,
+    provider_width: usize,
     list_offset: usize,
     query: Query,
     finder: Option<TextQuery>,
@@ -190,17 +262,20 @@ pub struct Reader {
 
 impl Reader {
     pub fn new(
-        entries: Vec<Entry>,
+        entries: Vec<Arc<Entry>>,
         query: &Query,
         window: WindowScope,
         scope: String,
         zh: bool,
     ) -> crate::Result<Self> {
         let restore = tui::Restore;
+        let slots = slots(&entries);
+        let provider_width = max_provider_width(&entries);
         Ok(Self {
             terminal: tui::init()?,
             _restore: restore,
-            slots: slots(&entries),
+            slots,
+            provider_width,
             entries,
             list_offset: 0,
             state: State::with_query(query, 0),
@@ -216,13 +291,13 @@ impl Reader {
         })
     }
 
-    pub fn set_results(&mut self, entries: Vec<Entry>, query: &Query) {
+    pub fn set_results(&mut self, entries: Vec<Arc<Entry>>, query: &Query) {
         self.set_results_preserving(entries, query, None);
     }
 
     pub fn set_results_preserving(
         &mut self,
-        entries: Vec<Entry>,
+        entries: Vec<Arc<Entry>>,
         query: &Query,
         preserve_uri: Option<&str>,
     ) {
@@ -249,6 +324,7 @@ impl Reader {
             .map(|(row, _)| row)
             .collect();
         self.slots = slots(&entries);
+        self.provider_width = max_provider_width(&entries);
         self.entries = entries;
         self.list_offset = 0;
         self.finder = finder(query);
@@ -325,6 +401,7 @@ impl Reader {
             terminal,
             entries,
             slots,
+            provider_width,
             list_offset,
             query,
             finder,
@@ -339,6 +416,7 @@ impl Reader {
         let screen = Screen {
             entries,
             slots,
+            provider_width: *provider_width,
             list_offset: *list_offset,
             query,
             finder: finder.as_ref(),
@@ -454,12 +532,25 @@ impl Reader {
         data: Option<&SessionData>,
         error: Option<&str>,
     ) -> crate::Result<Action> {
-        let previous_hit = self.state.hit;
-        self.state.search(data);
-        self.state.hit =
-            previous_hit.min(self.state.hits.len().saturating_sub(1));
-        let fresh = !self.state.body.built;
-        self.reload(data, error, fresh && !self.state.hits.is_empty())?;
+        let provider = self
+            .selected_uri()
+            .and_then(|uri| uri.split_once("://"))
+            .map_or("", |(scheme, _)| scheme);
+        if self.state.body.built
+            && self
+                .state
+                .body
+                .matches_source(data, error, provider, self.zh)
+        {
+            self.measure()?;
+        } else {
+            let previous_hit = self.state.hit;
+            self.state.search(data);
+            self.state.hit =
+                previous_hit.min(self.state.hits.len().saturating_sub(1));
+            let fresh = !self.state.body.built;
+            self.reload(data, error, fresh && !self.state.hits.is_empty())?;
+        }
         loop {
             self.render(data)?;
             let size = self.terminal.size()?;
@@ -674,7 +765,12 @@ impl Reader {
                     (self.state.hit + 1) % count
                 };
                 self.state.body_focus = true;
-                self.reload(data, error, true)?;
+                if self.state.context.is_some() {
+                    self.reload(data, error, true)?;
+                } else {
+                    self.measure()?;
+                    self.state.jump(data, self.page);
+                }
             }
             KeyCode::Up | KeyCode::Char('k') if self.state.body_focus => {
                 self.state.body.up(data, 1);
@@ -762,7 +858,16 @@ fn finder(query: &Query) -> Option<TextQuery> {
         .filter(|finder| !finder.literals.is_empty())
 }
 
-fn slots(entries: &[Entry]) -> Vec<Slot> {
+fn max_provider_width(entries: &[Arc<Entry>]) -> usize {
+    entries
+        .iter()
+        .map(|entry| entry.provider.width())
+        .max()
+        .unwrap_or(0)
+        .min(16)
+}
+
+fn slots(entries: &[Arc<Entry>]) -> Vec<Slot> {
     let mut line = 0;
     let mut previous: Option<&str> = None;
     entries
@@ -839,6 +944,8 @@ impl State {
         let range =
             data.and_then(|data| self.context_range(data.messages.len()));
         let body = &mut self.body;
+        let same_source =
+            body.built && body.matches_source(data, error, &body.provider, zh);
         let anchor = body
             .chunks
             .get(body.top.0)
@@ -847,20 +954,34 @@ impl State {
             .focused
             .and_then(|i| body.chunks.get(i))
             .map(|c| c.first);
-        body.chunks.clear();
+        let previous_active = body.active.and_then(|(chunk_idx, row)| {
+            body.chunks.get(chunk_idx).map(|c| (c.first, row))
+        });
+        let old_chunks = if same_source {
+            std::mem::take(&mut body.chunks)
+        } else {
+            body.chunks.clear();
+            Vec::new()
+        };
+        let mut old_rows = if same_source {
+            std::mem::take(&mut body.rows)
+        } else {
+            Vec::new()
+        };
         body.notice.clear();
         body.active = None;
         body.built = true;
         body.zh = zh;
         body.total = data.map_or(0, |data| data.messages.len());
+        body.record_source(data, error);
         if let Some(error) = error {
             error.clone_into(&mut body.notice);
         } else if let Some(data) = data {
             for index in range.unwrap_or(0..data.messages.len()) {
                 let detailed =
                     self.expanded || self.hits.binary_search(&index).is_ok();
-                let folded = !detailed
-                    && message_texts(&data.messages[index]).is_empty();
+                let folded =
+                    !detailed && !has_message_text(&data.messages[index]);
                 match body.chunks.last_mut() {
                     Some(last)
                         if folded && last.folded && last.last + 1 == index =>
@@ -883,7 +1004,41 @@ impl State {
         }
         body.focused =
             focused_message.and_then(|message| body.chunk_of(message));
-        body.rows = vec![None; body.chunks.len()];
+        body.rows = Vec::with_capacity(body.chunks.len());
+        if same_source && let Some(data) = data {
+            let mut old_i = 0usize;
+            for &chunk in &body.chunks {
+                while old_i < old_chunks.len()
+                    && old_chunks[old_i].first < chunk.first
+                {
+                    old_i += 1;
+                }
+                let reusable = old_chunks.get(old_i).is_some_and(|old| {
+                    old.first == chunk.first
+                        && old.last == chunk.last
+                        && old.folded == chunk.folded
+                        && (old.detailed == chunk.detailed
+                            || (!chunk.folded
+                                && !message_has_tools(
+                                    &data.messages[chunk.first],
+                                )))
+                });
+                if reusable {
+                    body.rows.push(old_rows[old_i].take());
+                } else {
+                    body.rows.push(None);
+                }
+            }
+            if let Some((active_first, active_row)) = previous_active
+                && let Some(new_idx) = body.chunk_of(active_first)
+                && body.chunks[new_idx].first == active_first
+                && body.rows[new_idx].is_some()
+            {
+                body.active = Some((new_idx, active_row));
+            }
+        } else {
+            body.rows.resize_with(body.chunks.len(), || None);
+        }
         body.top = anchor
             .and_then(|(first, row)| {
                 let chunk = body.chunk_of(first)?;
@@ -1083,7 +1238,71 @@ fn message_copy_text(message: &Message) -> String {
     tools(std::slice::from_ref(message))
 }
 
+fn message_has_tools(message: &Message) -> bool {
+    message
+        .parts
+        .iter()
+        .any(|part| matches!(part, Part::Tool(_)))
+}
+
+fn has_message_text(message: &Message) -> bool {
+    if message
+        .parts
+        .iter()
+        .filter_map(Part::content)
+        .any(|s| s.chars().any(|c| !c.is_whitespace()))
+    {
+        return true;
+    }
+    let Some(content) = message.extra.get("content") else {
+        return false;
+    };
+    match content {
+        Value::String(text) => text.chars().any(|c| !c.is_whitespace()),
+        Value::Array(items) => items.iter().any(|item| {
+            if let Some(text) = item.as_str() {
+                text.chars().any(|c| !c.is_whitespace())
+            } else {
+                let value = &item["text"];
+                agent_dump_core::compat::value::truthy(value)
+                    && agent_dump_core::compat::value::string(value)
+                        .chars()
+                        .any(|c| !c.is_whitespace())
+            }
+        }),
+        _ => false,
+    }
+}
+
 impl Body {
+    fn record_source(
+        &mut self,
+        data: Option<&SessionData>,
+        error: Option<&str>,
+    ) {
+        self.source_ptr = data.map_or(0, |d| std::ptr::from_ref(d) as usize);
+        self.source_id = data.map_or_else(String::new, |d| d.id.clone());
+        self.source_error = error.map(str::to_owned);
+    }
+
+    fn matches_source(
+        &self,
+        data: Option<&SessionData>,
+        error: Option<&str>,
+        provider: &str,
+        zh: bool,
+    ) -> bool {
+        let ptr = data.map_or(0, |d| std::ptr::from_ref(d) as usize);
+        let id = data.map_or("", |d| d.id.as_str());
+        let total = data.map_or(0, |d| d.messages.len());
+        self.source_ptr == ptr
+            && self.source_id == id
+            && self.total == total
+            && self.source_error.as_deref() == error
+            && self.provider == provider
+            && self.zh == zh
+    }
+
     fn set_width(&mut self, width: usize) {
         if width != self.width {
             self.width = width;
@@ -1099,11 +1318,102 @@ impl Body {
             .then_some(index)
     }
 
+    fn ensure_chunk(&mut self, data: &SessionData, chunk: usize) {
+        if self.rows[chunk].is_none() {
+            let (span, width, zh) = (self.chunks[chunk], self.width, self.zh);
+            let provider = self.provider.as_str();
+            self.rows[chunk] =
+                Some(build_chunk_rows(provider, data, span, width, zh));
+        }
+    }
+
+    #[cfg(test)]
     fn rows_of(&mut self, data: &SessionData, chunk: usize) -> &[Row] {
-        let (span, width, zh) = (self.chunks[chunk], self.width, self.zh);
+        self.ensure_chunk(data, chunk);
+        if matches!(self.rows[chunk], Some(ChunkRows::Lazy(_))) {
+            let width = self.width;
+            let zh = self.zh;
+            let provider = self.provider.as_str();
+            let materialized = match self.rows[chunk].as_mut().unwrap() {
+                ChunkRows::Lazy(lazy) => {
+                    lazy.materialize_all(provider, data, width, zh)
+                }
+                ChunkRows::Eager(_) => unreachable!(),
+            };
+            self.rows[chunk] = Some(ChunkRows::Eager(materialized));
+        }
+        match self.rows[chunk].as_ref().unwrap() {
+            ChunkRows::Eager(rows) => rows.as_slice(),
+            ChunkRows::Lazy(_) => unreachable!(),
+        }
+    }
+
+    fn row_at(
+        &mut self,
+        data: &SessionData,
+        chunk: usize,
+        row: usize,
+    ) -> Option<Row> {
+        self.ensure_chunk(data, chunk);
+        let width = self.width;
+        let zh = self.zh;
         let provider = self.provider.as_str();
-        self.rows[chunk]
-            .get_or_insert_with(|| chunk_rows(provider, data, span, width, zh))
+        match self.rows[chunk].as_mut().unwrap() {
+            ChunkRows::Eager(rows) => rows.get(row).cloned(),
+            ChunkRows::Lazy(lazy) => {
+                lazy.row_at(provider, data, width, zh, row)
+            }
+        }
+    }
+
+    fn has_row(
+        &mut self,
+        data: &SessionData,
+        chunk: usize,
+        row: usize,
+    ) -> bool {
+        self.ensure_chunk(data, chunk);
+        let width = self.width;
+        let zh = self.zh;
+        let provider = self.provider.as_str();
+        match self.rows[chunk].as_mut().unwrap() {
+            ChunkRows::Eager(rows) => row < rows.len(),
+            ChunkRows::Lazy(lazy) => {
+                lazy.has_row(provider, data, width, zh, row)
+            }
+        }
+    }
+
+    fn chunk_len(&mut self, data: &SessionData, chunk: usize) -> usize {
+        self.ensure_chunk(data, chunk);
+        let width = self.width;
+        let zh = self.zh;
+        let provider = self.provider.as_str();
+        match self.rows[chunk].as_mut().unwrap() {
+            ChunkRows::Eager(rows) => rows.len(),
+            ChunkRows::Lazy(lazy) => lazy.total_rows(provider, data, width, zh),
+        }
+    }
+
+    fn locate_in_chunk(
+        &mut self,
+        data: &SessionData,
+        chunk: usize,
+        finder: &TextQuery,
+    ) -> Option<usize> {
+        self.ensure_chunk(data, chunk);
+        let width = self.width;
+        let zh = self.zh;
+        let provider = self.provider.as_str();
+        match self.rows[chunk].as_mut().unwrap() {
+            ChunkRows::Eager(rows) => rows.iter().position(|row| {
+                row.kind == Kind::Text
+                    && finder.first_literal_span(&row.text).is_some()
+            }),
+            ChunkRows::Lazy(lazy) => {
+                lazy.find_first_match(provider, data, width, zh, finder)
+            }
+        }
     }
 
     fn focused_chunk_index(&mut self, data: &SessionData) -> Option<usize> {
@@ -1120,8 +1430,7 @@ impl Body {
             && self.width > 0
             && chunk + 1 < self.chunks.len()
             && self
-                .rows_of(data, chunk)
-                .get(row)
+                .row_at(data, chunk, row)
                 .is_some_and(|item| item.kind == Kind::Blank)
         {
             return Some(chunk + 1);
@@ -1141,7 +1450,7 @@ impl Body {
         let span = self.chunks[index];
         let has_tools = data.messages[span.first..=span.last]
             .iter()
-            .any(|m| m.parts.iter().any(|p| matches!(p, Part::Tool(_))));
+            .any(message_has_tools);
         if !has_tools {
             return false;
         }
@@ -1162,7 +1471,7 @@ impl Body {
             if chunk >= self.chunks.len() {
                 break;
             }
-            if row + 1 < self.rows_of(data, chunk).len() {
+            if self.has_row(data, chunk, row + 1) {
                 row += 1;
             } else if chunk + 1 < self.chunks.len() {
                 chunk += 1;
@@ -1183,7 +1492,7 @@ impl Body {
                 row -= 1;
             } else if chunk > 0 {
                 chunk -= 1;
-                row = self.rows_of(data, chunk).len().saturating_sub(1);
+                row = self.chunk_len(data, chunk).saturating_sub(1);
             } else {
                 break;
             }
@@ -1202,7 +1511,7 @@ impl Body {
         let Some(last) = self.chunks.len().checked_sub(1) else {
             return;
         };
-        let row = self.rows_of(found, last).len().saturating_sub(1);
+        let row = self.chunk_len(found, last).saturating_sub(1);
         self.top = (last, row);
         self.up(data, page.saturating_sub(1));
     }
@@ -1218,12 +1527,7 @@ impl Body {
             return;
         };
         let row = finder
-            .and_then(|finder| {
-                self.rows_of(data, chunk).iter().position(|row| {
-                    row.kind == Kind::Text
-                        && finder.first_literal_span(&row.text).is_some()
-                })
-            })
+            .and_then(|finder| self.locate_in_chunk(data, chunk, finder))
             .unwrap_or(0);
         self.top = (chunk, row);
         self.active = Some((chunk, row));
@@ -1253,10 +1557,11 @@ impl Body {
             return view;
         };
         let (mut chunk, mut row) = self.top;
-        if let Some(rows) =
-            (chunk < self.chunks.len()).then(|| self.rows_of(data, chunk).len())
+        if chunk < self.chunks.len()
+            && row > 0
+            && !self.has_row(data, chunk, row)
         {
-            row = row.min(rows.saturating_sub(1));
+            row = self.chunk_len(data, chunk).saturating_sub(1);
             self.top = (chunk, row);
         }
         view.first = self.chunks.get(chunk).map_or(0, |chunk| chunk.first);
@@ -1275,18 +1580,18 @@ impl Body {
             } else {
                 ""
             };
-            for (index, item) in
-                self.rows_of(data, chunk).iter().enumerate().skip(row)
-            {
-                if view.rows.len() == height {
+            let mut index = row;
+            while view.rows.len() < height {
+                let Some(item) = self.row_at(data, chunk, index) else {
                     break;
-                }
+                };
                 view.rows.push(ViewRow {
                     marker: if index == 0 { marker } else { "" },
-                    row: item.clone(),
                     active: active == Some((chunk, index)),
                     focused: focused == Some(chunk) && item.kind != Kind::Blank,
+                    row: item,
                 });
+                index += 1;
             }
             view.last = span.last;
             chunk += 1;
@@ -1316,6 +1621,1288 @@ fn role_header(message: &Message, zh: bool) -> (Kind, String) {
         }
         role => (Kind::Role, render::safe_line(role)),
     }
+}
+
+const fn unsafe_body_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0}'..='\u{8}'
+            | '\u{b}'..='\u{1f}'
+            | '\u{7f}'..='\u{9f}'
+            | '\u{61c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+    )
+}
+
+const fn is_printable_ascii(b: u8) -> bool {
+    b >= 0x20 && b <= 0x7e
+}
+
+const fn floor_char_boundary(s: &str, max: usize) -> usize {
+    if max >= s.len() {
+        return s.len();
+    }
+    let mut i = max;
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn wrap_block_slice(slice: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    for line in slice.split('\n') {
+        let mut current = String::new();
+        let mut used = 0;
+        for c in line.chars() {
+            if unsafe_body_char(c) {
+                continue;
+            }
+            let size = c.width().unwrap_or(0);
+            if used + size > width && !current.is_empty() {
+                lines.push(std::mem::take(&mut current));
+                used = 0;
+            }
+            current.push(c);
+            used += size;
+        }
+        lines.push(current);
+    }
+    lines
+}
+
+impl LazyText {
+    fn new(raw: &str) -> Self {
+        let mut trimmed_end = raw.len();
+        while let Some(ch) = raw[..trimmed_end].chars().next_back() {
+            if unsafe_body_char(ch) {
+                trimmed_end -= ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        Self {
+            effective_end: trimmed_end,
+            indexed_byte: 0,
+            indexed_rows: 0,
+            done: trimmed_end == 0,
+            blocks: Vec::new(),
+            cache: Vec::new(),
+        }
+    }
+
+    fn index_next_block(&mut self, raw: &str, width: usize) -> bool {
+        if self.done {
+            return false;
+        }
+        let width = width.max(1);
+        let bytes = raw.as_bytes();
+        let block_start = self.indexed_byte;
+        let max_ascii_span = (BLOCK_MAX_ROWS * width).max(BLOCK_TARGET_BYTES);
+        let ascii_limit = block_start
+            .saturating_add(max_ascii_span)
+            .min(self.effective_end);
+        let mut non_ascii = block_start;
+        while non_ascii < ascii_limit && is_printable_ascii(bytes[non_ascii]) {
+            non_ascii += 1;
+        }
+        if non_ascii > block_start {
+            let at_line_end =
+                non_ascii == self.effective_end || bytes[non_ascii] == b'\n';
+            if at_line_end && non_ascii - block_start > width {
+                let rows = (non_ascii - block_start).div_ceil(width);
+                self.blocks.push(TextBlock {
+                    byte_start: block_start,
+                    byte_end: non_ascii,
+                    row_start: self.indexed_rows,
+                    row_count: rows,
+                    ascii_single_line: true,
+                });
+                self.indexed_rows += rows;
+                self.indexed_byte = if non_ascii < self.effective_end {
+                    non_ascii + 1
+                } else {
+                    self.effective_end
+                };
+                if self.indexed_byte >= self.effective_end {
+                    self.done = true;
+                }
+                return true;
+            }
+            if !at_line_end && non_ascii - block_start >= width {
+                let mut rows = (non_ascii - block_start) / width;
+                let mut end = block_start + rows * width;
+                // Keep split boundary strictly before a width-1 printable ASCII
+                // byte so zero-width combining marks or control bytes stay attached
+                // to the preceding wrapped row.
+                if end == non_ascii
+                    && end < self.effective_end
+                    && !is_printable_ascii(bytes[end])
+                {
+                    rows = rows.saturating_sub(1);
+                    end = block_start + rows * width;
+                }
+                if rows > 0 {
+                    self.blocks.push(TextBlock {
+                        byte_start: block_start,
+                        byte_end: end,
+                        row_start: self.indexed_rows,
+                        row_count: rows,
+                        ascii_single_line: true,
+                    });
+                    self.indexed_rows += rows;
+                    self.indexed_byte = end;
+                    return true;
+                }
+            }
+        }
+
+        let mut pos = block_start;
+        let mut block_end = block_start;
+        let mut block_rows = 0usize;
+        while pos < self.effective_end {
+            let line_start = pos;
+            let nl = bytes[line_start..self.effective_end]
+                .iter()
+                .position(|&b| b == b'\n');
+            let (line_end, next_pos) = match nl {
+                Some(rel) => (line_start + rel, line_start + rel + 1),
+                None => (self.effective_end, self.effective_end),
+            };
+            let pure_ascii = bytes[line_start..line_end]
+                .iter()
+                .all(|&b| is_printable_ascii(b));
+            if pure_ascii {
+                let line_rows = if line_start == line_end {
+                    1
+                } else {
+                    (line_end - line_start).div_ceil(width)
+                };
+                if block_rows > 0 && block_rows + line_rows > BLOCK_MAX_ROWS {
+                    break;
+                }
+                block_rows += line_rows;
+                block_end = line_end;
+                pos = next_pos;
+                if block_rows >= BLOCK_MAX_ROWS
+                    || pos - block_start >= BLOCK_TARGET_BYTES
+                {
+                    break;
+                }
+                continue;
+            }
+            if block_rows > 0 && line_end - line_start > BLOCK_TARGET_BYTES {
+                break;
+            }
+            let mut used = 0usize;
+            let mut has_chars = false;
+            let mut rows_in_line = 0usize;
+            for (idx, c) in raw[line_start..line_end].char_indices() {
+                if unsafe_body_char(c) {
+                    continue;
+                }
+                let size = c.width().unwrap_or(0);
+                if used + size > width && has_chars {
+                    rows_in_line += 1;
+                    used = 0;
+                    if block_rows == 0 && rows_in_line == BLOCK_MAX_ROWS {
+                        let split_at = line_start + idx;
+                        self.blocks.push(TextBlock {
+                            byte_start: line_start,
+                            byte_end: split_at,
+                            row_start: self.indexed_rows,
+                            row_count: rows_in_line,
+                            ascii_single_line: false,
+                        });
+                        self.indexed_rows += rows_in_line;
+                        self.indexed_byte = split_at;
+                        return true;
+                    }
+                }
+                used += size;
+                has_chars = true;
+            }
+            rows_in_line += 1;
+            block_rows += rows_in_line;
+            block_end = line_end;
+            pos = next_pos;
+            if block_rows >= BLOCK_MAX_ROWS
+                || pos - block_start >= BLOCK_TARGET_BYTES
+            {
+                break;
+            }
+        }
+        self.blocks.push(TextBlock {
+            byte_start: block_start,
+            byte_end: block_end,
+            row_start: self.indexed_rows,
+            row_count: block_rows,
+            ascii_single_line: false,
+        });
+        self.indexed_rows += block_rows;
+        self.indexed_byte = pos;
+        if self.indexed_byte >= self.effective_end {
+            self.done = true;
+        }
+        true
+    }
+
+    fn ensure_row(&mut self, raw: &str, width: usize, row_idx: usize) -> bool {
+        while !self.done && self.indexed_rows <= row_idx {
+            self.index_next_block(raw, width);
+        }
+        row_idx < self.indexed_rows
+    }
+
+    fn total_rows(&mut self, raw: &str, width: usize) -> usize {
+        while !self.done {
+            self.index_next_block(raw, width);
+        }
+        self.indexed_rows
+    }
+
+    fn block_rows<'a>(
+        &'a mut self,
+        raw: &str,
+        width: usize,
+        bi: usize,
+    ) -> &'a [String] {
+        if let Some(pos) =
+            self.cache.iter().position(|entry| entry.block_index == bi)
+        {
+            return &self.cache[pos].rows;
+        }
+        let block = &self.blocks[bi];
+        let rows =
+            wrap_block_slice(&raw[block.byte_start..block.byte_end], width);
+        if self.cache.len() >= MAX_CACHED_BLOCKS {
+            self.cache.remove(0);
+        }
+        self.cache.push(CachedBlock {
+            block_index: bi,
+            rows,
+        });
+        &self.cache.last().unwrap().rows
+    }
+
+    fn row_text(
+        &mut self,
+        raw: &str,
+        width: usize,
+        row_idx: usize,
+    ) -> Option<String> {
+        if !self.ensure_row(raw, width, row_idx) {
+            return None;
+        }
+        let width = width.max(1);
+        let bi = self
+            .blocks
+            .partition_point(|b| b.row_start + b.row_count <= row_idx);
+        let block = &self.blocks[bi];
+        let local = row_idx - block.row_start;
+        if block.ascii_single_line {
+            let start = block.byte_start + local * width;
+            let end = (start + width).min(block.byte_end);
+            return Some(raw[start..end].to_owned());
+        }
+        Some(self.block_rows(raw, width, bi)[local].clone())
+    }
+
+    fn find_first_match(
+        &mut self,
+        raw: &str,
+        width: usize,
+        finder: &TextQuery,
+    ) -> Option<usize> {
+        if self.effective_end == 0 {
+            return None;
+        }
+        let width = width.max(1);
+        let mut search_from = 0usize;
+        while search_from < self.effective_end {
+            let Some(span) = finder
+                .first_literal_span(&raw[search_from..self.effective_end])
+            else {
+                break;
+            };
+            let match_byte = search_from + span.start;
+            let match_end = search_from + span.end;
+            while !self.done && self.indexed_byte <= match_byte {
+                self.index_next_block(raw, width);
+            }
+            let bi = self
+                .blocks
+                .partition_point(|b| b.byte_end <= match_byte)
+                .min(self.blocks.len().saturating_sub(1));
+            if bi < self.blocks.len() {
+                let (row_start, row_count, byte_start, byte_end, ascii) = {
+                    let b = &self.blocks[bi];
+                    (
+                        b.row_start,
+                        b.row_count,
+                        b.byte_start,
+                        b.byte_end,
+                        b.ascii_single_line,
+                    )
+                };
+                if ascii {
+                    let start_local =
+                        match_byte.saturating_sub(byte_start) / width;
+                    let end_local =
+                        match_end.saturating_sub(1).saturating_sub(byte_start)
+                            / width;
+                    for local in start_local..=end_local.min(row_count - 1) {
+                        let s = byte_start + local * width;
+                        let e = (s + width).min(byte_end);
+                        if finder.first_literal_span(&raw[s..e]).is_some() {
+                            return Some(row_start + local);
+                        }
+                    }
+                } else {
+                    let rows = self.block_rows(raw, width, bi);
+                    if let Some(local) = rows.iter().position(|line| {
+                        finder.first_literal_span(line).is_some()
+                    }) {
+                        return Some(row_start + local);
+                    }
+                }
+            }
+            let next = match_byte
+                + raw[match_byte..].chars().next().map_or(1, char::len_utf8);
+            search_from = next.max(match_end);
+        }
+        // Fallback only if unsafe characters split a literal across bytes.
+        let has_unsafe =
+            raw[..self.effective_end].chars().any(unsafe_body_char);
+        if !has_unsafe {
+            return None;
+        }
+        let mut bi = 0usize;
+        loop {
+            while !self.done && self.blocks.len() <= bi {
+                self.index_next_block(raw, width);
+            }
+            if bi >= self.blocks.len() {
+                return None;
+            }
+            if !self.blocks[bi].ascii_single_line {
+                let row_start = self.blocks[bi].row_start;
+                let rows = self.block_rows(raw, width, bi);
+                if let Some(local) = rows
+                    .iter()
+                    .position(|line| finder.first_literal_span(line).is_some())
+                {
+                    return Some(row_start + local);
+                }
+            }
+            bi += 1;
+        }
+    }
+}
+
+fn part_trimmed_str(
+    data: &SessionData,
+    msg_index: usize,
+    part_index: usize,
+) -> &str {
+    data.messages[msg_index].parts[part_index]
+        .content()
+        .map_or("", str::trim)
+}
+
+fn make_detailed_tool_segments(
+    provider: &str,
+    msg_index: usize,
+    message: &Message,
+    width: usize,
+) -> Vec<LazySegment> {
+    let mut segments = Vec::new();
+    for (part_index, part) in message.parts.iter().enumerate() {
+        if let Part::Tool(tool) = part {
+            let status = tool_status(provider, tool);
+            let name = render::safe_line(&tool.tool);
+            let target = tool_target(tool);
+            let header = if target.is_empty() {
+                format!("▾ {} {name}", status.icon())
+            } else {
+                format!("▾ {} {name} {target}", status.icon())
+            };
+            let header = if width > 0 {
+                fit(&header, width)
+            } else {
+                header
+            };
+            segments.push(LazySegment::Fixed(vec![Row::new(
+                String::new(),
+                if status == ToolStatus::Error {
+                    Kind::ToolError
+                } else {
+                    Kind::Tool
+                },
+                header,
+            )]));
+            segments.push(LazySegment::ToolJson {
+                msg_index,
+                part_index,
+                formatted: None,
+                text: None,
+                known_rows: None,
+            });
+        }
+    }
+    segments
+}
+
+impl LazyChunk {
+    const fn new(segments: Vec<LazySegment>) -> Self {
+        Self {
+            segments,
+            tool_json_lru: Vec::new(),
+            tool_json_bytes: 0,
+            last_locate: None,
+        }
+    }
+
+    fn ensure_tool_json_in(
+        data: &SessionData,
+        lru: &mut Vec<(usize, Option<usize>)>,
+        bytes_used: &mut usize,
+        key: (usize, Option<usize>),
+        seg: &mut LazySegment,
+    ) {
+        let LazySegment::ToolJson {
+            msg_index,
+            part_index,
+            formatted,
+            text,
+            ..
+        } = seg
+        else {
+            return;
+        };
+        if formatted.is_none() {
+            let rendered = match &data.messages[*msg_index].parts[*part_index] {
+                Part::Tool(tool) => serde_json::to_string_pretty(&tool.state)
+                    .unwrap_or_default(),
+                _ => String::new(),
+            };
+            *bytes_used += rendered.len();
+            *text = Some(LazyText::new(&rendered));
+            *formatted = Some(rendered);
+            lru.push(key);
+        }
+    }
+
+    fn evict_tool_json_if_needed(&mut self, keep: (usize, Option<usize>)) {
+        while self.tool_json_bytes > MAX_CACHED_TOOL_JSON_BYTES
+            && self.tool_json_lru.len() > 1
+        {
+            let Some(pos) = self.tool_json_lru.iter().position(|&k| k != keep)
+            else {
+                break;
+            };
+            let victim = self.tool_json_lru.remove(pos);
+            let seg_opt = match victim {
+                (si, None) => self.segments.get_mut(si),
+                (si, Some(sub)) => match self.segments.get_mut(si) {
+                    Some(LazySegment::FoldedMessage {
+                        built: Some(inner),
+                        ..
+                    }) => inner.get_mut(sub),
+                    _ => None,
+                },
+            };
+            if let Some(LazySegment::ToolJson {
+                formatted,
+                text,
+                known_rows,
+                ..
+            }) = seg_opt
+            {
+                if let Some(raw) = formatted.take() {
+                    self.tool_json_bytes =
+                        self.tool_json_bytes.saturating_sub(raw.len());
+                }
+                if let Some(lazy) = text.take()
+                    && lazy.done
+                {
+                    *known_rows = Some(lazy.indexed_rows);
+                }
+            }
+        }
+    }
+
+    fn ensure_folded_built(
+        provider: &str,
+        data: &SessionData,
+        width: usize,
+        zh: bool,
+        seg: &mut LazySegment,
+    ) {
+        if let LazySegment::FoldedMessage {
+            msg_index, built, ..
+        } = seg
+            && built.is_none()
+        {
+            let message = &data.messages[*msg_index];
+            let (kind, label) = role_header(message, zh);
+            let mut inner = vec![LazySegment::Fixed(vec![Row::new(
+                format!("#{}", *msg_index + 1),
+                kind,
+                label,
+            )])];
+            inner.extend(make_detailed_tool_segments(
+                provider, *msg_index, message, width,
+            ));
+            *built = Some(inner);
+        }
+    }
+
+    fn row_at(
+        &mut self,
+        provider: &str,
+        data: &SessionData,
+        width: usize,
+        zh: bool,
+        target: usize,
+    ) -> Option<Row> {
+        let mut remaining = target;
+        let seg_count = self.segments.len();
+        for si in 0..seg_count {
+            match &mut self.segments[si] {
+                LazySegment::Fixed(rows) => {
+                    if remaining < rows.len() {
+                        return Some(rows[remaining].clone());
+                    }
+                    remaining -= rows.len();
+                }
+                LazySegment::MessagePart {
+                    msg_index,
+                    part_index,
+                    text,
+                } => {
+                    let raw = part_trimmed_str(data, *msg_index, *part_index);
+                    if let Some(line) = text.row_text(raw, width, remaining) {
+                        return Some(Row::text(line));
+                    }
+                    remaining -= text.total_rows(raw, width);
+                }
+                LazySegment::OwnedText { source, text } => {
+                    if let Some(line) = text.row_text(source, width, remaining)
+                    {
+                        return Some(Row::text(line));
+                    }
+                    remaining -= text.total_rows(source, width);
+                }
+                LazySegment::ToolJson { known_rows, .. } => {
+                    if let Some(known) = *known_rows
+                        && remaining >= known
+                    {
+                        remaining -= known;
+                        continue;
+                    }
+                    let key = (si, None);
+                    Self::ensure_tool_json_in(
+                        data,
+                        &mut self.tool_json_lru,
+                        &mut self.tool_json_bytes,
+                        key,
+                        &mut self.segments[si],
+                    );
+                    let result = if let LazySegment::ToolJson {
+                        formatted: Some(raw),
+                        text: Some(lazy),
+                        known_rows,
+                        ..
+                    } = &mut self.segments[si]
+                    {
+                        if let Some(line) = lazy.row_text(raw, width, remaining)
+                        {
+                            Some(Row::text(line))
+                        } else {
+                            let total = lazy.total_rows(raw, width);
+                            *known_rows = Some(total);
+                            remaining -= total;
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    self.evict_tool_json_if_needed(key);
+                    if result.is_some() {
+                        return result;
+                    }
+                }
+                LazySegment::FoldedMessage { known_rows, .. } => {
+                    if let Some(known) = *known_rows
+                        && remaining >= known
+                    {
+                        remaining -= known;
+                        continue;
+                    }
+                    Self::ensure_folded_built(
+                        provider,
+                        data,
+                        width,
+                        zh,
+                        &mut self.segments[si],
+                    );
+                    let inner_len = match &self.segments[si] {
+                        LazySegment::FoldedMessage {
+                            built: Some(inner),
+                            ..
+                        } => inner.len(),
+                        _ => 0,
+                    };
+                    let mut sub_total = 0usize;
+                    let mut all_counted = true;
+                    for sub in 0..inner_len {
+                        let key = (si, Some(sub));
+                        let step = match &mut self.segments[si] {
+                            LazySegment::FoldedMessage {
+                                built: Some(inner),
+                                ..
+                            } => match &mut inner[sub] {
+                                LazySegment::Fixed(rows) => {
+                                    if remaining < rows.len() {
+                                        return Some(rows[remaining].clone());
+                                    }
+                                    remaining -= rows.len();
+                                    sub_total += rows.len();
+                                    None
+                                }
+                                LazySegment::ToolJson {
+                                    known_rows, ..
+                                } => {
+                                    if let Some(known) = *known_rows
+                                        && remaining >= known
+                                    {
+                                        remaining -= known;
+                                        sub_total += known;
+                                        None
+                                    } else {
+                                        Self::ensure_tool_json_in(
+                                            data,
+                                            &mut self.tool_json_lru,
+                                            &mut self.tool_json_bytes,
+                                            key,
+                                            &mut inner[sub],
+                                        );
+                                        if let LazySegment::ToolJson {
+                                            formatted: Some(raw),
+                                            text: Some(lazy),
+                                            known_rows,
+                                            ..
+                                        } = &mut inner[sub]
+                                        {
+                                            if let Some(line) = lazy
+                                                .row_text(raw, width, remaining)
+                                            {
+                                                all_counted = false;
+                                                Some(Row::text(line))
+                                            } else {
+                                                let total =
+                                                    lazy.total_rows(raw, width);
+                                                *known_rows = Some(total);
+                                                remaining -= total;
+                                                sub_total += total;
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                }
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        self.evict_tool_json_if_needed(key);
+                        if step.is_some() {
+                            return step;
+                        }
+                    }
+                    if all_counted
+                        && let LazySegment::FoldedMessage { known_rows, .. } =
+                            &mut self.segments[si]
+                    {
+                        *known_rows = Some(sub_total);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn has_row(
+        &mut self,
+        provider: &str,
+        data: &SessionData,
+        width: usize,
+        zh: bool,
+        target: usize,
+    ) -> bool {
+        let mut remaining = target;
+        let seg_count = self.segments.len();
+        for si in 0..seg_count {
+            match &mut self.segments[si] {
+                LazySegment::Fixed(rows) => {
+                    if remaining < rows.len() {
+                        return true;
+                    }
+                    remaining -= rows.len();
+                }
+                LazySegment::MessagePart {
+                    msg_index,
+                    part_index,
+                    text,
+                } => {
+                    let raw = part_trimmed_str(data, *msg_index, *part_index);
+                    if text.ensure_row(raw, width, remaining) {
+                        return true;
+                    }
+                    remaining -= text.total_rows(raw, width);
+                }
+                LazySegment::OwnedText { source, text } => {
+                    if text.ensure_row(source, width, remaining) {
+                        return true;
+                    }
+                    remaining -= text.total_rows(source, width);
+                }
+                LazySegment::ToolJson { known_rows, .. } => {
+                    if let Some(known) = *known_rows {
+                        if remaining < known {
+                            return true;
+                        }
+                        remaining -= known;
+                        continue;
+                    }
+                    let key = (si, None);
+                    Self::ensure_tool_json_in(
+                        data,
+                        &mut self.tool_json_lru,
+                        &mut self.tool_json_bytes,
+                        key,
+                        &mut self.segments[si],
+                    );
+                    let found = if let LazySegment::ToolJson {
+                        formatted: Some(raw),
+                        text: Some(lazy),
+                        known_rows,
+                        ..
+                    } = &mut self.segments[si]
+                    {
+                        if lazy.ensure_row(raw, width, remaining) {
+                            true
+                        } else {
+                            let total = lazy.total_rows(raw, width);
+                            *known_rows = Some(total);
+                            remaining -= total;
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    self.evict_tool_json_if_needed(key);
+                    if found {
+                        return true;
+                    }
+                }
+                LazySegment::FoldedMessage { known_rows, .. } => {
+                    if let Some(known) = *known_rows {
+                        if remaining < known {
+                            return true;
+                        }
+                        remaining -= known;
+                        continue;
+                    }
+                    Self::ensure_folded_built(
+                        provider,
+                        data,
+                        width,
+                        zh,
+                        &mut self.segments[si],
+                    );
+                    let inner_len = match &self.segments[si] {
+                        LazySegment::FoldedMessage {
+                            built: Some(inner),
+                            ..
+                        } => inner.len(),
+                        _ => 0,
+                    };
+                    let mut sub_total = 0usize;
+                    let mut found = false;
+                    for sub in 0..inner_len {
+                        let key = (si, Some(sub));
+                        if let LazySegment::FoldedMessage {
+                            built: Some(inner),
+                            ..
+                        } = &mut self.segments[si]
+                        {
+                            match &mut inner[sub] {
+                                LazySegment::Fixed(rows) => {
+                                    if remaining < rows.len() {
+                                        found = true;
+                                    } else {
+                                        remaining -= rows.len();
+                                        sub_total += rows.len();
+                                    }
+                                }
+                                LazySegment::ToolJson {
+                                    known_rows, ..
+                                } => {
+                                    if let Some(known) = *known_rows {
+                                        if remaining < known {
+                                            found = true;
+                                        } else {
+                                            remaining -= known;
+                                            sub_total += known;
+                                        }
+                                    } else {
+                                        Self::ensure_tool_json_in(
+                                            data,
+                                            &mut self.tool_json_lru,
+                                            &mut self.tool_json_bytes,
+                                            key,
+                                            &mut inner[sub],
+                                        );
+                                        if let LazySegment::ToolJson {
+                                            formatted: Some(raw),
+                                            text: Some(lazy),
+                                            known_rows,
+                                            ..
+                                        } = &mut inner[sub]
+                                        {
+                                            if lazy.ensure_row(
+                                                raw, width, remaining,
+                                            ) {
+                                                found = true;
+                                            } else {
+                                                let total =
+                                                    lazy.total_rows(raw, width);
+                                                *known_rows = Some(total);
+                                                remaining -= total;
+                                                sub_total += total;
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        self.evict_tool_json_if_needed(key);
+                        if found {
+                            return true;
+                        }
+                    }
+                    if let LazySegment::FoldedMessage { known_rows, .. } =
+                        &mut self.segments[si]
+                    {
+                        *known_rows = Some(sub_total);
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn total_rows(
+        &mut self,
+        provider: &str,
+        data: &SessionData,
+        width: usize,
+        zh: bool,
+    ) -> usize {
+        let mut total = 0usize;
+        let seg_count = self.segments.len();
+        for si in 0..seg_count {
+            match &mut self.segments[si] {
+                LazySegment::Fixed(rows) => total += rows.len(),
+                LazySegment::MessagePart {
+                    msg_index,
+                    part_index,
+                    text,
+                } => {
+                    let raw = part_trimmed_str(data, *msg_index, *part_index);
+                    total += text.total_rows(raw, width);
+                }
+                LazySegment::OwnedText { source, text } => {
+                    total += text.total_rows(source, width);
+                }
+                LazySegment::ToolJson { known_rows, .. } => {
+                    if let Some(known) = *known_rows {
+                        total += known;
+                        continue;
+                    }
+                    let key = (si, None);
+                    Self::ensure_tool_json_in(
+                        data,
+                        &mut self.tool_json_lru,
+                        &mut self.tool_json_bytes,
+                        key,
+                        &mut self.segments[si],
+                    );
+                    if let LazySegment::ToolJson {
+                        formatted: Some(raw),
+                        text: Some(lazy),
+                        known_rows,
+                        ..
+                    } = &mut self.segments[si]
+                    {
+                        let count = lazy.total_rows(raw, width);
+                        *known_rows = Some(count);
+                        total += count;
+                    }
+                    self.evict_tool_json_if_needed(key);
+                }
+                LazySegment::FoldedMessage { known_rows, .. } => {
+                    if let Some(known) = *known_rows {
+                        total += known;
+                        continue;
+                    }
+                    Self::ensure_folded_built(
+                        provider,
+                        data,
+                        width,
+                        zh,
+                        &mut self.segments[si],
+                    );
+                    let inner_len = match &self.segments[si] {
+                        LazySegment::FoldedMessage {
+                            built: Some(inner),
+                            ..
+                        } => inner.len(),
+                        _ => 0,
+                    };
+                    let mut sub_total = 0usize;
+                    for sub in 0..inner_len {
+                        let key = (si, Some(sub));
+                        if let LazySegment::FoldedMessage {
+                            built: Some(inner),
+                            ..
+                        } = &mut self.segments[si]
+                        {
+                            match &mut inner[sub] {
+                                LazySegment::Fixed(rows) => {
+                                    sub_total += rows.len();
+                                }
+                                LazySegment::ToolJson {
+                                    known_rows, ..
+                                } => {
+                                    if let Some(known) = *known_rows {
+                                        sub_total += known;
+                                    } else {
+                                        Self::ensure_tool_json_in(
+                                            data,
+                                            &mut self.tool_json_lru,
+                                            &mut self.tool_json_bytes,
+                                            key,
+                                            &mut inner[sub],
+                                        );
+                                        if let LazySegment::ToolJson {
+                                            formatted: Some(raw),
+                                            text: Some(lazy),
+                                            known_rows,
+                                            ..
+                                        } = &mut inner[sub]
+                                        {
+                                            let count =
+                                                lazy.total_rows(raw, width);
+                                            *known_rows = Some(count);
+                                            sub_total += count;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        self.evict_tool_json_if_needed(key);
+                    }
+                    if let LazySegment::FoldedMessage { known_rows, .. } =
+                        &mut self.segments[si]
+                    {
+                        *known_rows = Some(sub_total);
+                    }
+                    total += sub_total;
+                }
+            }
+        }
+        total
+    }
+
+    fn find_first_match(
+        &mut self,
+        provider: &str,
+        data: &SessionData,
+        width: usize,
+        zh: bool,
+        finder: &TextQuery,
+    ) -> Option<usize> {
+        if let Some((cached_literals, cached_row)) = &self.last_locate
+            && cached_literals == &finder.literals
+        {
+            return *cached_row;
+        }
+        let mut offset = 0usize;
+        let seg_count = self.segments.len();
+        let mut found = None;
+        'outer: for si in 0..seg_count {
+            match &mut self.segments[si] {
+                LazySegment::Fixed(rows) => {
+                    if let Some(local) = rows.iter().position(|row| {
+                        row.kind == Kind::Text
+                            && finder.first_literal_span(&row.text).is_some()
+                    }) {
+                        found = Some(offset + local);
+                        break;
+                    }
+                    offset += rows.len();
+                }
+                LazySegment::MessagePart {
+                    msg_index,
+                    part_index,
+                    text,
+                } => {
+                    let raw = part_trimmed_str(data, *msg_index, *part_index);
+                    if let Some(local) =
+                        text.find_first_match(raw, width, finder)
+                    {
+                        found = Some(offset + local);
+                        break;
+                    }
+                    offset += text.total_rows(raw, width);
+                }
+                LazySegment::OwnedText { source, text } => {
+                    if let Some(local) =
+                        text.find_first_match(source, width, finder)
+                    {
+                        found = Some(offset + local);
+                        break;
+                    }
+                    offset += text.total_rows(source, width);
+                }
+                LazySegment::ToolJson { .. } => {
+                    let key = (si, None);
+                    Self::ensure_tool_json_in(
+                        data,
+                        &mut self.tool_json_lru,
+                        &mut self.tool_json_bytes,
+                        key,
+                        &mut self.segments[si],
+                    );
+                    if let LazySegment::ToolJson {
+                        formatted: Some(raw),
+                        text: Some(lazy),
+                        known_rows,
+                        ..
+                    } = &mut self.segments[si]
+                    {
+                        if let Some(local) =
+                            lazy.find_first_match(raw, width, finder)
+                        {
+                            found = Some(offset + local);
+                            self.evict_tool_json_if_needed(key);
+                            break;
+                        }
+                        let total = lazy.total_rows(raw, width);
+                        *known_rows = Some(total);
+                        offset += total;
+                    }
+                    self.evict_tool_json_if_needed(key);
+                }
+                LazySegment::FoldedMessage { .. } => {
+                    Self::ensure_folded_built(
+                        provider,
+                        data,
+                        width,
+                        zh,
+                        &mut self.segments[si],
+                    );
+                    let inner_len = match &self.segments[si] {
+                        LazySegment::FoldedMessage {
+                            built: Some(inner),
+                            ..
+                        } => inner.len(),
+                        _ => 0,
+                    };
+                    for sub in 0..inner_len {
+                        let key = (si, Some(sub));
+                        if let LazySegment::FoldedMessage {
+                            built: Some(inner),
+                            ..
+                        } = &mut self.segments[si]
+                        {
+                            match &mut inner[sub] {
+                                LazySegment::Fixed(rows) => {
+                                    if let Some(local) =
+                                        rows.iter().position(|row| {
+                                            row.kind == Kind::Text
+                                                && finder
+                                                    .first_literal_span(
+                                                        &row.text,
+                                                    )
+                                                    .is_some()
+                                        })
+                                    {
+                                        found = Some(offset + local);
+                                        break 'outer;
+                                    }
+                                    offset += rows.len();
+                                }
+                                LazySegment::ToolJson { .. } => {
+                                    Self::ensure_tool_json_in(
+                                        data,
+                                        &mut self.tool_json_lru,
+                                        &mut self.tool_json_bytes,
+                                        key,
+                                        &mut inner[sub],
+                                    );
+                                    if let LazySegment::ToolJson {
+                                        formatted: Some(raw),
+                                        text: Some(lazy),
+                                        known_rows,
+                                        ..
+                                    } = &mut inner[sub]
+                                    {
+                                        if let Some(local) = lazy
+                                            .find_first_match(
+                                                raw, width, finder,
+                                            )
+                                        {
+                                            found = Some(offset + local);
+                                            self.evict_tool_json_if_needed(key);
+                                            break 'outer;
+                                        }
+                                        let total = lazy.total_rows(raw, width);
+                                        *known_rows = Some(total);
+                                        offset += total;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        self.evict_tool_json_if_needed(key);
+                    }
+                }
+            }
+        }
+        self.last_locate = Some((finder.literals.clone(), found));
+        found
+    }
+
+    #[cfg(test)]
+    fn materialize_all(
+        &mut self,
+        provider: &str,
+        data: &SessionData,
+        width: usize,
+        zh: bool,
+    ) -> Vec<Row> {
+        let total = self.total_rows(provider, data, width, zh);
+        (0..total)
+            .filter_map(|i| self.row_at(provider, data, width, zh, i))
+            .collect()
+    }
+}
+
+fn build_chunk_rows(
+    provider: &str,
+    data: &SessionData,
+    chunk: Chunk,
+    width: usize,
+    zh: bool,
+) -> ChunkRows {
+    if chunk.folded && chunk.detailed {
+        let mut segments: Vec<LazySegment> = (chunk.first..=chunk.last)
+            .map(|msg_index| LazySegment::FoldedMessage {
+                msg_index,
+                built: None,
+                known_rows: None,
+            })
+            .collect();
+        segments.push(LazySegment::Fixed(vec![Row::new(
+            String::new(),
+            Kind::Blank,
+            String::new(),
+        )]));
+        return ChunkRows::Lazy(Box::new(LazyChunk::new(segments)));
+    }
+    if chunk.folded {
+        return ChunkRows::Eager(chunk_rows(provider, data, chunk, width, zh));
+    }
+    let message = &data.messages[chunk.first];
+    let text_bytes: usize = message
+        .parts
+        .iter()
+        .filter_map(Part::content)
+        .map(str::len)
+        .sum();
+    let has_tools = message_has_tools(message);
+    if text_bytes <= LAZY_TEXT_THRESHOLD && !(chunk.detailed && has_tools) {
+        return ChunkRows::Eager(chunk_rows(provider, data, chunk, width, zh));
+    }
+    let gutter = format!("#{}", chunk.first + 1);
+    let (kind, label) = role_header(message, zh);
+    let mut segments =
+        vec![LazySegment::Fixed(vec![Row::new(gutter, kind, label)])];
+    let non_empty_parts: Vec<usize> = message
+        .parts
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, part)| {
+            part.content()
+                .filter(|s| s.chars().any(|c| !c.is_whitespace()))
+                .map(|_| idx)
+        })
+        .collect();
+    let has_legacy = message.extra.contains_key("content");
+    if non_empty_parts.len() == 1 && !has_legacy {
+        let part_index = non_empty_parts[0];
+        let raw = part_trimmed_str(data, chunk.first, part_index);
+        segments.push(LazySegment::MessagePart {
+            msg_index: chunk.first,
+            part_index,
+            text: LazyText::new(raw),
+        });
+    } else if !non_empty_parts.is_empty() || has_legacy {
+        let joined = message_texts(message).join("\n\n");
+        if !joined.is_empty() {
+            let text = LazyText::new(&joined);
+            segments.push(LazySegment::OwnedText {
+                source: joined,
+                text,
+            });
+        }
+    }
+    if chunk.detailed {
+        segments.extend(make_detailed_tool_segments(
+            provider,
+            chunk.first,
+            message,
+            width,
+        ));
+    } else {
+        let collapsed = collapsed_tool_rows(
+            provider,
+            "",
+            &data.messages[chunk.first..=chunk.last],
+            width,
+            zh,
+        );
+        if !collapsed.is_empty() {
+            segments.push(LazySegment::Fixed(collapsed));
+        }
+    }
+    segments.push(LazySegment::Fixed(vec![Row::new(
+        String::new(),
+        Kind::Blank,
+        String::new(),
+    )]));
+    ChunkRows::Lazy(Box::new(LazyChunk::new(segments)))
 }
 
 fn chunk_rows(
@@ -1432,7 +3019,8 @@ fn tool_status(provider: &str, tool: &ToolPart) -> ToolStatus {
 }
 
 fn first_patch_path(text: &str) -> Option<String> {
-    for line in text.lines() {
+    let scan = &text[..floor_char_boundary(text, MAX_PATCH_SCAN_BYTES)];
+    for line in scan.lines() {
         if let Some(rest) = line
             .strip_prefix("*** Update File: ")
             .or_else(|| line.strip_prefix("*** Add File: "))
@@ -1455,37 +3043,40 @@ fn first_patch_path(text: &str) -> Option<String> {
     None
 }
 
+const TARGET_KEYS: &[&str] = &[
+    "command",
+    "cmd",
+    "script",
+    "file_path",
+    "filePath",
+    "target_file",
+    "target_path",
+    "file",
+    "filename",
+    "notebook_path",
+    "old_path",
+    "new_path",
+    "pattern",
+    "query",
+    "url",
+    "uri",
+    "glob",
+    "path",
+    "dir",
+    "directory",
+    "description",
+    "prompt",
+    "message",
+    "task",
+    "name",
+];
+
+const PATCH_KEYS: &[&str] = &["patch", "raw", "diff"];
+
 fn extract_target_from_map(
     map: &serde_json::Map<String, Value>,
 ) -> Option<String> {
-    const KEYS: &[&str] = &[
-        "command",
-        "cmd",
-        "script",
-        "file_path",
-        "filePath",
-        "target_file",
-        "target_path",
-        "file",
-        "filename",
-        "notebook_path",
-        "old_path",
-        "new_path",
-        "pattern",
-        "query",
-        "url",
-        "uri",
-        "glob",
-        "path",
-        "dir",
-        "directory",
-        "description",
-        "prompt",
-        "message",
-        "task",
-        "name",
-    ];
-    for key in KEYS {
+    for key in TARGET_KEYS {
         if let Some(Value::String(text)) = map.get(*key) {
             let clean = render::safe_line(text);
             if !clean.is_empty() {
@@ -1493,14 +3084,291 @@ fn extract_target_from_map(
             }
         }
     }
-    for key in ["patch", "raw", "diff"] {
-        if let Some(Value::String(text)) = map.get(key)
+    for key in PATCH_KEYS {
+        if let Some(Value::String(text)) = map.get(*key)
             && let Some(path) = first_patch_path(text)
         {
             return Some(path);
         }
     }
     None
+}
+
+fn skip_json_ws(bytes: &[u8], pos: &mut usize) {
+    while *pos < bytes.len()
+        && matches!(bytes[*pos], b' ' | b'\t' | b'\r' | b'\n')
+    {
+        *pos += 1;
+    }
+}
+
+fn skip_json_string(bytes: &[u8], pos: &mut usize) -> bool {
+    if bytes.get(*pos) != Some(&b'"') {
+        return false;
+    }
+    let mut i = *pos + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            *pos = i + 1;
+            return true;
+        }
+        if b == b'\\' {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn decode_json_string_prefix(
+    text: &str,
+    pos: &mut usize,
+    max_decoded_bytes: usize,
+) -> Option<String> {
+    let bytes = text.as_bytes();
+    if bytes.get(*pos) != Some(&b'"') {
+        return None;
+    }
+    let start = *pos;
+    let mut i = start + 1;
+    let mut out = String::with_capacity(max_decoded_bytes.min(512));
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            *pos = i + 1;
+            return Some(out);
+        }
+        if out.len() >= max_decoded_bytes {
+            *pos = start;
+            return skip_json_string(bytes, pos).then_some(out);
+        }
+        if b == b'\\' {
+            let esc = *bytes.get(i + 1)?;
+            match esc {
+                b'"' => {
+                    out.push('"');
+                    i += 2;
+                }
+                b'\\' => {
+                    out.push('\\');
+                    i += 2;
+                }
+                b'/' => {
+                    out.push('/');
+                    i += 2;
+                }
+                b'b' => {
+                    out.push('\u{0008}');
+                    i += 2;
+                }
+                b'f' => {
+                    out.push('\u{000c}');
+                    i += 2;
+                }
+                b'n' => {
+                    out.push('\n');
+                    i += 2;
+                }
+                b'r' => {
+                    out.push('\r');
+                    i += 2;
+                }
+                b't' => {
+                    out.push('\t');
+                    i += 2;
+                }
+                b'u' => {
+                    let hex = text.get(i + 2..i + 6)?;
+                    let code = u16::from_str_radix(hex, 16).ok()?;
+                    i += 6;
+                    if (0xD800..=0xDBFF).contains(&code)
+                        && bytes.get(i) == Some(&b'\\')
+                        && bytes.get(i + 1) == Some(&b'u')
+                        && let Some(low_hex) = text.get(i + 2..i + 6)
+                        && let Ok(low) = u16::from_str_radix(low_hex, 16)
+                        && (0xDC00..=0xDFFF).contains(&low)
+                    {
+                        let combined = 0x10000
+                            + ((u32::from(code) - 0xD800) << 10)
+                            + (u32::from(low) - 0xDC00);
+                        if let Some(ch) = char::from_u32(combined) {
+                            out.push(ch);
+                        }
+                        i += 6;
+                    } else if let Some(ch) = char::from_u32(u32::from(code)) {
+                        out.push(ch);
+                    }
+                }
+                _ => return None,
+            }
+            continue;
+        }
+        let chunk_start = i;
+        while i < bytes.len()
+            && bytes[i] != b'"'
+            && bytes[i] != b'\\'
+            && out.len() + (i - chunk_start) < max_decoded_bytes
+        {
+            i += 1;
+        }
+        while i > chunk_start && !text.is_char_boundary(i) {
+            i -= 1;
+        }
+        if i == chunk_start {
+            let ch = text[chunk_start..].chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            out.push_str(&text[chunk_start..i]);
+        }
+    }
+    None
+}
+
+fn skip_json_value(bytes: &[u8], pos: &mut usize) -> bool {
+    skip_json_ws(bytes, pos);
+    let Some(&first) = bytes.get(*pos) else {
+        return false;
+    };
+    match first {
+        b'"' => skip_json_string(bytes, pos),
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            while *pos < bytes.len() {
+                match bytes[*pos] {
+                    b'"' => {
+                        if !skip_json_string(bytes, pos) {
+                            return false;
+                        }
+                    }
+                    b'{' | b'[' => {
+                        depth += 1;
+                        *pos += 1;
+                    }
+                    b'}' | b']' => {
+                        depth -= 1;
+                        *pos += 1;
+                        if depth == 0 {
+                            return true;
+                        }
+                    }
+                    _ => *pos += 1,
+                }
+            }
+            false
+        }
+        _ => {
+            let start = *pos;
+            while *pos < bytes.len()
+                && !matches!(
+                    bytes[*pos],
+                    b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'
+                )
+            {
+                *pos += 1;
+            }
+            *pos > start
+        }
+    }
+}
+
+fn extract_target_from_large_json(trimmed: &str) -> Option<String> {
+    let bytes = trimmed.as_bytes();
+    if bytes.first() != Some(&b'{') || bytes.last() != Some(&b'}') {
+        return None;
+    }
+    let mut pos = 1;
+    skip_json_ws(bytes, &mut pos);
+    if bytes.get(pos) == Some(&b'}') {
+        return None;
+    }
+    let mut best_target: Option<(usize, String)> = None;
+    let mut best_patch: Option<(usize, String)> = None;
+    while pos < bytes.len() {
+        skip_json_ws(bytes, &mut pos);
+        if bytes.get(pos) != Some(&b'"') {
+            return None;
+        }
+        let key_start = pos;
+        let key = decode_json_string_prefix(trimmed, &mut pos, 64)?;
+        let exact_key = pos - key_start <= 66;
+        skip_json_ws(bytes, &mut pos);
+        if bytes.get(pos) != Some(&b':') {
+            return None;
+        }
+        pos += 1;
+        skip_json_ws(bytes, &mut pos);
+
+        let target_prio = exact_key
+            .then(|| TARGET_KEYS.iter().position(|&k| k == key))
+            .flatten();
+        let patch_prio = exact_key
+            .then(|| PATCH_KEYS.iter().position(|&k| k == key))
+            .flatten();
+
+        if bytes.get(pos) == Some(&b'"')
+            && let Some(prio) = target_prio
+            && best_target.as_ref().is_none_or(|&(best, _)| prio < best)
+        {
+            if prio == 0 {
+                // Highest-priority key ("command"): decode only enough for the
+                // 500-char preview without scanning multi-MB remainder bytes.
+                let mut probe_pos = pos;
+                if let Some(decoded) =
+                    decode_json_string_prefix(trimmed, &mut probe_pos, 4096)
+                {
+                    let clean = render::safe_line(&decoded);
+                    if !clean.is_empty() {
+                        return Some(clean);
+                    }
+                    pos = probe_pos;
+                } else {
+                    return None;
+                }
+            } else {
+                let decoded =
+                    decode_json_string_prefix(trimmed, &mut pos, 4096)?;
+                let clean = render::safe_line(&decoded);
+                if !clean.is_empty() {
+                    best_target = Some((prio, clean));
+                }
+            }
+        } else if bytes.get(pos) == Some(&b'"')
+            && best_target.is_none()
+            && let Some(prio) = patch_prio
+            && best_patch.as_ref().is_none_or(|&(best, _)| prio < best)
+        {
+            let decoded = decode_json_string_prefix(
+                trimmed,
+                &mut pos,
+                MAX_PATCH_SCAN_BYTES,
+            )?;
+            if let Some(path) = first_patch_path(&decoded) {
+                best_patch = Some((prio, path));
+            }
+        } else if !skip_json_value(bytes, &mut pos) {
+            return None;
+        }
+
+        skip_json_ws(bytes, &mut pos);
+        match bytes.get(pos) {
+            Some(&b',') => pos += 1,
+            Some(&b'}') => {
+                pos += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+    skip_json_ws(bytes, &mut pos);
+    if pos != bytes.len() {
+        return None;
+    }
+    best_target
+        .map(|(_, value)| value)
+        .or_else(|| best_patch.map(|(_, value)| value))
 }
 
 fn tool_target(tool: &ToolPart) -> String {
@@ -1516,12 +3384,23 @@ fn tool_target(tool: &ToolPart) -> String {
             }
             Value::String(text) => {
                 let trimmed = text.trim();
-                if trimmed.starts_with('{')
-                    && let Ok(Value::Object(map)) =
-                        serde_json::from_str::<Value>(trimmed)
-                    && let Some(target) = extract_target_from_map(&map)
-                {
-                    return target;
+                if trimmed.starts_with('{') {
+                    let parsed_target =
+                        if trimmed.len() <= JSON_STRING_FAST_THRESHOLD {
+                            serde_json::from_str::<Value>(trimmed)
+                                .ok()
+                                .and_then(|value| match value {
+                                    Value::Object(map) => {
+                                        extract_target_from_map(&map)
+                                    }
+                                    _ => None,
+                                })
+                        } else {
+                            extract_target_from_large_json(trimmed)
+                        };
+                    if let Some(target) = parsed_target {
+                        return target;
+                    }
                 }
                 if let Some(path) = first_patch_path(trimmed) {
                     return path;
@@ -1880,8 +3759,9 @@ const fn split_body(area: Rect) -> (Option<Rect>, Rect) {
 }
 
 struct Screen<'a> {
-    entries: &'a [Entry],
+    entries: &'a [Arc<Entry>],
     slots: &'a [Slot],
+    provider_width: usize,
     list_offset: usize,
     query: &'a Query,
     finder: Option<&'a TextQuery>,
@@ -2391,13 +4271,7 @@ fn draw_list(frame: &mut Frame<'_>, area: Rect, screen: &Screen) {
     let width = usize::from(area.width);
     let height = usize::from(area.height);
     let offset = screen.list_offset;
-    let provider = screen
-        .entries
-        .iter()
-        .map(|entry| entry.provider.width())
-        .max()
-        .unwrap_or(0)
-        .min(16);
+    let provider = screen.provider_width;
     let mut lines: Vec<Line> = Vec::with_capacity(height);
     for (index, (entry, slot)) in
         screen.entries.iter().zip(screen.slots).enumerate()
@@ -3322,7 +5196,7 @@ mod tests {
     #[test]
     fn filter_strip_and_layout_render_cleanly_on_narrow_and_wide_terminals() {
         use agent_dump_core::query::HasFlag;
-        let entries = vec![Entry {
+        let entries = vec![Arc::new(Entry {
             title: "Investigate panic in parser".into(),
             provider: "Codex".into(),
             model: "gpt-5-codex".into(),
@@ -3333,8 +5207,9 @@ mod tests {
             snippet: "panic in parser loop".into(),
             meta: "Codex · gpt-5-codex · agent-dump · 4 msgs".into(),
             uri: "codex://s1".into(),
-        }];
+        })];
         let slots = slots(&entries);
+        let provider_width = max_provider_width(&entries);
         let data = session(vec![
             text("user", "Why did cargo test fail?"),
             Message::new(
@@ -3396,6 +5271,7 @@ mod tests {
             let screen = Screen {
                 entries: &entries,
                 slots: &slots,
+                provider_width,
                 list_offset: 0,
                 query: &query,
                 finder: text_finder.as_ref(),
@@ -3466,6 +5342,7 @@ mod tests {
         let screen = Screen {
             entries: &[],
             slots: &[],
+            provider_width: 0,
             list_offset: 0,
             query: &Query::default(),
             finder: None,
@@ -3725,6 +5602,184 @@ mod tests {
     }
 
     #[test]
+    fn lazy_text_matches_legacy_wrap_across_unicode_controls_and_widths() {
+        let long_ascii = "abcdefghij".repeat(6000);
+        let long_cjk = "中文测试字符".repeat(2500);
+        let multi_line = (0..1200)
+            .map(|i| format!("line-{i}: alpha beta gamma"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let cases: [&str; 12] = [
+            "",
+            "\x1b\u{202e}",
+            "\n",
+            "\x1b\n\x1b",
+            "hello\n",
+            "hello\n\n",
+            "a\rb\r\nc\x1b[31md",
+            "tab\there\tnow",
+            "e\u{0301}e\u{0301}x中\u{0301}文🎉ok",
+            &long_ascii,
+            &long_cjk,
+            &multi_line,
+        ];
+        for width in [1, 2, 3, 5, 17, 60] {
+            for case in cases {
+                let expected = wrap(&render::safe_body(case), width);
+                let mut lazy = LazyText::new(case);
+                assert_eq!(lazy.total_rows(case, width), expected.len());
+                let mut actual = Vec::with_capacity(expected.len());
+                for i in 0..expected.len() {
+                    actual.push(lazy.row_text(case, width, i).unwrap());
+                }
+                assert!(lazy.row_text(case, width, expected.len()).is_none());
+                assert_eq!(actual, expected, "width={width}");
+            }
+        }
+    }
+
+    #[test]
+    fn lazy_chunk_preserves_cache_on_toggle_search_resize_and_folded_enter() {
+        let huge_body =
+            format!("{}\nneedle_tail_marker", "word ".repeat(15_000));
+        let mut messages = vec![text("assistant", &huge_body)];
+        for i in 0..10 {
+            messages.push(Message::new(
+                format!("t{i}"),
+                "assistant",
+                0,
+                vec![Part::tool(
+                    "Bash",
+                    &format!("c{i}"),
+                    serde_json::json!({
+                        "status": "completed",
+                        "input": {"command": format!("cmd-{i}")},
+                        "output": "x".repeat(4000),
+                    }),
+                    0,
+                )],
+            ));
+        }
+        let data = session(messages);
+        let mut state = State::default();
+        state.rebuild(Some(&data), None, false);
+        state.body.set_width(60);
+
+        let view0 = state.body.view(Some(&data), 20, &state.hits, state.hit);
+        assert_eq!(view0.rows.len(), 20);
+        assert!(matches!(state.body.rows[0], Some(ChunkRows::Lazy(_))));
+
+        state.expanded = true;
+        state.rebuild(Some(&data), None, false);
+        assert!(state.body.rows[0].is_some());
+        state.expanded = false;
+        state.rebuild(Some(&data), None, false);
+        assert!(state.body.rows[0].is_some());
+
+        state.query = Query {
+            keyword: Some("needle_tail_marker".into()),
+            ..Query::default()
+        };
+        state.search(Some(&data));
+        assert_eq!(state.hits, vec![0]);
+        state.jump(Some(&data), 20);
+        let hit_view = state.body.view(Some(&data), 20, &state.hits, state.hit);
+        assert!(
+            hit_view
+                .rows
+                .iter()
+                .any(|r| r.row.text.contains("needle_tail_marker"))
+        );
+
+        state.body.set_width(80);
+        let resized = state.body.view(Some(&data), 20, &state.hits, state.hit);
+        assert!(!resized.rows.is_empty());
+
+        state.body.top = (1, 0);
+        state.body.focused = Some(1);
+        assert!(state.body.toggle_focused(&data));
+        let expanded_view =
+            state.body.view(Some(&data), 10, &state.hits, state.hit);
+        assert_eq!(expanded_view.rows.len(), 10);
+        if let Some(ChunkRows::Lazy(lazy)) = &state.body.rows[1] {
+            assert!(matches!(
+                lazy.segments.last(),
+                Some(LazySegment::Fixed(_))
+            ));
+            let unbuilt_tail = lazy
+                .segments
+                .iter()
+                .filter(|seg| {
+                    matches!(
+                        seg,
+                        LazySegment::FoldedMessage { built: None, .. }
+                    )
+                })
+                .count();
+            assert!(
+                unbuilt_tail >= 8,
+                "expected tail messages to stay unbuilt"
+            );
+        } else {
+            panic!("expected expanded folded tool chunk to be lazy");
+        }
+    }
+
+    #[test]
+    fn tool_target_extracts_large_json_keys_without_full_parse() {
+        let padding = "x".repeat(JSON_STRING_FAST_THRESHOLD + 4096);
+        let cmd_json = format!(
+            "{{\"command\": \"cargo test --locked\", \"content\": \"{padding}\"}}"
+        );
+        let cmd_tool = ToolPart {
+            subagent_type: None,
+            tool: "Bash".into(),
+            call_id: "c1".into(),
+            title: String::new(),
+            state: serde_json::json!({ "arguments": cmd_json })
+                .as_object()
+                .unwrap()
+                .clone(),
+            time_created: 0,
+            nickname: None,
+            subagent_id: None,
+        };
+        assert_eq!(tool_target(&cmd_tool), "cargo test --locked");
+
+        let path_after_blob = format!(
+            "{{\"content\": \"{padding}\", \"file_path\": \"src/main.rs\"}}"
+        );
+        let path_tool = ToolPart {
+            subagent_type: None,
+            tool: "Write".into(),
+            call_id: "c2".into(),
+            title: String::new(),
+            state: serde_json::json!({ "input": path_after_blob })
+                .as_object()
+                .unwrap()
+                .clone(),
+            time_created: 0,
+            nickname: None,
+            subagent_id: None,
+        };
+        assert_eq!(tool_target(&path_tool), "src/main.rs");
+
+        let patch_json = format!(
+            "{{\"patch\": \"*** Begin Patch\\n*** Update File: src/lib.rs\\n{padding}\"}}"
+        );
+        assert_eq!(
+            extract_target_from_large_json(&patch_json).as_deref(),
+            Some("src/lib.rs")
+        );
+        assert_eq!(
+            extract_target_from_large_json(&format!(
+                "{{\"command\": \"broken\" {padding}"
+            )),
+            None
+        );
+    }
+
+    #[test]
     #[ignore = "Manual release benchmark; run scripts/benchmark_reader_redraw.py"]
     fn benchmark_reader_redraw() {
         use std::hash::{DefaultHasher, Hash, Hasher};
@@ -3740,20 +5795,23 @@ mod tests {
                 &format!("{}\nneedle", "x".repeat(chars)),
             )]);
             let entries = (0..row_count)
-                .map(|i| Entry {
-                    title: format!("Reader benchmark session {i}"),
-                    provider: "Codex".into(),
-                    model: String::new(),
-                    day: "10-02".into(),
-                    time: "12:00".into(),
-                    count: "1".into(),
-                    place: "benchmark".into(),
-                    snippet: String::new(),
-                    meta: "Codex · benchmark".into(),
-                    uri: format!("codex://benchmark-{i}"),
+                .map(|i| {
+                    Arc::new(Entry {
+                        title: format!("Reader benchmark session {i}"),
+                        provider: "Codex".into(),
+                        model: String::new(),
+                        day: "10-02".into(),
+                        time: "12:00".into(),
+                        count: "1".into(),
+                        place: "benchmark".into(),
+                        snippet: String::new(),
+                        meta: "Codex · benchmark".into(),
+                        uri: format!("codex://benchmark-{i}"),
+                    })
                 })
                 .collect::<Vec<_>>();
             let slots = slots(&entries);
+            let provider_width = max_provider_width(&entries);
             let mut state = State {
                 body_focus: true,
                 query: Query {
@@ -3785,6 +5843,7 @@ mod tests {
                 let screen = Screen {
                     entries: &entries,
                     slots: &slots,
+                    provider_width,
                     list_offset: 0,
                     query: &query,
                     finder: None,

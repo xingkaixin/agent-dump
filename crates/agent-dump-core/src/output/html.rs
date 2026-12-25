@@ -4,7 +4,8 @@ use crate::session::{
     ImagePart, Message, Part, PlanPart, Session, SessionData, StepPart,
     ToolPart, UnknownPart,
 };
-use std::fmt::Write as _;
+use std::borrow::Cow;
+use std::io::{self, Write};
 use std::ops::Range;
 
 pub struct ExcerptMeta<'a> {
@@ -13,13 +14,44 @@ pub struct ExcerptMeta<'a> {
     pub incomplete: bool,
 }
 
+pub fn write_session(
+    out: &mut impl Write,
+    canonical_uri: &str,
+    provider_name: &str,
+    session: &Session,
+    data: &SessionData,
+) -> io::Result<()> {
+    write_document(out, canonical_uri, provider_name, session, data, None)
+}
+
+pub fn write_excerpt(
+    out: &mut impl Write,
+    canonical_uri: &str,
+    provider_name: &str,
+    session: &Session,
+    data: &SessionData,
+    excerpt: &ExcerptMeta<'_>,
+) -> io::Result<()> {
+    write_document(
+        out,
+        canonical_uri,
+        provider_name,
+        session,
+        data,
+        Some(excerpt),
+    )
+}
+
 pub fn render_session(
     canonical_uri: &str,
     provider_name: &str,
     session: &Session,
     data: &SessionData,
 ) -> String {
-    render_document(canonical_uri, provider_name, session, data, None)
+    let mut out = Vec::with_capacity(16 * 1024);
+    write_session(&mut out, canonical_uri, provider_name, session, data)
+        .expect("writing HTML to Vec<u8> cannot fail");
+    String::from_utf8(out).expect("write_session emits valid UTF-8")
 }
 
 pub fn render_excerpt(
@@ -29,85 +61,95 @@ pub fn render_excerpt(
     data: &SessionData,
     excerpt: &ExcerptMeta<'_>,
 ) -> String {
-    render_document(canonical_uri, provider_name, session, data, Some(excerpt))
+    let mut out = Vec::with_capacity(16 * 1024);
+    write_excerpt(
+        &mut out,
+        canonical_uri,
+        provider_name,
+        session,
+        data,
+        excerpt,
+    )
+    .expect("writing HTML to Vec<u8> cannot fail");
+    String::from_utf8(out).expect("write_excerpt emits valid UTF-8")
 }
 
-fn render_document(
+fn write_document(
+    out: &mut impl Write,
     canonical_uri: &str,
     provider_name: &str,
     session: &Session,
     data: &SessionData,
     excerpt: Option<&ExcerptMeta<'_>>,
-) -> String {
+) -> io::Result<()> {
     let title = resolve_title(session, data);
     let model = resolve_model(session, data);
     let location = session.display_location();
     let created = session.created_at.format_local("%Y-%m-%d %H:%M:%S %Z");
     let updated = session.updated_at.format_local("%Y-%m-%d %H:%M:%S %Z");
+    let tz = jiff::tz::TimeZone::system();
     let slice_range = excerpt.map_or(0..data.messages.len(), |meta| {
         meta.range.start.min(data.messages.len())
             ..meta.range.end.min(data.messages.len())
     });
 
-    let mut out = String::with_capacity(16 * 1024);
-    out.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n");
-    out.push_str("<meta charset=\"utf-8\">\n");
-    out.push_str(
-        "<meta name=\"viewport\" \
-         content=\"width=device-width, initial-scale=1\">\n",
-    );
-    out.push_str("<title>");
-    push_escaped(&mut out, &render::safe_line(title));
+    out.write_all(b"<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n")?;
+    out.write_all(b"<meta charset=\"utf-8\">\n")?;
+    out.write_all(
+        b"<meta name=\"viewport\" \
+          content=\"width=device-width, initial-scale=1\">\n",
+    )?;
+    out.write_all(b"<title>")?;
+    write_escaped(out, &render::safe_line(title))?;
     if excerpt.is_some() {
-        out.push_str(" (Excerpt)");
+        out.write_all(b" (Excerpt)")?;
     }
-    out.push_str(" — agent-dump</title>\n<style>\n");
-    out.push_str(STYLESHEET);
-    out.push_str("\n</style>\n</head>\n<body>\n");
+    out.write_all(" — agent-dump</title>\n<style>\n".as_bytes())?;
+    out.write_all(STYLESHEET.as_bytes())?;
+    out.write_all(b"\n</style>\n</head>\n<body>\n")?;
 
-    // Sticky navigation toolbar
-    out.push_str(
-        "<nav class=\"toolbar\" aria-label=\"Transcript navigation\">\n",
-    );
-    out.push_str("<div class=\"toolbar-inner\">\n");
-    out.push_str("<div class=\"toolbar-jump\">\n");
-    out.push_str(
-        "<label class=\"sr-only\" for=\"turn-jump\">Jump to turn</label>\n",
-    );
-    out.push_str("<select id=\"turn-jump\" class=\"jump-select\">\n");
-    out.push_str("<option value=\"\">Jump to turn…</option>\n");
+    out.write_all(
+        b"<nav class=\"toolbar\" aria-label=\"Transcript navigation\">\n",
+    )?;
+    out.write_all(b"<div class=\"toolbar-inner\">\n")?;
+    out.write_all(b"<div class=\"toolbar-jump\">\n")?;
+    out.write_all(
+        b"<label class=\"sr-only\" for=\"turn-jump\">Jump to turn</label>\n",
+    )?;
+    out.write_all(b"<select id=\"turn-jump\" class=\"jump-select\">\n")?;
+    out.write_all("<option value=\"\">Jump to turn…</option>\n".as_bytes())?;
     for idx in slice_range.clone() {
         let message = &data.messages[idx];
         let turn_num = idx + 1;
         let role = display_role(message);
         let preview = turn_preview(message);
-        let _ = write!(out, "<option value=\"turn-{turn_num}\">#{turn_num} ");
-        push_escaped(&mut out, &role);
+        write!(out, "<option value=\"turn-{turn_num}\">#{turn_num} ")?;
+        write_escaped(out, &role)?;
         if !preview.is_empty() {
-            out.push_str(": ");
-            push_escaped(&mut out, &preview);
+            out.write_all(b": ")?;
+            write_escaped(out, &preview)?;
         }
-        out.push_str("</option>\n");
+        out.write_all(b"</option>\n")?;
     }
-    out.push_str("</select>\n</div>\n");
-    out.push_str("<div class=\"toolbar-actions\">\n");
-    out.push_str(
-        "<button type=\"button\" class=\"btn\" data-action=\"expand-all\">\
-         Expand all</button>\n",
-    );
-    out.push_str(
-        "<button type=\"button\" class=\"btn\" data-action=\"collapse-all\">\
-         Collapse all</button>\n",
-    );
-    out.push_str(
-        "<button type=\"button\" class=\"btn\" data-action=\"toggle-theme\" \
-         aria-label=\"Toggle color theme\">Theme</button>\n",
-    );
-    out.push_str("</div>\n</div>\n</nav>\n");
+    out.write_all(b"</select>\n</div>\n")?;
+    out.write_all(b"<div class=\"toolbar-actions\">\n")?;
+    out.write_all(
+        b"<button type=\"button\" class=\"btn\" data-action=\"expand-all\">\
+          Expand all</button>\n",
+    )?;
+    out.write_all(
+        b"<button type=\"button\" class=\"btn\" data-action=\"collapse-all\">\
+          Collapse all</button>\n",
+    )?;
+    out.write_all(
+        b"<button type=\"button\" class=\"btn\" data-action=\"toggle-theme\" \
+          aria-label=\"Toggle color theme\">Theme</button>\n",
+    )?;
+    out.write_all(b"</div>\n</div>\n</nav>\n")?;
 
-    out.push_str("<main class=\"container\">\n");
-    render_header(
-        &mut out,
+    out.write_all(b"<main class=\"container\">\n")?;
+    write_header(
+        out,
         title,
         canonical_uri,
         provider_name,
@@ -117,32 +159,32 @@ fn render_document(
         &updated,
         data,
         excerpt,
-    );
+    )?;
 
-    out.push_str("<section class=\"transcript\" aria-label=\"Messages\">\n");
+    out.write_all(b"<section class=\"transcript\" aria-label=\"Messages\">\n")?;
     if slice_range.is_empty() {
-        out.push_str(
-            "<p class=\"empty-state\">No messages in this session.</p>\n",
-        );
+        out.write_all(
+            b"<p class=\"empty-state\">No messages in this session.</p>\n",
+        )?;
     } else {
         for idx in slice_range {
-            render_message(&mut out, idx + 1, &data.messages[idx]);
+            write_message(out, idx + 1, &data.messages[idx], &tz)?;
         }
     }
-    out.push_str("</section>\n");
-    out.push_str(
-        "<footer class=\"footer\">Generated offline by \
-         <code>agent-dump</code></footer>\n",
-    );
-    out.push_str("</main>\n<script>\n");
-    out.push_str(SCRIPT);
-    out.push_str("\n</script>\n</body>\n</html>\n");
-    out
+    out.write_all(b"</section>\n")?;
+    out.write_all(
+        b"<footer class=\"footer\">Generated offline by \
+          <code>agent-dump</code></footer>\n",
+    )?;
+    out.write_all(b"</main>\n<script>\n")?;
+    out.write_all(SCRIPT.as_bytes())?;
+    out.write_all(b"\n</script>\n</body>\n</html>\n")?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_header(
-    out: &mut String,
+fn write_header(
+    out: &mut impl Write,
     title: &str,
     canonical_uri: &str,
     provider_name: &str,
@@ -152,192 +194,235 @@ fn render_header(
     updated: &str,
     data: &SessionData,
     excerpt: Option<&ExcerptMeta<'_>>,
-) {
-    out.push_str("<header class=\"session-header\">\n");
-    out.push_str("<div class=\"header-top\">\n");
-    out.push_str("<span class=\"provider-pill\">");
-    push_escaped(out, &render::safe_line(provider_name));
-    out.push_str("</span>\n");
+) -> io::Result<()> {
+    out.write_all(b"<header class=\"session-header\">\n")?;
+    out.write_all(b"<div class=\"header-top\">\n")?;
+    out.write_all(b"<span class=\"provider-pill\">")?;
+    write_escaped(out, &render::safe_line(provider_name))?;
+    out.write_all(b"</span>\n")?;
     if let Some(meta) = excerpt {
         let status = if meta.incomplete { "partial" } else { "ok" };
-        let _ = writeln!(
+        writeln!(
             out,
             "<span class=\"excerpt-pill\">Excerpt {}-{} of {} ({status})\
              </span>",
             meta.range.start + 1,
             meta.range.end,
             data.messages.len()
-        );
+        )?;
     }
-    out.push_str("</div>\n");
+    out.write_all(b"</div>\n")?;
 
-    out.push_str("<h1 class=\"session-title\">");
-    push_escaped(out, &render::safe_line(title));
-    out.push_str("</h1>\n");
+    out.write_all(b"<h1 class=\"session-title\">")?;
+    write_escaped(out, &render::safe_line(title))?;
+    out.write_all(b"</h1>\n")?;
 
-    out.push_str("<div class=\"session-uri\"><code>");
-    push_escaped(out, &render::safe_line(canonical_uri));
-    out.push_str("</code></div>\n");
+    out.write_all(b"<div class=\"session-uri\"><code>")?;
+    write_escaped(out, &render::safe_line(canonical_uri))?;
+    out.write_all(b"</code></div>\n")?;
 
-    out.push_str("<dl class=\"meta-grid\">\n");
+    out.write_all(b"<dl class=\"meta-grid\">\n")?;
     if let Some(model) = model
         && !model.trim().is_empty()
     {
-        push_meta_item(out, "Model", model);
+        write_meta_item(out, "Model", model)?;
     }
     if !location.trim().is_empty() {
-        push_meta_item(out, "Directory", location);
+        write_meta_item(out, "Directory", location)?;
     }
-    push_meta_item(out, "Created", created);
-    push_meta_item(out, "Updated", updated);
+    write_meta_item(out, "Created", created)?;
+    write_meta_item(out, "Updated", updated)?;
     if let Some(meta) = excerpt {
-        push_meta_item(out, "Locator", meta.locator);
+        write_meta_item(out, "Locator", meta.locator)?;
     }
-    out.push_str("</dl>\n");
+    out.write_all(b"</dl>\n")?;
 
-    render_stats(out, data);
-    out.push_str("</header>\n");
+    write_stats(out, data)?;
+    out.write_all(b"</header>\n")
 }
 
-fn push_meta_item(out: &mut String, label: &str, value: &str) {
-    out.push_str("<div class=\"meta-item\"><dt>");
-    push_escaped(out, label);
-    out.push_str("</dt><dd>");
-    push_escaped(out, &render::safe_line(value));
-    out.push_str("</dd></div>\n");
+fn write_meta_item(
+    out: &mut impl Write,
+    label: &str,
+    value: &str,
+) -> io::Result<()> {
+    out.write_all(b"<div class=\"meta-item\"><dt>")?;
+    write_escaped(out, label)?;
+    out.write_all(b"</dt><dd>")?;
+    write_escaped(out, &render::safe_line(value))?;
+    out.write_all(b"</dd></div>\n")
 }
 
-fn render_stats(out: &mut String, data: &SessionData) {
+fn write_stats(out: &mut impl Write, data: &SessionData) -> io::Result<()> {
     let stats = &data.stats;
     let messages = if stats.message_count > 0 {
         stats.message_count
     } else {
         data.messages.len()
     };
-    out.push_str("<div class=\"stats-bar\">\n");
-    push_stat(out, "Messages", &messages.to_string());
+    out.write_all(b"<div class=\"stats-bar\">\n")?;
+    write_stat(out, "Messages", &messages.to_string())?;
     if !is_zero_number(&stats.total_input_tokens) {
-        push_stat(out, "Input tokens", &stats.total_input_tokens.to_string());
+        write_stat(out, "Input tokens", &stats.total_input_tokens.to_string())?;
     }
     if !is_zero_number(&stats.total_output_tokens) {
-        push_stat(out, "Output tokens", &stats.total_output_tokens.to_string());
+        write_stat(
+            out,
+            "Output tokens",
+            &stats.total_output_tokens.to_string(),
+        )?;
     }
     if let Some(total) = &stats.total_tokens
         && !is_zero_number(total)
     {
-        push_stat(out, "Total tokens", &total.to_string());
+        write_stat(out, "Total tokens", &total.to_string())?;
     }
     if !is_zero_number(&stats.total_cost) {
         let cost = format_cost(&stats.total_cost);
-        push_stat(out, "Cost", &cost);
+        write_stat(out, "Cost", &cost)?;
     }
-    out.push_str("</div>\n");
+    out.write_all(b"</div>\n")
 }
 
-fn push_stat(out: &mut String, label: &str, value: &str) {
-    out.push_str("<div class=\"stat\"><span class=\"stat-label\">");
-    push_escaped(out, label);
-    out.push_str("</span><span class=\"stat-value\">");
-    push_escaped(out, value);
-    out.push_str("</span></div>\n");
+fn write_stat(
+    out: &mut impl Write,
+    label: &str,
+    value: &str,
+) -> io::Result<()> {
+    out.write_all(b"<div class=\"stat\"><span class=\"stat-label\">")?;
+    write_escaped(out, label)?;
+    out.write_all(b"</span><span class=\"stat-value\">")?;
+    write_escaped(out, value)?;
+    out.write_all(b"</span></div>\n")
 }
 
-fn render_message(out: &mut String, turn_num: usize, message: &Message) {
+fn write_message(
+    out: &mut impl Write,
+    turn_num: usize,
+    message: &Message,
+    tz: &jiff::tz::TimeZone,
+) -> io::Result<()> {
     let role_class = role_css_class(&message.role);
     let role_label = display_role(message);
-    let _ = writeln!(
+    writeln!(
         out,
         "<article class=\"turn turn-{role_class}\" id=\"turn-{turn_num}\">"
-    );
-    out.push_str("<header class=\"turn-header\">\n");
-    out.push_str("<div class=\"turn-identity\">\n");
-    let _ = writeln!(
+    )?;
+    out.write_all(b"<header class=\"turn-header\">\n")?;
+    out.write_all(b"<div class=\"turn-identity\">\n")?;
+    writeln!(
         out,
         "<a class=\"turn-anchor\" href=\"#turn-{turn_num}\">#{turn_num}</a>"
-    );
-    let _ = write!(out, "<span class=\"role-badge role-{role_class}\">");
-    push_escaped(out, &role_label);
-    out.push_str("</span>\n");
+    )?;
+    write!(out, "<span class=\"role-badge role-{role_class}\">")?;
+    write_escaped(out, &role_label)?;
+    out.write_all(b"</span>\n")?;
     if let Some(model) = message_model(message) {
-        out.push_str("<span class=\"turn-model\">");
-        push_escaped(out, &render::safe_line(model));
-        out.push_str("</span>\n");
+        out.write_all(b"<span class=\"turn-model\">")?;
+        write_escaped(out, &render::safe_line(model))?;
+        out.write_all(b"</span>\n")?;
     }
-    out.push_str("</div>\n");
+    out.write_all(b"</div>\n")?;
 
-    out.push_str("<div class=\"turn-meta\">\n");
-    if let Some(ts) = format_ms(message.time_created) {
-        out.push_str("<time class=\"turn-time\">");
-        push_escaped(out, &ts);
-        out.push_str("</time>\n");
-    }
-    out.push_str("</div>\n</header>\n");
+    out.write_all(b"<div class=\"turn-meta\">\n")?;
+    write_ms(out, message.time_created, tz)?;
+    out.write_all(b"</div>\n</header>\n")?;
 
-    out.push_str("<div class=\"turn-body\">\n");
+    out.write_all(b"<div class=\"turn-body\">\n")?;
     if message.parts.is_empty() {
-        out.push_str("<p class=\"muted\">(empty message)</p>\n");
+        out.write_all(b"<p class=\"muted\">(empty message)</p>\n")?;
     } else {
         for part in &message.parts {
-            render_part(out, part);
+            write_part(out, part)?;
         }
     }
-    out.push_str("</div>\n</article>\n");
+    out.write_all(b"</div>\n</article>\n")
 }
 
-fn render_part(out: &mut String, part: &Part) {
+fn has_visible_chars(text: &str) -> bool {
+    text.chars().any(|c| !c.is_whitespace())
+}
+
+fn write_part(out: &mut impl Write, part: &Part) -> io::Result<()> {
     match part {
         Part::Text(text) => {
-            if !text.text.trim().is_empty() {
-                out.push_str("<div class=\"part part-text\">\n");
-                render_rich_text(out, &text.text);
-                out.push_str("</div>\n");
+            if has_visible_chars(&text.text) {
+                out.write_all(b"<div class=\"part part-text\">\n")?;
+                write_rich_text(out, &text.text)?;
+                out.write_all(b"</div>\n")?;
             }
+            Ok(())
         }
         Part::Reasoning(reasoning) => {
-            if !reasoning.text.trim().is_empty() {
+            if has_visible_chars(&reasoning.text) {
                 let chars = reasoning.text.chars().count();
-                out.push_str(
-                    "<details class=\"collapsible part-reasoning\">\n\
-                     <summary><span class=\"summary-tag\">Reasoning</span>\
-                     <span class=\"summary-meta\">",
-                );
-                let _ = write!(out, "{chars} chars");
-                out.push_str(
-                    "</span></summary>\n<div class=\"details-body\">\n",
-                );
-                render_rich_text(out, &reasoning.text);
-                out.push_str("</div>\n</details>\n");
+                out.write_all(
+                    b"<details class=\"collapsible part-reasoning\">\n\
+                      <summary><span class=\"summary-tag\">Reasoning</span>\
+                      <span class=\"summary-meta\">",
+                )?;
+                write!(out, "{chars} chars")?;
+                out.write_all(
+                    b"</span></summary>\n<div class=\"details-body\">\n",
+                )?;
+                write_rich_text(out, &reasoning.text)?;
+                out.write_all(b"</div>\n</details>\n")?;
             }
+            Ok(())
         }
-        Part::Plan(plan) => render_plan_part(out, plan),
-        Part::Tool(tool) => render_tool_part(out, tool),
-        Part::Image(image) => render_image_part(out, image),
-        Part::StepStart(step) => render_step_part(out, "Step start", step),
-        Part::StepFinish(step) => render_step_part(out, "Step finish", step),
-        Part::Unknown(unknown) => render_unknown_part(out, unknown),
+        Part::Plan(plan) => write_plan_part(out, plan),
+        Part::Tool(tool) => write_tool_part(out, tool),
+        Part::Image(image) => write_image_part(out, image),
+        Part::StepStart(step) => write_step_part(out, "Step start", step),
+        Part::StepFinish(step) => write_step_part(out, "Step finish", step),
+        Part::Unknown(unknown) => write_unknown_part(out, unknown),
     }
 }
 
-fn render_plan_part(out: &mut String, plan: &PlanPart) {
-    out.push_str("<details class=\"collapsible part-plan\">\n<summary>");
-    out.push_str("<span class=\"summary-tag\">Plan</span>");
-    if !plan.approval_status.trim().is_empty() {
-        out.push_str("<span class=\"summary-meta\">");
-        push_escaped(out, &render::safe_line(&plan.approval_status));
-        out.push_str("</span>");
+fn write_plan_part(out: &mut impl Write, plan: &PlanPart) -> io::Result<()> {
+    out.write_all(b"<details class=\"collapsible part-plan\">\n<summary>")?;
+    out.write_all(b"<span class=\"summary-tag\">Plan</span>")?;
+    if has_visible_chars(&plan.approval_status) {
+        out.write_all(b"<span class=\"summary-meta\">")?;
+        write_escaped(out, &render::safe_line(&plan.approval_status))?;
+        out.write_all(b"</span>")?;
     }
-    out.push_str("</summary>\n<div class=\"details-body\">\n");
-    if !plan.input.trim().is_empty() {
-        render_rich_text(out, &plan.input);
+    out.write_all(b"</summary>\n<div class=\"details-body\">\n")?;
+    if has_visible_chars(&plan.input) {
+        write_rich_text(out, &plan.input)?;
     }
     if !plan.output.is_null() {
-        out.push_str("<div class=\"kv-label\">Output</div>\n");
-        render_json_value(out, &plan.output);
+        out.write_all(b"<div class=\"kv-label\">Output</div>\n")?;
+        write_json_value(out, &plan.output)?;
     }
-    out.push_str("</div>\n</details>\n");
+    out.write_all(b"</div>\n</details>\n")
 }
 
-fn render_tool_part(out: &mut String, tool: &ToolPart) {
+struct FilteredState<'a> {
+    state: &'a serde_json::Map<String, serde_json::Value>,
+    handled: &'a [&'static str],
+}
+
+impl serde::Serialize for FilteredState<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        for (k, v) in self.state {
+            if !self.handled.contains(&k.as_str())
+                && k.as_str() != "status"
+                && !v.is_null()
+            {
+                map.serialize_entry(k, v)?;
+            }
+        }
+        map.end()
+    }
+}
+
+fn write_tool_part(out: &mut impl Write, tool: &ToolPart) -> io::Result<()> {
     let status = tool
         .state
         .get("status")
@@ -355,42 +440,46 @@ fn render_tool_part(out: &mut String, tool: &ToolPart) {
         || status.eq_ignore_ascii_case("error");
 
     if is_error {
-        out.push_str("<details class=\"collapsible part-tool tool-error\">\n");
+        out.write_all(
+            b"<details class=\"collapsible part-tool tool-error\">\n",
+        )?;
     } else {
-        out.push_str("<details class=\"collapsible part-tool\">\n");
+        out.write_all(b"<details class=\"collapsible part-tool\">\n")?;
     }
-    out.push_str("<summary><span class=\"summary-tag\">Tool</span>");
-    out.push_str("<code class=\"tool-name\">");
-    push_escaped(out, &render::safe_line(&tool.tool));
-    out.push_str("</code>");
-    if !tool.title.trim().is_empty() && tool.title != tool.tool {
-        out.push_str("<span class=\"summary-title\">");
-        push_escaped(out, &render::safe_line(&tool.title));
-        out.push_str("</span>");
+    out.write_all(b"<summary><span class=\"summary-tag\">Tool</span>")?;
+    out.write_all(b"<code class=\"tool-name\">")?;
+    write_escaped(out, &render::safe_line(&tool.tool))?;
+    out.write_all(b"</code>")?;
+    if has_visible_chars(&tool.title) && tool.title != tool.tool {
+        out.write_all(b"<span class=\"summary-title\">")?;
+        write_escaped(out, &render::safe_line(&tool.title))?;
+        out.write_all(b"</span>")?;
     }
     if let Some(nickname) = &tool.nickname
-        && !nickname.trim().is_empty()
+        && has_visible_chars(nickname)
     {
-        out.push_str("<span class=\"summary-meta\">");
-        push_escaped(out, &render::safe_line(nickname));
-        out.push_str("</span>");
+        out.write_all(b"<span class=\"summary-meta\">")?;
+        write_escaped(out, &render::safe_line(nickname))?;
+        out.write_all(b"</span>")?;
     }
     if is_error {
-        out.push_str("<span class=\"status-pill status-error\">error</span>");
+        out.write_all(
+            b"<span class=\"status-pill status-error\">error</span>",
+        )?;
     } else if !status.is_empty() {
-        out.push_str("<span class=\"status-pill\">");
-        push_escaped(out, &render::safe_line(status));
-        out.push_str("</span>");
+        out.write_all(b"<span class=\"status-pill\">")?;
+        write_escaped(out, &render::safe_line(status))?;
+        out.write_all(b"</span>")?;
     }
-    out.push_str("</summary>\n<div class=\"details-body\">\n");
+    out.write_all(b"</summary>\n<div class=\"details-body\">\n")?;
 
-    if !tool.call_id.trim().is_empty() {
-        out.push_str("<div class=\"tool-meta-line\">Call ID: <code>");
-        push_escaped(out, &render::safe_line(&tool.call_id));
-        out.push_str("</code></div>\n");
+    if has_visible_chars(&tool.call_id) {
+        out.write_all(b"<div class=\"tool-meta-line\">Call ID: <code>")?;
+        write_escaped(out, &render::safe_line(&tool.call_id))?;
+        out.write_all(b"</code></div>\n")?;
     }
 
-    let mut handled_keys: Vec<&str> = Vec::new();
+    let mut handled_keys: Vec<&'static str> = Vec::with_capacity(6);
     for (label, key) in [
         ("Input", "input"),
         ("Arguments", "arguments"),
@@ -403,29 +492,30 @@ fn render_tool_part(out: &mut String, tool: &ToolPart) {
             && !val.is_null()
         {
             handled_keys.push(key);
-            out.push_str("<div class=\"kv-label\">");
-            out.push_str(label);
-            out.push_str("</div>\n");
-            render_json_value(out, val);
+            out.write_all(b"<div class=\"kv-label\">")?;
+            out.write_all(label.as_bytes())?;
+            out.write_all(b"</div>\n")?;
+            write_json_value(out, val)?;
         }
     }
 
-    let remaining: serde_json::Map<String, serde_json::Value> = tool
-        .state
-        .iter()
-        .filter(|(k, v)| {
-            !handled_keys.contains(&k.as_str())
-                && k.as_str() != "status"
-                && !v.is_null()
-        })
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    if !remaining.is_empty() {
-        out.push_str("<div class=\"kv-label\">State</div>\n");
-        render_json_value(out, &serde_json::Value::Object(remaining));
+    let has_remaining = tool.state.iter().any(|(k, v)| {
+        !handled_keys.contains(&k.as_str())
+            && k.as_str() != "status"
+            && !v.is_null()
+    });
+    if has_remaining {
+        out.write_all(b"<div class=\"kv-label\">State</div>\n")?;
+        write_json_serializable(
+            out,
+            &FilteredState {
+                state: &tool.state,
+                handled: &handled_keys,
+            },
+        )?;
     }
 
-    out.push_str("</div>\n</details>\n");
+    out.write_all(b"</div>\n</details>\n")
 }
 
 fn safe_base64_payload<'a>(mime_type: &str, raw: &'a str) -> Option<&'a str> {
@@ -443,296 +533,583 @@ fn safe_base64_payload<'a>(mime_type: &str, raw: &'a str) -> Option<&'a str> {
     is_safe_base64(payload).then_some(payload)
 }
 
-fn render_image_part(out: &mut String, image: &ImagePart) {
+fn write_image_part(out: &mut impl Write, image: &ImagePart) -> io::Result<()> {
     let mime = image
         .mime_type
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    out.push_str("<div class=\"part part-image\">\n");
+    out.write_all(b"<div class=\"part part-image\">\n")?;
     if let (Some(mime_type), Some(raw_data)) = (mime, image.data.as_str())
         && is_safe_raster_mime(mime_type)
         && let Some(payload) = safe_base64_payload(mime_type, raw_data)
     {
-        out.push_str("<figure class=\"image-figure\"><img src=\"data:");
-        out.push_str(mime_type);
-        out.push_str(";base64,");
-        out.push_str(payload);
-        out.push_str("\" alt=\"Embedded session image\" loading=\"lazy\">");
-        out.push_str("<figcaption>");
-        push_escaped(out, mime_type);
-        out.push_str("</figcaption></figure>\n");
+        out.write_all(b"<figure class=\"image-figure\"><img src=\"data:")?;
+        out.write_all(mime_type.as_bytes())?;
+        out.write_all(b";base64,")?;
+        out.write_all(payload.as_bytes())?;
+        out.write_all(b"\" alt=\"Embedded session image\" loading=\"lazy\">")?;
+        out.write_all(b"<figcaption>")?;
+        write_escaped(out, mime_type)?;
+        out.write_all(b"</figcaption></figure>\n")?;
     } else {
-        out.push_str("<span class=\"attachment-pill\">Image");
+        out.write_all(b"<span class=\"attachment-pill\">Image")?;
         if let Some(mime_type) = mime {
-            out.push_str(": ");
-            push_escaped(out, &render::safe_line(mime_type));
+            out.write_all(b": ")?;
+            write_escaped(out, &render::safe_line(mime_type))?;
         }
-        out.push_str("</span>\n");
+        out.write_all(b"</span>\n")?;
     }
-    out.push_str("</div>\n");
+    out.write_all(b"</div>\n")
 }
 
-fn render_step_part(out: &mut String, label: &str, step: &StepPart) {
+fn write_step_part(
+    out: &mut impl Write,
+    label: &str,
+    step: &StepPart,
+) -> io::Result<()> {
     let has_reason = !step.reason.is_null()
-        && step.reason.as_str().is_none_or(|s| !s.trim().is_empty());
+        && step.reason.as_str().is_none_or(has_visible_chars);
     let has_tokens = !step.tokens.is_null();
     let has_cost = !step.cost.is_null();
     if !has_reason && !has_tokens && !has_cost {
-        return;
+        return Ok(());
     }
-    out.push_str("<div class=\"part part-step\"><span class=\"step-label\">");
-    out.push_str(label);
-    out.push_str("</span>");
+    out.write_all(
+        b"<div class=\"part part-step\"><span class=\"step-label\">",
+    )?;
+    out.write_all(label.as_bytes())?;
+    out.write_all(b"</span>")?;
     if has_reason {
-        out.push_str(" <span class=\"step-detail\">");
+        out.write_all(b" <span class=\"step-detail\">")?;
         if let Some(text) = step.reason.as_str() {
-            push_escaped(out, &render::safe_line(text));
+            write_escaped(out, &render::safe_line(text))?;
         } else {
-            push_escaped(out, &render::safe_line(&step.reason.to_string()));
+            write_escaped(out, &render::safe_line(&step.reason.to_string()))?;
         }
-        out.push_str("</span>");
+        out.write_all(b"</span>")?;
     }
     if has_cost {
-        out.push_str(" <span class=\"step-detail\">cost: ");
-        push_escaped(out, &render::safe_line(&step.cost.to_string()));
-        out.push_str("</span>");
+        out.write_all(b" <span class=\"step-detail\">cost: ")?;
+        write_escaped(out, &render::safe_line(&step.cost.to_string()))?;
+        out.write_all(b"</span>")?;
     }
-    out.push_str("</div>\n");
+    out.write_all(b"</div>\n")
 }
 
-fn render_unknown_part(out: &mut String, unknown: &UnknownPart) {
-    out.push_str("<details class=\"collapsible part-unknown\">\n<summary>");
-    out.push_str("<span class=\"summary-tag\">Event</span><code>");
-    push_escaped(out, &render::safe_line(&unknown.kind));
-    out.push_str("</code></summary>\n<div class=\"details-body\">\n");
+fn write_unknown_part(
+    out: &mut impl Write,
+    unknown: &UnknownPart,
+) -> io::Result<()> {
+    out.write_all(b"<details class=\"collapsible part-unknown\">\n<summary>")?;
+    out.write_all(b"<span class=\"summary-tag\">Event</span><code>")?;
+    write_escaped(out, &render::safe_line(&unknown.kind))?;
+    out.write_all(b"</code></summary>\n<div class=\"details-body\">\n")?;
     if let Some(data) = &unknown.data {
-        render_json_value(out, data);
+        write_json_value(out, data)?;
     } else {
-        out.push_str("<p class=\"muted\">(no payload)</p>\n");
+        out.write_all(b"<p class=\"muted\">(no payload)</p>\n")?;
     }
-    out.push_str("</div>\n</details>\n");
+    out.write_all(b"</div>\n</details>\n")
 }
 
-fn render_json_value(out: &mut String, value: &serde_json::Value) {
-    out.push_str("<pre class=\"code-block\"><code>");
-    match value {
-        serde_json::Value::String(text) => {
-            push_escaped(out, &render::safe_body(text));
-        }
-        other => {
-            let pretty = serde_json::to_string_pretty(other)
-                .unwrap_or_else(|_| other.to_string());
-            push_escaped(out, &render::safe_body(&pretty));
-        }
+fn write_json_value(
+    out: &mut impl Write,
+    value: &serde_json::Value,
+) -> io::Result<()> {
+    if let serde_json::Value::String(text) = value {
+        out.write_all(b"<pre class=\"code-block\"><code>")?;
+        write_safe_escaped(out, text)?;
+        return out.write_all(b"</code></pre>\n");
     }
-    out.push_str("</code></pre>\n");
+    write_json_serializable(out, value)
 }
 
-/// Renders Markdown-lite text safely: fenced code blocks, inline code,
-/// headings, bullet lists, and paragraphs. Every character of untrusted text
-/// is strictly HTML-escaped.
-fn render_rich_text(out: &mut String, raw: &str) {
-    let safe = render::safe_body(raw);
-    let lines: Vec<&str> = safe.split('\n').collect();
-    let mut i = 0;
-    let mut paragraph: Vec<&str> = Vec::new();
+fn write_json_serializable(
+    out: &mut impl Write,
+    value: &impl serde::Serialize,
+) -> io::Result<()> {
+    out.write_all(b"<pre class=\"code-block\"><code>")?;
+    let mut writer = SafeHtmlWriter::new(out);
+    serde_json::to_writer_pretty(&mut writer, value)
+        .map_err(io::Error::from)?;
+    writer.finish()?;
+    out.write_all(b"</code></pre>\n")
+}
 
-    while i < lines.len() {
-        let line = lines[i];
-        let trimmed = line.trim_start();
+/// Streams Markdown-lite text safely without intermediate copies: fenced code
+/// blocks, inline code, headings, bullet lists, and paragraphs.
+fn write_rich_text(out: &mut impl Write, raw: &str) -> io::Result<()> {
+    let mut lines = raw.split('\n').peekable();
+    let mut in_paragraph = false;
 
-        // Fenced code block (``` or ~~~)
-        if let Some((fence_char, fence_len, lang)) = parse_fence_open(trimmed) {
-            flush_paragraph(out, &mut paragraph);
-            i += 1;
-            let mut code_lines: Vec<&str> = Vec::new();
-            while i < lines.len() {
-                if is_fence_close(lines[i].trim_start(), fence_char, fence_len)
-                {
-                    i += 1;
+    while let Some(line) = lines.next() {
+        let first_visible = skip_ws_and_unsafe(line);
+
+        if first_visible.is_empty() {
+            if in_paragraph {
+                out.write_all(b"</p>\n")?;
+                in_paragraph = false;
+            }
+            continue;
+        }
+
+        let lead = first_visible.as_bytes()[0];
+        if matches!(lead, b'`' | b'~')
+            && let Some((fence_char, fence_len, lang)) =
+                parse_fence_open_safe(first_visible)
+        {
+            if in_paragraph {
+                out.write_all(b"</p>\n")?;
+                in_paragraph = false;
+            }
+            out.write_all(b"<div class=\"code-wrap\">")?;
+            if !lang.is_empty() {
+                out.write_all(b"<div class=\"code-lang\">")?;
+                write_escaped(out, &lang)?;
+                out.write_all(b"</div>")?;
+            }
+            out.write_all(b"<pre class=\"code-block\"><code")?;
+            if !lang.is_empty() {
+                out.write_all(b" class=\"language-")?;
+                write_escaped(out, &lang)?;
+                out.write_all(b"\"")?;
+            }
+            out.write_all(b">")?;
+            let mut emitted_line = false;
+            for code_line in lines.by_ref() {
+                if is_fence_close_safe(code_line, fence_char, fence_len) {
                     break;
                 }
-                code_lines.push(lines[i]);
-                i += 1;
+                if emitted_line {
+                    out.write_all(b"\n")?;
+                }
+                write_safe_escaped(out, code_line)?;
+                emitted_line = true;
             }
-            out.push_str("<div class=\"code-wrap\">");
-            if !lang.is_empty() {
-                out.push_str("<div class=\"code-lang\">");
-                push_escaped(out, lang);
-                out.push_str("</div>");
-            }
-            out.push_str("<pre class=\"code-block\"><code");
-            if !lang.is_empty() {
-                out.push_str(" class=\"language-");
-                push_escaped(out, lang);
-                out.push('"');
-            }
-            out.push('>');
-            push_escaped(out, &code_lines.join("\n"));
-            out.push_str("</code></pre></div>\n");
+            out.write_all(b"</code></pre></div>\n")?;
             continue;
         }
 
-        if trimmed.is_empty() {
-            flush_paragraph(out, &mut paragraph);
-            i += 1;
-            continue;
-        }
-
-        // Heading (# .. ###)
-        if let Some((level, heading)) = parse_heading(trimmed) {
-            flush_paragraph(out, &mut paragraph);
-            let tag = match level {
-                1 => "h2",
-                2 => "h3",
-                _ => "h4",
+        if lead == b'#'
+            && let Some((level, heading)) = parse_heading_safe(first_visible)
+        {
+            if in_paragraph {
+                out.write_all(b"</p>\n")?;
+                in_paragraph = false;
+            }
+            let (open_tag, close_tag): (&[u8], &[u8]) = match level {
+                1 => (b"<h2 class=\"md-heading\">", b"</h2>\n"),
+                2 => (b"<h3 class=\"md-heading\">", b"</h3>\n"),
+                _ => (b"<h4 class=\"md-heading\">", b"</h4>\n"),
             };
-            let _ = write!(out, "<{tag} class=\"md-heading\">");
-            render_inline(out, heading);
-            let _ = writeln!(out, "</{tag}>");
-            i += 1;
+            out.write_all(open_tag)?;
+            write_inline_safe(out, heading)?;
+            out.write_all(close_tag)?;
             continue;
         }
 
-        // Unordered list items
-        if is_bullet_item(trimmed) {
-            flush_paragraph(out, &mut paragraph);
-            out.push_str("<ul class=\"md-list\">\n");
-            while i < lines.len() {
-                let item_trimmed = lines[i].trim_start();
-                if let Some(rest) = strip_bullet(item_trimmed) {
-                    out.push_str("<li>");
-                    render_inline(out, rest);
-                    out.push_str("</li>\n");
-                    i += 1;
+        if matches!(lead, b'-' | b'*')
+            && let Some(rest) = strip_bullet_safe(first_visible)
+        {
+            if in_paragraph {
+                out.write_all(b"</p>\n")?;
+                in_paragraph = false;
+            }
+            out.write_all(b"<ul class=\"md-list\">\n<li>")?;
+            write_inline_safe(out, rest)?;
+            out.write_all(b"</li>\n")?;
+            while let Some(&next_line) = lines.peek() {
+                let next_visible = skip_ws_and_unsafe(next_line);
+                if let Some(next_rest) = strip_bullet_safe(next_visible) {
+                    let _ = lines.next();
+                    out.write_all(b"<li>")?;
+                    write_inline_safe(out, next_rest)?;
+                    out.write_all(b"</li>\n")?;
                 } else {
                     break;
                 }
             }
-            out.push_str("</ul>\n");
+            out.write_all(b"</ul>\n")?;
             continue;
         }
 
-        paragraph.push(line);
-        i += 1;
-    }
-
-    flush_paragraph(out, &mut paragraph);
-}
-
-fn flush_paragraph(out: &mut String, paragraph: &mut Vec<&str>) {
-    if paragraph.is_empty() {
-        return;
-    }
-    out.push_str("<p>");
-    for (idx, line) in paragraph.iter().enumerate() {
-        if idx > 0 {
-            out.push_str("<br>\n");
+        if in_paragraph {
+            out.write_all(b"<br>\n")?;
+        } else {
+            out.write_all(b"<p>")?;
+            in_paragraph = true;
         }
-        render_inline(out, line);
+        write_inline_safe(out, line)?;
     }
-    out.push_str("</p>\n");
-    paragraph.clear();
+
+    if in_paragraph {
+        out.write_all(b"</p>\n")?;
+    }
+    Ok(())
 }
 
 /// Renders inline code spans (`...`) with strict HTML escaping on both code
 /// and surrounding text.
-fn render_inline(out: &mut String, text: &str) {
+fn write_inline_safe(out: &mut impl Write, text: &str) -> io::Result<()> {
     let mut rest = text;
     while let Some(start) = rest.find('`') {
-        push_escaped(out, &rest[..start]);
+        write_safe_escaped(out, &rest[..start])?;
         let after_tick = &rest[start + 1..];
         if let Some(end) = after_tick.find('`') {
-            out.push_str("<code class=\"inline-code\">");
-            push_escaped(out, &after_tick[..end]);
-            out.push_str("</code>");
+            out.write_all(b"<code class=\"inline-code\">")?;
+            write_safe_escaped(out, &after_tick[..end])?;
+            out.write_all(b"</code>")?;
             rest = &after_tick[end + 1..];
         } else {
-            out.push('`');
+            out.write_all(b"`")?;
             rest = after_tick;
         }
     }
-    push_escaped(out, rest);
+    write_safe_escaped(out, rest)
 }
 
-fn parse_fence_open(trimmed: &str) -> Option<(char, usize, &str)> {
+fn skip_ws_and_unsafe(mut s: &str) -> &str {
+    loop {
+        let Some(ch) = s.chars().next() else {
+            return s;
+        };
+        if ch.is_whitespace() || render::unsafe_char(ch) {
+            s = &s[ch.len_utf8()..];
+        } else {
+            return s;
+        }
+    }
+}
+
+fn trim_end_ws_and_unsafe(mut s: &str) -> &str {
+    loop {
+        let Some(ch) = s.chars().next_back() else {
+            return s;
+        };
+        if ch.is_whitespace() || render::unsafe_char(ch) {
+            s = &s[..s.len() - ch.len_utf8()];
+        } else {
+            return s;
+        }
+    }
+}
+
+fn skip_unsafe_only(mut s: &str) -> &str {
+    loop {
+        let Some(ch) = s.chars().next() else {
+            return s;
+        };
+        if render::unsafe_char(ch) {
+            s = &s[ch.len_utf8()..];
+        } else {
+            return s;
+        }
+    }
+}
+
+fn parse_fence_open_safe(trimmed: &str) -> Option<(char, usize, Cow<'_, str>)> {
     let first = trimmed.chars().next()?;
     if first != '`' && first != '~' {
         return None;
     }
-    let count = trimmed.chars().take_while(|&c| c == first).count();
+    let mut count = 0usize;
+    let mut rest = trimmed;
+    while let Some(ch) = rest.chars().next() {
+        if ch == first {
+            count += 1;
+            rest = &rest[ch.len_utf8()..];
+        } else if render::unsafe_char(ch) {
+            rest = &rest[ch.len_utf8()..];
+        } else {
+            break;
+        }
+    }
     if count < 3 {
         return None;
     }
-    let info = trimmed[count..].trim();
+    let info = trim_end_ws_and_unsafe(skip_ws_and_unsafe(rest));
     if first == '`' && info.contains('`') {
         return None;
     }
-    let lang = info.split_whitespace().next().unwrap_or("");
+    let mut token_end = info.len();
+    let mut has_unsafe = false;
+    for (idx, ch) in info.char_indices() {
+        if ch.is_whitespace() {
+            token_end = idx;
+            break;
+        }
+        if render::unsafe_char(ch) {
+            has_unsafe = true;
+        }
+    }
+    let token = &info[..token_end];
+    let lang = if has_unsafe {
+        Cow::Owned(render::safe_body(token))
+    } else {
+        Cow::Borrowed(token)
+    };
     Some((first, count, lang))
 }
 
-fn is_fence_close(trimmed: &str, fence_char: char, min_len: usize) -> bool {
-    let count = trimmed.chars().take_while(|&c| c == fence_char).count();
-    count >= min_len && trimmed[count..].trim().is_empty()
-}
-
-fn parse_heading(trimmed: &str) -> Option<(usize, &str)> {
-    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
-    if (1..=3).contains(&hashes)
-        && trimmed.as_bytes().get(hashes) == Some(&b' ')
-    {
-        Some((hashes, trimmed[hashes + 1..].trim()))
-    } else {
-        None
+fn is_fence_close_safe(line: &str, fence_char: char, min_len: usize) -> bool {
+    let mut rest = skip_ws_and_unsafe(line);
+    if !rest.starts_with(fence_char) {
+        return false;
     }
+    let mut count = 0usize;
+    while let Some(ch) = rest.chars().next() {
+        if ch == fence_char {
+            count += 1;
+            rest = &rest[ch.len_utf8()..];
+        } else if render::unsafe_char(ch) {
+            rest = &rest[ch.len_utf8()..];
+        } else {
+            break;
+        }
+    }
+    count >= min_len && skip_ws_and_unsafe(rest).is_empty()
 }
 
-fn is_bullet_item(trimmed: &str) -> bool {
-    strip_bullet(trimmed).is_some()
+fn parse_heading_safe(trimmed: &str) -> Option<(usize, &str)> {
+    let mut hashes = 0usize;
+    let mut rest = trimmed;
+    while let Some(ch) = rest.chars().next() {
+        if ch == '#' {
+            hashes += 1;
+            rest = &rest[1..];
+            if hashes > 3 {
+                return None;
+            }
+        } else if render::unsafe_char(ch) {
+            rest = &rest[ch.len_utf8()..];
+        } else {
+            break;
+        }
+    }
+    if !(1..=3).contains(&hashes) {
+        return None;
+    }
+    let after_space = rest.strip_prefix(' ')?;
+    Some((
+        hashes,
+        trim_end_ws_and_unsafe(skip_ws_and_unsafe(after_space)),
+    ))
 }
 
-fn strip_bullet(trimmed: &str) -> Option<&str> {
-    trimmed
-        .strip_prefix("- ")
-        .or_else(|| trimmed.strip_prefix("* "))
+fn strip_bullet_safe(trimmed: &str) -> Option<&str> {
+    let after_marker = trimmed
+        .strip_prefix('-')
+        .or_else(|| trimmed.strip_prefix('*'))?;
+    skip_unsafe_only(after_marker).strip_prefix(' ')
 }
+
+const SAFE_HTML_TABLE: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        if b < 0x80 {
+            let safe_ascii = (b >= 0x20 && b != 0x7f)
+                || b == b'\t' as usize
+                || b == b'\n' as usize;
+            if !safe_ascii
+                || b == b'&' as usize
+                || b == b'<' as usize
+                || b == b'>' as usize
+                || b == b'"' as usize
+                || b == b'\'' as usize
+            {
+                table[b] = 1;
+            }
+        } else if b == 0xC2 || b == 0xD8 || b == 0xE2 {
+            table[b] = 2;
+        }
+        b += 1;
+    }
+    table
+};
 
 pub fn escape_html(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    push_escaped(&mut out, text);
-    out
+    let mut out = Vec::with_capacity(text.len());
+    write_escaped(&mut out, text).expect("writing to Vec<u8> cannot fail");
+    String::from_utf8(out).expect("escape_html emits valid UTF-8")
 }
 
-fn push_escaped(out: &mut String, text: &str) {
+fn write_escaped(out: &mut impl Write, text: &str) -> io::Result<()> {
+    let bytes = text.as_bytes();
     let mut last = 0;
-    for (idx, ch) in text.char_indices() {
-        let replacement = match ch {
-            '&' => "&amp;",
-            '<' => "&lt;",
-            '>' => "&gt;",
-            '"' => "&quot;",
-            '\'' => "&#39;",
+    for (idx, &b) in bytes.iter().enumerate() {
+        let replacement: &[u8] = match b {
+            b'&' => b"&amp;",
+            b'<' => b"&lt;",
+            b'>' => b"&gt;",
+            b'"' => b"&quot;",
+            b'\'' => b"&#39;",
             _ => continue,
         };
         if last < idx {
-            out.push_str(&text[last..idx]);
+            out.write_all(&bytes[last..idx])?;
         }
-        out.push_str(replacement);
-        last = idx + ch.len_utf8();
+        out.write_all(replacement)?;
+        last = idx + 1;
     }
-    if last < text.len() {
-        out.push_str(&text[last..]);
+    if last < bytes.len() {
+        out.write_all(&bytes[last..])?;
+    }
+    Ok(())
+}
+
+fn write_safe_escaped(out: &mut impl Write, text: &str) -> io::Result<()> {
+    write_safe_escaped_bytes(out, text.as_bytes())
+}
+
+fn write_safe_escaped_bytes(
+    out: &mut impl Write,
+    bytes: &[u8],
+) -> io::Result<()> {
+    let len = bytes.len();
+    let mut start = 0;
+    let mut i = 0;
+    while i < len {
+        let class = SAFE_HTML_TABLE[usize::from(bytes[i])];
+        if class == 0 {
+            i += 1;
+            continue;
+        }
+        if class == 2 {
+            let skip = render::unsafe_byte_len(bytes, i);
+            if skip == 0 {
+                i += 1;
+                continue;
+            }
+            if start < i {
+                out.write_all(&bytes[start..i])?;
+            }
+            i += skip;
+            start = i;
+            continue;
+        }
+        if start < i {
+            out.write_all(&bytes[start..i])?;
+        }
+        match bytes[i] {
+            b'&' => out.write_all(b"&amp;")?,
+            b'<' => out.write_all(b"&lt;")?,
+            b'>' => out.write_all(b"&gt;")?,
+            b'"' => out.write_all(b"&quot;")?,
+            b'\'' => out.write_all(b"&#39;")?,
+            _ => {}
+        }
+        i += 1;
+        start = i;
+    }
+    if start < len {
+        out.write_all(&bytes[start..])?;
+    }
+    Ok(())
+}
+
+const fn needs_more_unsafe_utf8(slice: &[u8]) -> bool {
+    matches!(slice, [0xC2 | 0xD8 | 0xE2] | [0xE2, 0x80 | 0x81])
+}
+
+fn trailing_incomplete_unsafe(buf: &[u8]) -> usize {
+    let len = buf.len();
+    if len >= 2 && buf[len - 2] == 0xE2 && matches!(buf[len - 1], 0x80 | 0x81) {
+        2
+    } else {
+        usize::from(len >= 1 && matches!(buf[len - 1], 0xC2 | 0xD8 | 0xE2))
+    }
+}
+
+struct SafeHtmlWriter<'a, W: Write> {
+    inner: &'a mut W,
+    pending: [u8; 3],
+    pending_len: usize,
+}
+
+impl<'a, W: Write> SafeHtmlWriter<'a, W> {
+    const fn new(inner: &'a mut W) -> Self {
+        Self {
+            inner,
+            pending: [0; 3],
+            pending_len: 0,
+        }
+    }
+
+    fn finish(mut self) -> io::Result<()> {
+        if self.pending_len > 0 {
+            write_safe_escaped_bytes(
+                self.inner,
+                &self.pending[..self.pending_len],
+            )?;
+            self.pending_len = 0;
+        }
+        Ok(())
+    }
+}
+
+impl<W: Write> Write for SafeHtmlWriter<'_, W> {
+    fn write(&mut self, mut buf: &[u8]) -> io::Result<usize> {
+        let total = buf.len();
+        if total == 0 {
+            return Ok(0);
+        }
+        if self.pending_len > 0 {
+            let expected = if self.pending[0] == 0xE2 { 3 } else { 2 };
+            let take = (expected - self.pending_len).min(buf.len());
+            let mut combined = [0u8; 3];
+            combined[..self.pending_len]
+                .copy_from_slice(&self.pending[..self.pending_len]);
+            combined[self.pending_len..self.pending_len + take]
+                .copy_from_slice(&buf[..take]);
+            let combined_len = self.pending_len + take;
+            if combined_len < expected
+                && needs_more_unsafe_utf8(&combined[..combined_len])
+            {
+                self.pending[..combined_len]
+                    .copy_from_slice(&combined[..combined_len]);
+                self.pending_len = combined_len;
+                return Ok(total);
+            }
+            self.pending_len = 0;
+            let skip = render::unsafe_byte_len(&combined[..combined_len], 0);
+            if skip == 0 {
+                write_safe_escaped_bytes(
+                    self.inner,
+                    &combined[..combined_len],
+                )?;
+            } else if skip < combined_len {
+                write_safe_escaped_bytes(
+                    self.inner,
+                    &combined[skip..combined_len],
+                )?;
+            }
+            buf = &buf[take..];
+        }
+        let tail = trailing_incomplete_unsafe(buf);
+        let body_end = buf.len() - tail;
+        if body_end > 0 {
+            write_safe_escaped_bytes(self.inner, &buf[..body_end])?;
+        }
+        if tail > 0 {
+            self.pending[..tail].copy_from_slice(&buf[body_end..]);
+            self.pending_len = tail;
+        }
+        Ok(total)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
     }
 }
 
 fn resolve_title<'a>(session: &'a Session, data: &'a SessionData) -> &'a str {
-    if !session.title.trim().is_empty() {
+    if has_visible_chars(&session.title) {
         &session.title
-    } else if !data.title.trim().is_empty() {
+    } else if has_visible_chars(&data.title) {
         &data.title
-    } else if !session.id.trim().is_empty() {
+    } else if has_visible_chars(&session.id) {
         &session.id
     } else {
         "Untitled Session"
@@ -740,7 +1117,7 @@ fn resolve_title<'a>(session: &'a Session, data: &'a SessionData) -> &'a str {
 }
 
 fn resolve_model(session: &Session, data: &SessionData) -> Option<String> {
-    if !session.model.trim().is_empty() {
+    if has_visible_chars(&session.model) {
         return Some(session.model.clone());
     }
     data.messages
@@ -758,7 +1135,7 @@ fn message_model(message: &Message) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-fn display_role(message: &Message) -> String {
+fn display_role(message: &Message) -> Cow<'_, str> {
     let base = match message.role.as_str() {
         "user" => "User",
         "assistant" => "Assistant",
@@ -772,11 +1149,11 @@ fn display_role(message: &Message) -> String {
     };
     if message.role == "assistant"
         && let Some(nickname) = &message.nickname
-        && !nickname.trim().is_empty()
+        && has_visible_chars(nickname)
     {
-        return format!("{base} ({})", render::safe_line(nickname));
+        return Cow::Owned(format!("{base} ({})", render::safe_line(nickname)));
     }
-    base.to_owned()
+    Cow::Borrowed(base)
 }
 
 fn role_css_class(role: &str) -> &'static str {
@@ -798,33 +1175,70 @@ fn turn_preview(message: &Message) -> String {
         .parts
         .iter()
         .find_map(|part| match part {
-            Part::Text(t) if !t.text.trim().is_empty() => Some(t.text.as_str()),
+            Part::Text(t) if has_visible_chars(&t.text) => {
+                Some(t.text.as_str())
+            }
             Part::Tool(tool) => Some(tool.tool.as_str()),
-            Part::Reasoning(r) if !r.text.trim().is_empty() => {
+            Part::Reasoning(r) if has_visible_chars(&r.text) => {
                 Some(r.text.as_str())
             }
-            Part::Plan(p) if !p.input.trim().is_empty() => {
+            Part::Plan(p) if has_visible_chars(&p.input) => {
                 Some(p.input.as_str())
             }
             _ => None,
         })
         .unwrap_or("");
-    let cleaned = render::safe_line(raw);
-    if cleaned.chars().count() > 60 {
-        format!("{}…", cleaned.chars().take(59).collect::<String>())
-    } else {
-        cleaned
-    }
+    render::safe_line_limit(raw, 60)
 }
 
-fn format_ms(ms: i64) -> Option<String> {
+fn write_ms(
+    out: &mut impl Write,
+    ms: i64,
+    tz: &jiff::tz::TimeZone,
+) -> io::Result<()> {
     if ms <= 0 {
-        return None;
+        return Ok(());
     }
-    let micros = ms.checked_mul(1_000)?;
-    Timestamp::from_microsecond(micros)
+    let Some(micros) = ms.checked_mul(1_000) else {
+        return Ok(());
+    };
+    if let Ok(ts) = jiff::Timestamp::from_microsecond(micros) {
+        let local = ts.to_zoned_datetime(tz.clone());
+        out.write_all(b"<time class=\"turn-time\">")?;
+        if cfg!(all(target_os = "linux", target_env = "gnu")) {
+            write!(
+                out,
+                "{}-{:02}-{:02} {:02}:{:02}:{:02}",
+                local.year(),
+                local.month(),
+                local.day(),
+                local.hour(),
+                local.minute(),
+                local.second(),
+            )?;
+        } else {
+            write!(
+                out,
+                "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+                local.year(),
+                local.month(),
+                local.day(),
+                local.hour(),
+                local.minute(),
+                local.second(),
+            )?;
+        }
+        return out.write_all(b"</time>\n");
+    }
+    if let Some(formatted) = Timestamp::from_microsecond(micros)
         .ok()
         .map(|ts| ts.format_local("%Y-%m-%d %H:%M:%S"))
+    {
+        out.write_all(b"<time class=\"turn-time\">")?;
+        write_escaped(out, &formatted)?;
+        out.write_all(b"</time>\n")?;
+    }
+    Ok(())
 }
 
 fn is_zero_number(num: &serde_json::Number) -> bool {
@@ -1107,6 +1521,8 @@ body {
   box-shadow: var(--shadow);
   scroll-margin-top: 64px;
   overflow: hidden;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 180px;
 }
 
 .turn-user {
@@ -1184,7 +1600,6 @@ body {
 .part-text p {
   margin: 0 0 12px;
   overflow-wrap: break-word;
-  text-wrap: pretty;
 }
 
 .md-heading {
@@ -1217,7 +1632,6 @@ h4.md-heading {
 .md-list li {
   margin-bottom: 4px;
   overflow-wrap: break-word;
-  text-wrap: pretty;
 }
 
 code,
@@ -1423,7 +1837,7 @@ pre {
 @media print {
   .toolbar { display: none; }
   body { background: #fff; color: #000; }
-  .turn { box-shadow: none; break-inside: avoid; }
+  .turn { box-shadow: none; break-inside: avoid; content-visibility: visible; }
 }"#;
 
 const SCRIPT: &str = r#"(function () {
@@ -1655,5 +2069,72 @@ mod tests {
         assert!(!html.contains("id=\"turn-1\""));
         assert!(html.contains("id=\"turn-2\""));
         assert!(!html.contains("id=\"turn-3\""));
+    }
+
+    #[test]
+    fn streaming_write_matches_render_and_handles_split_utf8_and_css() {
+        let session = sample_session("Streaming Demo");
+        let huge_text = format!(
+            "\x1b# Title <1>\r\n\r\nPara with `a & b` and \u{202e}bidi\r\nnext line\r\n\r\n\
+             \x1b- bullet 1\r\n* bullet 2\r\n\r\n```rust\r\nlet x = 1 < 2;\r\n```\r\n{}",
+            "word ".repeat(30_000)
+        );
+        let msg = Message::new(
+            "m1".into(),
+            "assistant",
+            1_768_478_400_000,
+            vec![
+                Part::text(huge_text, 0),
+                Part::tool(
+                    "Bash",
+                    "c1",
+                    serde_json::json!({
+                        "status": "completed",
+                        "input": "echo <ok>",
+                        "extra_meta": {"nested": "a\u{202e}&b\u{85}中文🎉"}
+                    }),
+                    0,
+                ),
+            ],
+        );
+        let data = sample_data(&session, vec![msg]);
+        let rendered =
+            render_session("codex://sess-html-1", "codex", &session, &data);
+        let mut streamed = Vec::new();
+        write_session(
+            &mut streamed,
+            "codex://sess-html-1",
+            "codex",
+            &session,
+            &data,
+        )
+        .unwrap();
+        assert_eq!(rendered.as_bytes(), streamed.as_slice());
+        assert!(
+            rendered.contains("<h2 class=\"md-heading\">Title &lt;1&gt;</h2>")
+        );
+        assert!(rendered.contains("<li>bullet 1</li>\n<li>bullet 2</li>"));
+        assert!(rendered.contains("let x = 1 &lt; 2;"));
+        assert!(rendered.contains("<div class=\"kv-label\">State</div>"));
+        assert!(rendered.contains("a&amp;b中文🎉"));
+        assert!(!rendered.contains('\u{202e}'));
+        assert!(!rendered.contains('\u{85}'));
+        assert!(rendered.contains("content-visibility: auto;"));
+        assert!(rendered.contains("contain-intrinsic-size: auto 180px;"));
+        assert!(rendered.contains("text-wrap: balance;"));
+        assert!(!rendered.contains("text-wrap: pretty;"));
+
+        let sample = "hi<>&\"'\x1b\u{85}\u{61c}\u{200e}\u{202e}\u{2066}\u{00a0}中文🎉end";
+        let mut one_shot = Vec::new();
+        write_safe_escaped(&mut one_shot, sample).unwrap();
+        let mut byte_by_byte = Vec::new();
+        {
+            let mut writer = SafeHtmlWriter::new(&mut byte_by_byte);
+            for b in sample.as_bytes() {
+                writer.write_all(&[*b]).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        assert_eq!(byte_by_byte, one_shot);
     }
 }

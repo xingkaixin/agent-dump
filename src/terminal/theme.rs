@@ -70,24 +70,41 @@ impl Deref for Theme {
     }
 }
 
+#[cfg(any(unix, test))]
+const PROBE_TOTAL_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(80);
+
 pub fn detect() {
-    let light = probe_terminal_light().unwrap_or_else(env_is_light);
+    let light = env_colorfgbg()
+        .or_else(probe_terminal_light)
+        .unwrap_or(false);
     MODE.store(
         if light { LIGHT_MODE } else { DARK_MODE },
         Ordering::Relaxed,
     );
 }
 
-fn env_is_light() -> bool {
-    std::env::var("COLORFGBG").is_ok_and(|value| parse_colorfgbg(&value))
+fn env_colorfgbg() -> Option<bool> {
+    std::env::var("COLORFGBG")
+        .ok()
+        .and_then(|value| parse_colorfgbg_opt(&value))
 }
 
-fn parse_colorfgbg(value: &str) -> bool {
+fn env_is_light() -> bool {
+    env_colorfgbg().unwrap_or(false)
+}
+
+fn parse_colorfgbg_opt(value: &str) -> Option<bool> {
     value
         .rsplit(';')
         .next()
         .and_then(|bg| bg.trim().parse::<u8>().ok())
-        .is_some_and(|bg| matches!(bg, 7 | 15))
+        .map(|bg| matches!(bg, 7 | 15))
+}
+
+#[cfg(test)]
+fn parse_colorfgbg(value: &str) -> bool {
+    parse_colorfgbg_opt(value).unwrap_or(false)
 }
 
 #[cfg(any(unix, test))]
@@ -197,7 +214,7 @@ fn probe_terminal_light() -> Option<bool> {
     use std::time::{Duration, Instant};
 
     const QUERY: &[u8] = b"\x1b]11;?\x07\x1b[c";
-    const TOTAL_TIMEOUT: Duration = Duration::from_secs(1);
+    const TOTAL_TIMEOUT: Duration = PROBE_TOTAL_TIMEOUT;
     const TAIL_TIMEOUT: Duration = Duration::from_millis(20);
     const MAX_BYTES: usize = 256;
 
@@ -282,7 +299,11 @@ pub fn badge(label: &str, color: Color) -> Span<'static> {
 
 #[cfg(test)]
 mod tests {
-    use super::{has_da1_end, parse_colorfgbg, parse_osc11};
+    use super::{
+        PROBE_TOTAL_TIMEOUT, has_da1_end, parse_colorfgbg, parse_colorfgbg_opt,
+        parse_osc11,
+    };
+    use std::time::Duration;
 
     #[test]
     fn parses_osc11_light_and_dark_responses() {
@@ -326,5 +347,16 @@ mod tests {
         assert!(parse_colorfgbg("0;default;7"));
         assert!(!parse_colorfgbg("15;0"));
         assert!(!parse_colorfgbg("default;default"));
+        assert_eq!(parse_colorfgbg_opt("0;15"), Some(true));
+        assert_eq!(parse_colorfgbg_opt("0;default;7"), Some(true));
+        assert_eq!(parse_colorfgbg_opt("15;0"), Some(false));
+        assert_eq!(parse_colorfgbg_opt("default;default"), None);
+        assert_eq!(parse_colorfgbg_opt(""), None);
+    }
+
+    #[test]
+    fn osc11_probe_timeout_is_tight() {
+        assert!(PROBE_TOTAL_TIMEOUT <= Duration::from_millis(100));
+        assert!(PROBE_TOTAL_TIMEOUT >= Duration::from_millis(50));
     }
 }
