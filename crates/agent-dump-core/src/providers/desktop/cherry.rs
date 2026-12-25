@@ -1,12 +1,16 @@
 use crate::compat::value::{integer, objects, string, text, truthy};
+use crate::providers::contract::{MessageUsageSample, build_session_usage};
 use crate::providers::desktop::{Cutoff, Kind, has_tables, timestamp};
 use crate::providers::error::ProviderError;
-use crate::providers::sqlite::connection::{has_column, rows};
+use crate::providers::sqlite::connection::{
+    ContentHash, Hasher64, has_column, rows,
+};
 use crate::session::timestamp::Timestamp;
+use crate::session::usage::{SessionUsage, UsageTotals};
 use crate::session::{
     ImagePart, Message, Part, Session, SessionData, Stats, TextPart,
 };
-use rusqlite::{Connection, types::ValueRef};
+use rusqlite::{Connection, ToSql, types::ValueRef};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -146,44 +150,139 @@ fn records_with_schema(
     id: Option<&str>,
     cutoff: Option<Cutoff>,
 ) -> crate::Result<Vec<Value>> {
-    let filter = if schema.has_session_deleted_at {
-        "WHERE s.deleted_at IS NULL"
-    } else {
-        ""
-    };
-    let topic = if schema.has_topic_last_activity {
+    let topic_activity = if schema.has_topic_last_activity {
         "last_activity_at"
     } else {
         "NULL"
     };
-    let session = if schema.has_session_last_activity {
+    let session_activity = if schema.has_session_last_activity {
         "s.last_activity_at"
     } else {
         "NULL"
     };
-    let (cutoff_clause, cutoff_value) = match cutoff {
-        None => ("", None),
-        Some(Cutoff::Created(value)) => ("AND created_at >= ?", Some(value)),
-        Some(Cutoff::Updated(value)) => (
-            "AND COALESCE(last_activity_at, updated_at) >= ?",
-            Some(value),
-        ),
+    if let Some(session_id) = id {
+        if let Some(raw_id) = session_id.strip_prefix("topic-") {
+            let mut clauses = vec!["id = ?", "deleted_at IS NULL"];
+            let mut params: Vec<&dyn rusqlite::ToSql> = vec![&raw_id];
+            let cutoff_value = match cutoff {
+                None => None,
+                Some(Cutoff::Created(value)) => {
+                    clauses.push("created_at >= ?");
+                    Some(value)
+                }
+                Some(Cutoff::Updated(value)) => {
+                    clauses.push(if schema.has_topic_last_activity {
+                        "COALESCE(last_activity_at, updated_at) >= ?"
+                    } else {
+                        "updated_at >= ?"
+                    });
+                    Some(value)
+                }
+            };
+            if let Some(value) = &cutoff_value {
+                params.push(value);
+            }
+            return rows(
+                connection,
+                &format!(
+                    "SELECT 'topic-' || id AS session_id, 'topic' AS kind, \
+                    id, name, created_at, updated_at, {topic_activity} AS \
+                    last_activity_at, active_node_id, NULL AS directory \
+                    FROM topic WHERE {}",
+                    clauses.join(" AND ")
+                ),
+                &params,
+            );
+        }
+        if let Some(raw_id) = session_id.strip_prefix("session-") {
+            let mut clauses = vec!["s.id = ?"];
+            if schema.has_session_deleted_at {
+                clauses.push("s.deleted_at IS NULL");
+            }
+            let mut params: Vec<&dyn rusqlite::ToSql> = vec![&raw_id];
+            let cutoff_value = match cutoff {
+                None => None,
+                Some(Cutoff::Created(value)) => {
+                    clauses.push("s.created_at >= ?");
+                    Some(value)
+                }
+                Some(Cutoff::Updated(value)) => {
+                    clauses.push(if schema.has_session_last_activity {
+                        "COALESCE(s.last_activity_at, s.updated_at) >= ?"
+                    } else {
+                        "s.updated_at >= ?"
+                    });
+                    Some(value)
+                }
+            };
+            if let Some(value) = &cutoff_value {
+                params.push(value);
+            }
+            return rows(
+                connection,
+                &format!(
+                    "SELECT 'session-' || s.id AS session_id, 'session' AS \
+                    kind, s.id, s.name, s.created_at, s.updated_at, \
+                    {session_activity} AS last_activity_at, NULL AS \
+                    active_node_id, w.path AS directory FROM agent_session s \
+                    LEFT JOIN agent_workspace w ON w.id = s.workspace_id \
+                    WHERE {}",
+                    clauses.join(" AND ")
+                ),
+                &params,
+            );
+        }
+        return Ok(Vec::new());
+    }
+
+    let mut topic_clauses = vec!["deleted_at IS NULL"];
+    let mut session_clauses = Vec::new();
+    if schema.has_session_deleted_at {
+        session_clauses.push("s.deleted_at IS NULL");
+    }
+    let cutoff_value = match cutoff {
+        None => None,
+        Some(Cutoff::Created(value)) => {
+            topic_clauses.push("created_at >= ?");
+            session_clauses.push("s.created_at >= ?");
+            Some(value)
+        }
+        Some(Cutoff::Updated(value)) => {
+            topic_clauses.push(if schema.has_topic_last_activity {
+                "COALESCE(last_activity_at, updated_at) >= ?"
+            } else {
+                "updated_at >= ?"
+            });
+            session_clauses.push(if schema.has_session_last_activity {
+                "COALESCE(s.last_activity_at, s.updated_at) >= ?"
+            } else {
+                "s.updated_at >= ?"
+            });
+            Some(value)
+        }
     };
-    let mut params: Vec<&dyn rusqlite::ToSql> = vec![&id, &id];
+    let mut params: Vec<&dyn rusqlite::ToSql> = Vec::new();
     if let Some(value) = &cutoff_value {
         params.push(value);
+        params.push(value);
     }
+    let topic_where = format!("WHERE {}", topic_clauses.join(" AND "));
+    let session_where = if session_clauses.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", session_clauses.join(" AND "))
+    };
     rows(
         connection,
         &format!(
             "SELECT * FROM (SELECT 'topic-' || id AS session_id, 'topic' AS \
-            kind, id, name, created_at, updated_at, {topic} AS \
+            kind, id, name, created_at, updated_at, {topic_activity} AS \
             last_activity_at, active_node_id, NULL AS directory FROM topic \
-            WHERE deleted_at IS NULL UNION ALL SELECT 'session-' || s.id, \
-            'session', s.id, s.name, s.created_at, s.updated_at, {session}, \
+            {topic_where} UNION ALL SELECT 'session-' || s.id, 'session', \
+            s.id, s.name, s.created_at, s.updated_at, {session_activity}, \
             NULL, w.path FROM agent_session s LEFT JOIN agent_workspace w ON \
-            w.id = s.workspace_id {filter}) WHERE (? IS NULL OR session_id = \
-            ?) {cutoff_clause} ORDER BY created_at DESC, session_id"
+            w.id = s.workspace_id {session_where}) ORDER BY created_at DESC, \
+            session_id"
         ),
         &params,
     )
@@ -218,10 +317,27 @@ fn title(row: &Value, messages: &[Message]) -> String {
         .unwrap_or_else(|| "Cherry Studio".into())
 }
 
+#[derive(Clone, Copy)]
+enum JsonCellRef<'a> {
+    Null,
+    Text(&'a str),
+    NonObject,
+}
+
 enum JsonCell {
     Null,
     Text(String),
     NonObject,
+}
+
+impl JsonCell {
+    fn as_ref(&self) -> JsonCellRef<'_> {
+        match self {
+            Self::Null => JsonCellRef::Null,
+            Self::Text(raw) => JsonCellRef::Text(raw),
+            Self::NonObject => JsonCellRef::NonObject,
+        }
+    }
 }
 
 struct DiscoveryMessage {
@@ -232,12 +348,27 @@ struct DiscoveryMessage {
     model_id: String,
     message_snapshot: JsonCell,
     stats: JsonCell,
+    row_hash: u64,
+}
+
+struct SessionSummary {
+    count: usize,
+    title: Option<String>,
+    model: String,
+    msg_hash: ContentHash,
 }
 
 fn read_text(cell: ValueRef<'_>) -> crate::Result<String> {
     Ok(match cell {
         ValueRef::Text(bytes) => std::str::from_utf8(bytes)?.to_owned(),
         _ => String::new(),
+    })
+}
+
+fn read_str(cell: ValueRef<'_>) -> crate::Result<&str> {
+    Ok(match cell {
+        ValueRef::Text(bytes) => std::str::from_utf8(bytes)?,
+        _ => "",
     })
 }
 
@@ -259,95 +390,304 @@ fn read_json_cell(cell: ValueRef<'_>) -> crate::Result<JsonCell> {
     })
 }
 
-fn load_agent_messages(
+fn read_json_cell_ref(cell: ValueRef<'_>) -> crate::Result<JsonCellRef<'_>> {
+    Ok(match cell {
+        ValueRef::Null => JsonCellRef::Null,
+        ValueRef::Text(bytes) => JsonCellRef::Text(std::str::from_utf8(bytes)?),
+        _ => JsonCellRef::NonObject,
+    })
+}
+
+fn hash_value_refs(values: &[ValueRef<'_>]) -> u64 {
+    let mut h = Hasher64::default();
+    for &value in values {
+        h.write_value_ref(value);
+    }
+    h.finish()
+}
+
+struct AgentStreamState {
+    session_id: String,
+    resolved_title: Option<String>,
+    count: usize,
+    last_model: Option<crate::Result<String>>,
+    msg_hash: ContentHash,
+}
+
+impl AgentStreamState {
+    fn new(session_id: String, explicit_title: Option<String>) -> Self {
+        Self {
+            session_id,
+            resolved_title: explicit_title,
+            count: 0,
+            last_model: None,
+            msg_hash: ContentHash::default(),
+        }
+    }
+
+    fn finish(self) -> (String, crate::Result<SessionSummary>) {
+        let model = match self.last_model {
+            Some(Ok(model)) => model,
+            Some(Err(err)) => return (self.session_id, Err(err)),
+            None => String::new(),
+        };
+        (
+            self.session_id,
+            Ok(SessionSummary {
+                count: self.count,
+                title: self.resolved_title,
+                model,
+                msg_hash: self.msg_hash,
+            }),
+        )
+    }
+}
+
+fn is_selective_agent_cutoff(
     connection: &Connection,
     schema: &Schema,
-    id: Option<&str>,
+    matched_count: usize,
+) -> crate::Result<bool> {
+    let count_sql = if schema.has_session_deleted_at {
+        "SELECT COUNT(*) FROM agent_session WHERE deleted_at IS NULL"
+    } else {
+        "SELECT COUNT(*) FROM agent_session"
+    };
+    let total: i64 = connection.query_row(count_sql, [], |r| r.get(0))?;
+    let total_usize = usize::try_from(total).unwrap_or(0);
+    Ok(matched_count.saturating_mul(2) < total_usize)
+}
+
+fn agent_summary_sql(
+    schema: &Schema,
+    has_deleted_at: bool,
+    cols: (&str, &str, &str),
+    has_raw_id: bool,
+    selective_cutoff: bool,
     cutoff: Option<Cutoff>,
-) -> crate::Result<HashMap<String, Vec<DiscoveryMessage>>> {
-    let has_deleted_at =
-        has_column(connection, "agent_session_message", "deleted_at")?;
-    let has_stats = has_column(connection, "agent_session_message", "stats")?;
-    let stats_col = if has_stats { "m.stats" } else { "NULL" };
+) -> String {
+    let (stats_col, status_col, updated_col) = cols;
+    if has_raw_id {
+        let m_deleted = if has_deleted_at {
+            "AND m.deleted_at IS NULL"
+        } else {
+            ""
+        };
+        return format!(
+            "SELECT m.session_id, m.id, m.role, m.data, m.model_id, \
+            m.message_snapshot, {stats_col}, {status_col}, {updated_col} \
+            FROM agent_session_message m WHERE m.session_id = ? {m_deleted} \
+            ORDER BY m.created_at, m.id"
+        );
+    }
+    if selective_cutoff {
+        let mut s_clauses = Vec::new();
+        if schema.has_session_deleted_at {
+            s_clauses.push("s.deleted_at IS NULL");
+        }
+        match cutoff {
+            Some(Cutoff::Created(_)) => s_clauses.push("s.created_at >= ?"),
+            Some(Cutoff::Updated(_)) => {
+                s_clauses.push(if schema.has_session_last_activity {
+                    "COALESCE(s.last_activity_at, s.updated_at) >= ?"
+                } else {
+                    "s.updated_at >= ?"
+                });
+            }
+            None => {}
+        }
+        let s_where = format!("WHERE {}", s_clauses.join(" AND "));
+        let m_where = if has_deleted_at {
+            "WHERE m.deleted_at IS NULL"
+        } else {
+            ""
+        };
+        // Drive from filtered agent_session IDs and sort only lightweight
+        // rowids so SQLite never buffers raw JSON blobs in a temp B-tree.
+        return format!(
+            "WITH matched_session AS MATERIALIZED (SELECT s.id FROM \
+            agent_session s {s_where}), ordered_msg AS MATERIALIZED (SELECT \
+            m.rowid AS msg_rowid FROM matched_session s CROSS JOIN \
+            agent_session_message m ON m.session_id = s.id {m_where} ORDER BY \
+            m.session_id, m.created_at, m.id) SELECT m.session_id, m.id, \
+            m.role, m.data, m.model_id, m.message_snapshot, {stats_col}, \
+            {status_col}, {updated_col} FROM ordered_msg o CROSS JOIN \
+            agent_session_message m ON m.rowid = o.msg_rowid"
+        );
+    }
     let mut clauses = Vec::new();
-    let mut params: Vec<&dyn rusqlite::ToSql> = Vec::new();
     if schema.has_session_deleted_at {
         clauses.push("s.deleted_at IS NULL");
     }
     if has_deleted_at {
         clauses.push("m.deleted_at IS NULL");
     }
-    if let Some(session_id) = &id {
-        clauses.push("('session-' || s.id) = ?");
-        params.push(session_id);
-    }
-    let cutoff_value = match cutoff {
-        None => None,
-        Some(Cutoff::Created(value)) => {
-            clauses.push("s.created_at >= ?");
-            Some(value)
-        }
-        Some(Cutoff::Updated(value)) => {
-            clauses.push(if schema.has_session_last_activity {
-                "COALESCE(s.last_activity_at, s.updated_at) >= ?"
-            } else {
-                "s.updated_at >= ?"
-            });
-            Some(value)
-        }
-    };
-    if let Some(value) = &cutoff_value {
-        params.push(value);
-    }
     let where_clause = if clauses.is_empty() {
         String::new()
     } else {
         format!("WHERE {}", clauses.join(" AND "))
     };
-    let sql = format!(
-        "SELECT m.session_id, m.role, m.data, m.model_id, m.message_snapshot, \
-        {stats_col} FROM agent_session_message m JOIN agent_session s ON s.id \
-        = m.session_id {where_clause} ORDER BY m.session_id, m.created_at, \
+    format!(
+        "SELECT m.session_id, m.id, m.role, m.data, m.model_id, \
+        m.message_snapshot, {stats_col}, {status_col}, {updated_col} \
+        FROM agent_session_message m JOIN agent_session s ON s.id = \
+        m.session_id {where_clause} ORDER BY m.session_id, m.created_at, \
         m.id"
-    );
-    let mut statement = connection.prepare(&sql)?;
-    let mut query_rows = statement.query(params.as_slice())?;
-    let mut grouped: HashMap<String, Vec<DiscoveryMessage>> = HashMap::new();
-    while let Some(row) = query_rows.next()? {
-        let session_id = read_text(row.get_ref(0)?)?;
-        grouped
-            .entry(session_id)
-            .or_default()
-            .push(DiscoveryMessage {
-                id: String::new(),
-                parent_id: None,
-                role: read_text(row.get_ref(1)?)?,
-                data: read_json_cell(row.get_ref(2)?)?,
-                model_id: read_text(row.get_ref(3)?)?,
-                message_snapshot: read_json_cell(row.get_ref(4)?)?,
-                stats: read_json_cell(row.get_ref(5)?)?,
-            });
-    }
-    Ok(grouped)
+    )
 }
 
-fn load_topic_messages(
+fn stream_agent_summaries(
     connection: &Connection,
     schema: &Schema,
     id: Option<&str>,
     cutoff: Option<Cutoff>,
-) -> crate::Result<HashMap<String, Vec<DiscoveryMessage>>> {
+    explicit_titles: &HashMap<&str, Option<String>>,
+) -> crate::Result<HashMap<String, crate::Result<SessionSummary>>> {
+    let has_deleted_at =
+        has_column(connection, "agent_session_message", "deleted_at")?;
+    let has_stats = has_column(connection, "agent_session_message", "stats")?;
+    let has_status = has_column(connection, "agent_session_message", "status")?;
+    let has_updated =
+        has_column(connection, "agent_session_message", "updated_at")?;
+    let cols = (
+        if has_stats { "m.stats" } else { "NULL" },
+        if has_status { "m.status" } else { "NULL" },
+        if has_updated { "m.updated_at" } else { "NULL" },
+    );
+
+    let raw_id = id.and_then(|s| s.strip_prefix("session-"));
+    let selective_cutoff = raw_id.is_none()
+        && cutoff.is_some()
+        && is_selective_agent_cutoff(
+            connection,
+            schema,
+            explicit_titles.len(),
+        )?;
+    let cutoff_value = match cutoff {
+        None => None,
+        Some(Cutoff::Created(value) | Cutoff::Updated(value)) => Some(value),
+    };
+    let mut params: Vec<&dyn rusqlite::ToSql> = Vec::new();
+    if let Some(raw_id) = &raw_id {
+        params.push(raw_id);
+    } else if selective_cutoff && let Some(value) = &cutoff_value {
+        params.push(value);
+    }
+    let sql = agent_summary_sql(
+        schema,
+        has_deleted_at,
+        cols,
+        raw_id.is_some(),
+        selective_cutoff,
+        cutoff,
+    );
+
+    let mut statement = connection.prepare(&sql)?;
+    let mut query_rows = statement.query(params.as_slice())?;
+    let mut summaries = HashMap::new();
+    let mut current: Option<AgentStreamState> = None;
+
+    while let Some(row) = query_rows.next()? {
+        let session_id = read_str(row.get_ref(0)?)?;
+        if !selective_cutoff
+            && raw_id.is_none()
+            && cutoff.is_some()
+            && !explicit_titles.contains_key(session_id)
+        {
+            continue;
+        }
+        if current
+            .as_ref()
+            .is_some_and(|state| state.session_id != session_id)
+            && let Some(prev) = current.take()
+        {
+            let (sid, summary) = prev.finish();
+            summaries.insert(sid, summary);
+        }
+        let state = current.get_or_insert_with(|| {
+            let explicit = explicit_titles.get(session_id).cloned().flatten();
+            AgentStreamState::new(session_id.to_owned(), explicit)
+        });
+        let id_ref = row.get_ref(1)?;
+        let role_ref = row.get_ref(2)?;
+        let data_ref = row.get_ref(3)?;
+        let model_id_ref = row.get_ref(4)?;
+        let snapshot_ref = row.get_ref(5)?;
+        let stats_ref = row.get_ref(6)?;
+        let status_ref = row.get_ref(7)?;
+        let updated_ref = row.get_ref(8)?;
+
+        state.msg_hash.mix(hash_value_refs(&[
+            id_ref,
+            role_ref,
+            data_ref,
+            model_id_ref,
+            snapshot_ref,
+            stats_ref,
+            status_ref,
+            updated_ref,
+        ]));
+
+        let role = read_str(role_ref)?;
+        let model_id = read_str(model_id_ref)?;
+        let snapshot = read_json_cell_ref(snapshot_ref)?;
+        if role == "assistant" {
+            match message_model_cell_ref(snapshot, model_id) {
+                Ok((candidate, _)) => {
+                    if truthy(&candidate) {
+                        state.last_model = Some(Ok(text(&candidate).into()));
+                    }
+                }
+                Err(err) => {
+                    state.last_model = Some(Err(err));
+                }
+            }
+        }
+        let data = read_json_cell_ref(data_ref)?;
+        let stats = read_json_cell_ref(stats_ref)?;
+        let need_title = state.resolved_title.is_none() && role == "user";
+        match classify_message_ref(
+            role, data, model_id, snapshot, stats, need_title,
+        ) {
+            MessageDisposition::Skip => {}
+            MessageDisposition::Count(user_text) => {
+                state.count += 1;
+                if let Some(candidate) = user_text {
+                    state.resolved_title = normalized_title(&candidate);
+                }
+            }
+        }
+    }
+    if let Some(last) = current {
+        let (sid, summary) = last.finish();
+        summaries.insert(sid, summary);
+    }
+    Ok(summaries)
+}
+
+fn stream_topic_summaries(
+    connection: &Connection,
+    schema: &Schema,
+    id: Option<&str>,
+    cutoff: Option<Cutoff>,
+    topic_meta: &HashMap<&str, (&str, Option<String>)>,
+) -> crate::Result<HashMap<String, crate::Result<SessionSummary>>> {
     let has_stats = has_column(connection, "message", "stats")?;
+    let has_status = has_column(connection, "message", "status")?;
+    let has_updated = has_column(connection, "message", "updated_at")?;
     let stats_col = if has_stats { "m.stats" } else { "NULL" };
+    let status_col = if has_status { "m.status" } else { "NULL" };
+    let updated_col = if has_updated { "m.updated_at" } else { "NULL" };
     let mut clauses = vec![
         "deleted_at IS NULL",
         "active_node_id IS NOT NULL",
         "active_node_id != ''",
     ];
     let mut params: Vec<&dyn rusqlite::ToSql> = Vec::new();
-    if let Some(session_id) = &id {
-        clauses.push("('topic-' || id) = ?");
-        params.push(session_id);
+    let raw_id = id.and_then(|s| s.strip_prefix("topic-"));
+    if let Some(raw_id) = &raw_id {
+        clauses.push("id = ?");
+        params.push(raw_id);
     }
     let cutoff_value = match cutoff {
         None => None,
@@ -368,6 +708,8 @@ fn load_topic_messages(
         params.push(value);
     }
     let topic_where = clauses.join(" AND ");
+    // Sort only lightweight (topic_id, id) pairs before joining message so
+    // rows stream grouped by topic_id without buffering m.data in a temp table.
     let sql = format!(
         "WITH RECURSIVE matched_topic(id, active_node_id) AS (SELECT id, \
         active_node_id FROM topic WHERE {topic_where}), branch(topic_id, id, \
@@ -375,27 +717,124 @@ fn load_topic_messages(
         JOIN matched_topic t ON m.topic_id = t.id AND m.id = t.active_node_id \
         WHERE m.deleted_at IS NULL UNION SELECT m.topic_id, m.id, m.parent_id \
         FROM message m JOIN branch b ON m.topic_id = b.topic_id AND m.id = \
-        b.parent_id WHERE m.deleted_at IS NULL) SELECT m.topic_id, m.id, \
-        m.parent_id, m.role, m.data, m.model_id, m.message_snapshot, \
-        {stats_col} FROM message m JOIN branch b ON m.topic_id = b.topic_id \
-        AND m.id = b.id"
+        b.parent_id WHERE m.deleted_at IS NULL), ordered_branch AS \
+        MATERIALIZED (SELECT topic_id, id FROM branch ORDER BY topic_id) \
+        SELECT b.topic_id, m.id, m.parent_id, m.role, m.data, m.model_id, \
+        m.message_snapshot, {stats_col}, {status_col}, {updated_col} FROM \
+        ordered_branch b CROSS JOIN message m ON m.id = b.id AND m.topic_id = \
+        b.topic_id"
     );
     let mut statement = connection.prepare(&sql)?;
     let mut query_rows = statement.query(params.as_slice())?;
-    let mut grouped: HashMap<String, Vec<DiscoveryMessage>> = HashMap::new();
+    let mut summaries = HashMap::new();
+    let mut current_topic: Option<String> = None;
+    let mut nodes: Vec<DiscoveryMessage> = Vec::new();
+
+    let flush_topic = |topic_id: String,
+                       nodes: &mut Vec<DiscoveryMessage>,
+                       summaries: &mut HashMap<
+        String,
+        crate::Result<SessionSummary>,
+    >| {
+        if let Some(&(active, ref explicit_title)) =
+            topic_meta.get(topic_id.as_str())
+        {
+            let outcome = resolve_topic_branch(&topic_id, active, nodes)
+                .and_then(|branch| {
+                    summarize_records(explicit_title.clone(), &branch)
+                });
+            summaries.insert(topic_id, outcome);
+        }
+        nodes.clear();
+    };
+
     while let Some(row) = query_rows.next()? {
-        let topic_id = read_text(row.get_ref(0)?)?;
-        grouped.entry(topic_id).or_default().push(DiscoveryMessage {
-            id: read_text(row.get_ref(1)?)?,
+        let topic_id = read_str(row.get_ref(0)?)?;
+        if current_topic.as_deref() != Some(topic_id) {
+            if let Some(prev) = current_topic.take() {
+                flush_topic(prev, &mut nodes, &mut summaries);
+            }
+            current_topic = Some(topic_id.to_owned());
+        }
+        let id_ref = row.get_ref(1)?;
+        let role_ref = row.get_ref(3)?;
+        let data_ref = row.get_ref(4)?;
+        let model_id_ref = row.get_ref(5)?;
+        let snapshot_ref = row.get_ref(6)?;
+        let stats_ref = row.get_ref(7)?;
+        let status_ref = row.get_ref(8)?;
+        let updated_ref = row.get_ref(9)?;
+        let row_hash = hash_value_refs(&[
+            id_ref,
+            role_ref,
+            data_ref,
+            model_id_ref,
+            snapshot_ref,
+            stats_ref,
+            status_ref,
+            updated_ref,
+        ]);
+        nodes.push(DiscoveryMessage {
+            id: read_text(id_ref)?,
             parent_id: read_parent_id(row.get_ref(2)?)?,
-            role: read_text(row.get_ref(3)?)?,
-            data: read_json_cell(row.get_ref(4)?)?,
-            model_id: read_text(row.get_ref(5)?)?,
-            message_snapshot: read_json_cell(row.get_ref(6)?)?,
-            stats: read_json_cell(row.get_ref(7)?)?,
+            role: read_text(role_ref)?,
+            data: read_json_cell(data_ref)?,
+            model_id: read_text(model_id_ref)?,
+            message_snapshot: read_json_cell(snapshot_ref)?,
+            stats: read_json_cell(stats_ref)?,
+            row_hash,
         });
     }
-    Ok(grouped)
+    if let Some(last) = current_topic {
+        flush_topic(last, &mut nodes, &mut summaries);
+    }
+    Ok(summaries)
+}
+
+fn summarize_records(
+    explicit_title: Option<String>,
+    records: &[&DiscoveryMessage],
+) -> crate::Result<SessionSummary> {
+    let mut model = String::new();
+    for message in records.iter().rev().filter(|m| m.role == "assistant") {
+        let (candidate, _) = message_model_cell_ref(
+            message.message_snapshot.as_ref(),
+            &message.model_id,
+        )?;
+        if truthy(&candidate) {
+            model = text(&candidate).into();
+            break;
+        }
+    }
+    let mut resolved_title = explicit_title;
+    let mut count = 0;
+    let mut msg_hash = ContentHash::default();
+    for record in records {
+        msg_hash.mix(record.row_hash);
+        let need_title = resolved_title.is_none() && record.role == "user";
+        match classify_message_ref(
+            &record.role,
+            record.data.as_ref(),
+            &record.model_id,
+            record.message_snapshot.as_ref(),
+            record.stats.as_ref(),
+            need_title,
+        ) {
+            MessageDisposition::Skip => {}
+            MessageDisposition::Count(user_text) => {
+                count += 1;
+                if let Some(candidate) = user_text {
+                    resolved_title = normalized_title(&candidate);
+                }
+            }
+        }
+    }
+    Ok(SessionSummary {
+        count,
+        title: resolved_title,
+        model,
+        msg_hash,
+    })
 }
 
 fn resolve_topic_branch<'a>(
@@ -439,6 +878,45 @@ fn resolve_topic_branch<'a>(
     )
 }
 
+fn session_fingerprint(row: &Value, msg_hash: ContentHash) -> String {
+    let mut h = Hasher64::default();
+    h.write_str(text(&row["session_id"]));
+    h.write_str(text(&row["name"]));
+    h.write_i64(integer(&row["created_at"]));
+    h.write_i64(integer(&row["updated_at"]));
+    h.write_i64(integer(&row["last_activity_at"]));
+    h.write_str(text(&row["active_node_id"]));
+    h.write_str(text(&row["directory"]));
+    let (count, sum, xor) = msg_hash.tuple();
+    h.write_u64(count);
+    h.write_u64(sum);
+    h.write_u64(xor);
+    format!("cherry:{:016x}", h.finish())
+}
+
+fn build_discovered_session(
+    path: &Path,
+    row: &Value,
+    summary: SessionSummary,
+) -> Option<Session> {
+    if summary.count == 0 {
+        return None;
+    }
+    let mut session = Session::new(
+        string(&row["session_id"]),
+        summary.title.unwrap_or_else(|| "Cherry Studio".into()),
+        path.to_owned(),
+        timestamp(&row["created_at"]).unwrap_or(Timestamp::UNIX_EPOCH),
+        timestamp(updated(row)).unwrap_or(Timestamp::UNIX_EPOCH),
+    );
+    session.directory = text(&row["directory"]).into();
+    session.model = summary.model.trim().into();
+    session.message_count = Some(summary.count);
+    session.source_metadata =
+        json!({"fingerprint": session_fingerprint(row, summary.msg_hash)});
+    Some(session)
+}
+
 pub fn sessions(
     connection: &Connection,
     path: &Path,
@@ -452,33 +930,55 @@ pub fn sessions(
     if matched_rows.is_empty() {
         return Ok(result);
     }
-    let has_sessions = matched_rows.iter().any(|row| row["kind"] == "session");
-    let has_active_topics = matched_rows
-        .iter()
-        .any(|row| row["kind"] == "topic" && truthy(&row["active_node_id"]));
-    let mut agent_messages = if has_sessions {
-        load_agent_messages(connection, &schema, id, cutoff)?
-    } else {
+    let mut agent_titles: HashMap<&str, Option<String>> = HashMap::new();
+    let mut topic_meta: HashMap<&str, (&str, Option<String>)> = HashMap::new();
+    for row in &matched_rows {
+        let raw_id = text(&row["id"]);
+        if row["kind"] == "session" {
+            agent_titles.insert(raw_id, normalized_title(text(&row["name"])));
+        } else if truthy(&row["active_node_id"]) {
+            topic_meta.insert(
+                raw_id,
+                (
+                    text(&row["active_node_id"]),
+                    normalized_title(text(&row["name"])),
+                ),
+            );
+        }
+    }
+    let mut agent_summaries = if agent_titles.is_empty() {
         HashMap::new()
+    } else {
+        stream_agent_summaries(connection, &schema, id, cutoff, &agent_titles)?
     };
-    let mut topic_messages = if has_active_topics {
-        load_topic_messages(connection, &schema, id, cutoff)?
-    } else {
+    let mut topic_summaries = if topic_meta.is_empty() {
         HashMap::new()
+    } else {
+        stream_topic_summaries(connection, &schema, id, cutoff, &topic_meta)?
     };
     for row in &matched_rows {
         let raw_id = text(&row["id"]);
         let outcome = if row["kind"] == "session" {
-            let messages = agent_messages.remove(raw_id).unwrap_or_default();
-            let refs: Vec<&DiscoveryMessage> = messages.iter().collect();
-            discover_session(path, row, &refs)
+            match agent_summaries.remove(raw_id) {
+                Some(Ok(summary)) => {
+                    Ok(build_discovered_session(path, row, summary))
+                }
+                Some(Err(error)) => Err(error),
+                None => Ok(None),
+            }
         } else if !truthy(&row["active_node_id"]) {
             Ok(None)
         } else {
-            let nodes = topic_messages.remove(raw_id).unwrap_or_default();
-            let active = text(&row["active_node_id"]);
-            resolve_topic_branch(raw_id, active, &nodes)
-                .and_then(|branch| discover_session(path, row, &branch))
+            match topic_summaries.remove(raw_id) {
+                Some(Ok(summary)) => {
+                    Ok(build_discovered_session(path, row, summary))
+                }
+                Some(Err(error)) => Err(error),
+                None => Err(ProviderError::invalid(format!(
+                    "Invalid Cherry Studio active branch: {raw_id}"
+                ))
+                .into()),
+            }
         };
         match outcome {
             Ok(Some(session)) => result.sessions.push(session),
@@ -495,50 +995,6 @@ pub fn sessions(
     Ok(result)
 }
 
-fn discover_session(
-    path: &Path,
-    row: &Value,
-    records: &[&DiscoveryMessage],
-) -> crate::Result<Option<Session>> {
-    let mut model = String::new();
-    for message in records.iter().rev().filter(|m| m.role == "assistant") {
-        let (candidate, _) =
-            message_model_cell(&message.message_snapshot, &message.model_id)?;
-        if truthy(&candidate) {
-            model = text(&candidate).into();
-            break;
-        }
-    }
-    let mut resolved_title = normalized_title(text(&row["name"]));
-    let mut count = 0;
-    for record in records {
-        let need_title = resolved_title.is_none() && record.role == "user";
-        match classify_message(record, need_title) {
-            MessageDisposition::Skip => {}
-            MessageDisposition::Count(user_text) => {
-                count += 1;
-                if let Some(candidate) = user_text {
-                    resolved_title = normalized_title(&candidate);
-                }
-            }
-        }
-    }
-    if count == 0 {
-        return Ok(None);
-    }
-    let mut session = Session::new(
-        string(&row["session_id"]),
-        resolved_title.unwrap_or_else(|| "Cherry Studio".into()),
-        path.to_owned(),
-        timestamp(&row["created_at"]).unwrap_or(Timestamp::UNIX_EPOCH),
-        timestamp(updated(row)).unwrap_or(Timestamp::UNIX_EPOCH),
-    );
-    session.directory = text(&row["directory"]).into();
-    session.model = model.trim().into();
-    session.message_count = Some(count);
-    Ok(Some(session))
-}
-
 enum MessageDisposition {
     Skip,
     Count(Option<String>),
@@ -549,10 +1005,10 @@ enum PartDisposition {
     Survives(Option<String>),
 }
 
-fn json_cell_object(cell: &JsonCell) -> crate::Result<Value> {
+fn json_cell_object_ref(cell: JsonCellRef<'_>) -> crate::Result<Value> {
     match cell {
-        JsonCell::Null => Ok(json!({})),
-        JsonCell::Text(raw) => {
+        JsonCellRef::Null => Ok(json!({})),
+        JsonCellRef::Text(raw) => {
             let parsed = crate::compat::json::from_str(raw)?;
             if parsed.is_object() {
                 Ok(parsed)
@@ -560,17 +1016,17 @@ fn json_cell_object(cell: &JsonCell) -> crate::Result<Value> {
                 Err("Expected a Cherry Studio JSON object".into())
             }
         }
-        JsonCell::NonObject => {
+        JsonCellRef::NonObject => {
             Err("Expected a Cherry Studio JSON object".into())
         }
     }
 }
 
-fn message_model_cell(
-    snapshot_cell: &JsonCell,
+fn message_model_cell_ref(
+    snapshot_cell: JsonCellRef<'_>,
     model_id: &str,
 ) -> crate::Result<(Value, Value)> {
-    let snapshot = json_cell_object(snapshot_cell)?;
+    let snapshot = json_cell_object_ref(snapshot_cell)?;
     let model = object(&snapshot["model"])?;
     if truthy(&model["id"]) {
         return Ok((model["id"].clone(), model["provider"].clone()));
@@ -705,16 +1161,20 @@ fn part_disposition(
     })
 }
 
-fn classify_message(
-    record: &DiscoveryMessage,
+fn classify_message_ref(
+    role: &str,
+    data_cell: JsonCellRef<'_>,
+    model_id: &str,
+    snapshot_cell: JsonCellRef<'_>,
+    stats_cell: JsonCellRef<'_>,
     need_title: bool,
 ) -> MessageDisposition {
-    let is_user = match record.role.as_str() {
+    let is_user = match role {
         "user" => true,
         "assistant" => false,
         _ => return MessageDisposition::Skip,
     };
-    let Ok(stats) = json_cell_object(&record.stats) else {
+    let Ok(stats) = json_cell_object_ref(stats_cell) else {
         return MessageDisposition::Count(None);
     };
     if !is_user {
@@ -725,10 +1185,10 @@ fn classify_message(
             return MessageDisposition::Count(None);
         }
     }
-    if message_model_cell(&record.message_snapshot, &record.model_id).is_err() {
+    if message_model_cell_ref(snapshot_cell, model_id).is_err() {
         return MessageDisposition::Count(None);
     }
-    let Ok(data) = json_cell_object(&record.data) else {
+    let Ok(data) = json_cell_object_ref(data_cell) else {
         return MessageDisposition::Count(None);
     };
     let parts = match data.get("parts") {
@@ -842,6 +1302,417 @@ fn message_rows(
         ProviderError::invalid(format!("Missing Cherry Studio root: {id}"))
             .into(),
     )
+}
+
+struct CherryUsageAccum {
+    total_input: i64,
+    total_output: i64,
+    total_cost: f64,
+    samples: Vec<MessageUsageSample>,
+    error: Option<String>,
+}
+
+impl CherryUsageAccum {
+    const fn new() -> Self {
+        Self {
+            total_input: 0,
+            total_output: 0,
+            total_cost: 0.0,
+            samples: Vec::new(),
+            error: None,
+        }
+    }
+
+    fn push_assistant(
+        &mut self,
+        msg_id: &str,
+        model_id: &str,
+        snapshot: JsonCellRef<'_>,
+        stats_cell: JsonCellRef<'_>,
+    ) {
+        if self.error.is_some() {
+            return;
+        }
+        let stats_fast_empty = match stats_cell {
+            JsonCellRef::Null => true,
+            JsonCellRef::Text(raw) => raw.trim() == "{}",
+            JsonCellRef::NonObject => false,
+        };
+        let Ok((model_val, _)) = message_model_cell_ref(snapshot, model_id)
+        else {
+            self.error =
+                Some(format!("Invalid Cherry Studio message: {msg_id}"));
+            return;
+        };
+        if stats_fast_empty {
+            return;
+        }
+        let Ok(stats_obj) = json_cell_object_ref(stats_cell) else {
+            self.error =
+                Some(format!("Invalid Cherry Studio message: {msg_id}"));
+            return;
+        };
+        let Ok(u) = usage(&stats_obj) else {
+            self.error =
+                Some(format!("Invalid Cherry Studio message: {msg_id}"));
+            return;
+        };
+        if !has_usage(&u) {
+            return;
+        }
+        self.total_input = self.total_input.saturating_add(u.tokens[0]);
+        self.total_output = self.total_output.saturating_add(u.tokens[1]);
+        self.total_cost += u.cost;
+        let input = u64::try_from(u.tokens[0]).unwrap_or(0);
+        let output_base = u64::try_from(u.tokens[1]).unwrap_or(0);
+        let reasoning =
+            u.reasoning.and_then(|r| u64::try_from(r).ok()).unwrap_or(0);
+        let output = output_base.saturating_add(reasoning);
+        let cache_read = u64::try_from(u.tokens[2]).unwrap_or(0);
+        let cache_write = u64::try_from(u.tokens[3]).unwrap_or(0);
+        self.samples.push(MessageUsageSample {
+            model: model_val.as_str().map(str::to_owned),
+            input_tokens: input,
+            output_tokens: output,
+            cache_read_tokens: cache_read,
+            cache_write_tokens: cache_write,
+            total_tokens: input.saturating_add(output),
+            cost_usd: Some(if u.cost > 0.0 { u.cost } else { 0.0 }),
+        });
+    }
+
+    fn to_usage(
+        &self,
+        msg_count: usize,
+        fallback_model: &str,
+    ) -> crate::Result<SessionUsage> {
+        if let Some(err) = &self.error {
+            return Err(ProviderError::invalid(err.clone()).into());
+        }
+        let input_tokens = u64::try_from(self.total_input).unwrap_or(0);
+        let output_tokens = u64::try_from(self.total_output).unwrap_or(0);
+        let totals = UsageTotals {
+            messages: msg_count,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            total_tokens: input_tokens.saturating_add(output_tokens),
+            recorded_cost_usd: (self.total_cost.is_finite()
+                && self.total_cost > 0.0)
+                .then_some(self.total_cost),
+        };
+        Ok(build_session_usage(totals, &self.samples, fallback_model))
+    }
+}
+
+struct TopicNodeLite {
+    id: String,
+    parent_id: Option<String>,
+    role: String,
+    model_id: String,
+    snapshot: JsonCell,
+    stats: JsonCell,
+}
+
+fn load_agent_usage_accums(
+    connection: &Connection,
+    valid_agents: &[&str],
+    has_agent_stats: bool,
+    has_agent_deleted: bool,
+) -> crate::Result<HashMap<String, CherryUsageAccum>> {
+    let mut agent_accums: HashMap<String, CherryUsageAccum> = HashMap::new();
+    let agent_stats_col = if has_agent_stats { "m.stats" } else { "NULL" };
+    let agent_deleted = if has_agent_deleted {
+        "AND m.deleted_at IS NULL"
+    } else {
+        ""
+    };
+    for chunk in valid_agents.chunks(500) {
+        let ph = vec!["?"; chunk.len()].join(", ");
+        let params: Vec<&dyn ToSql> =
+            chunk.iter().map(|id| id as &dyn ToSql).collect();
+        let mut stmt = connection.prepare(&format!(
+            "SELECT m.session_id, m.id, m.model_id, m.message_snapshot, \
+            {agent_stats_col} FROM agent_session_message m WHERE \
+            m.session_id IN ({ph}) AND m.role = 'assistant' {agent_deleted} \
+            ORDER BY m.session_id, m.created_at, m.id"
+        ))?;
+        let mut qrows = stmt.query(params.as_slice())?;
+        while let Some(r) = qrows.next()? {
+            let sid = read_str(r.get_ref(0)?)?;
+            let mid = read_str(r.get_ref(1)?)?;
+            let model_id = read_str(r.get_ref(2)?)?;
+            let snapshot = read_json_cell_ref(r.get_ref(3)?)?;
+            let stats_cell = read_json_cell_ref(r.get_ref(4)?)?;
+            let accum = if let Some(existing) = agent_accums.get_mut(sid) {
+                existing
+            } else {
+                agent_accums
+                    .entry(sid.to_owned())
+                    .or_insert_with(CherryUsageAccum::new)
+            };
+            accum.push_assistant(mid, model_id, snapshot, stats_cell);
+        }
+    }
+    Ok(agent_accums)
+}
+
+fn load_topic_usage_accums(
+    connection: &Connection,
+    existing_topics: &HashMap<String, String>,
+    has_topic_stats: bool,
+) -> crate::Result<HashMap<String, CherryUsageAccum>> {
+    let mut topic_accums: HashMap<String, CherryUsageAccum> = HashMap::new();
+    let active_topics: Vec<&str> = existing_topics
+        .iter()
+        .filter_map(|(id, active)| (!active.is_empty()).then_some(id.as_str()))
+        .collect();
+    let topic_stats_col = if has_topic_stats { "m.stats" } else { "NULL" };
+    for chunk in active_topics.chunks(500) {
+        let ph = vec!["?"; chunk.len()].join(", ");
+        let params: Vec<&dyn ToSql> =
+            chunk.iter().map(|id| id as &dyn ToSql).collect();
+        let sql = format!(
+            "WITH RECURSIVE matched_topic(id, active_node_id) AS (SELECT id, \
+            active_node_id FROM topic WHERE id IN ({ph}) AND deleted_at IS \
+            NULL AND active_node_id IS NOT NULL AND active_node_id != ''), \
+            branch(topic_id, id, parent_id) AS (SELECT m.topic_id, m.id, \
+            m.parent_id FROM message m JOIN matched_topic t ON m.topic_id = \
+            t.id AND m.id = t.active_node_id WHERE m.deleted_at IS NULL UNION \
+            SELECT m.topic_id, m.id, m.parent_id FROM message m JOIN branch b \
+            ON m.topic_id = b.topic_id AND m.id = b.parent_id WHERE \
+            m.deleted_at IS NULL), ordered_branch AS MATERIALIZED (SELECT \
+            topic_id, id FROM branch ORDER BY topic_id) SELECT b.topic_id, \
+            m.id, m.parent_id, m.role, m.model_id, m.message_snapshot, \
+            {topic_stats_col} FROM ordered_branch b CROSS JOIN message m ON \
+            m.id = b.id AND m.topic_id = b.topic_id"
+        );
+        let mut stmt = connection.prepare(&sql)?;
+        let mut qrows = stmt.query(params.as_slice())?;
+        let mut cur_topic: Option<String> = None;
+        let mut nodes: Vec<TopicNodeLite> = Vec::new();
+
+        while let Some(r) = qrows.next()? {
+            let tid = read_str(r.get_ref(0)?)?;
+            if cur_topic.as_deref() != Some(tid) {
+                if let Some(prev) = cur_topic.take() {
+                    let active =
+                        existing_topics.get(&prev).map_or("", String::as_str);
+                    topic_accums.insert(
+                        prev.clone(),
+                        summarize_topic_usage(&prev, active, &nodes),
+                    );
+                    nodes.clear();
+                }
+                cur_topic = Some(tid.to_owned());
+            }
+            nodes.push(TopicNodeLite {
+                id: read_text(r.get_ref(1)?)?,
+                parent_id: read_parent_id(r.get_ref(2)?)?,
+                role: read_text(r.get_ref(3)?)?,
+                model_id: read_text(r.get_ref(4)?)?,
+                snapshot: read_json_cell(r.get_ref(5)?)?,
+                stats: read_json_cell(r.get_ref(6)?)?,
+            });
+        }
+        if let Some(last) = cur_topic {
+            let active = existing_topics.get(&last).map_or("", String::as_str);
+            topic_accums.insert(
+                last.clone(),
+                summarize_topic_usage(&last, active, &nodes),
+            );
+        }
+    }
+    Ok(topic_accums)
+}
+
+fn summarize_topic_usage(
+    tid: &str,
+    active: &str,
+    nodes: &[TopicNodeLite],
+) -> CherryUsageAccum {
+    let mut accum = CherryUsageAccum::new();
+    let by_id: HashMap<&str, &TopicNodeLite> =
+        nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let mut seen = HashSet::new();
+    let mut chain: Vec<&TopicNodeLite> = Vec::new();
+    let mut node = active;
+    let mut ok_root = false;
+    while !node.is_empty() {
+        if !seen.insert(node) {
+            accum.error =
+                Some(format!("Invalid Cherry Studio active branch: {tid}"));
+            break;
+        }
+        let Some(&row) = by_id.get(node) else {
+            accum.error =
+                Some(format!("Invalid Cherry Studio active branch: {tid}"));
+            break;
+        };
+        if row.role == "root" {
+            if row.parent_id.is_some() {
+                accum.error =
+                    Some(format!("Invalid Cherry Studio root: {tid}"));
+            } else {
+                ok_root = true;
+            }
+            break;
+        }
+        chain.push(row);
+        node = row.parent_id.as_deref().unwrap_or("");
+    }
+    if accum.error.is_none() && !ok_root {
+        accum.error = Some(format!("Missing Cherry Studio root: {tid}"));
+    }
+    if accum.error.is_none() {
+        for row in chain.into_iter().rev() {
+            if row.role == "assistant" {
+                accum.push_assistant(
+                    &row.id,
+                    &row.model_id,
+                    row.snapshot.as_ref(),
+                    row.stats.as_ref(),
+                );
+            }
+        }
+    }
+    accum
+}
+
+pub fn read_usages_bulk(
+    connection: &Connection,
+    sessions: &[&Session],
+) -> crate::Result<Vec<crate::Result<SessionUsage>>> {
+    if sessions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let schema = Schema::load(connection, &sessions[0].source_path)?;
+    let has_agent_deleted =
+        has_column(connection, "agent_session_message", "deleted_at")?;
+    let has_agent_stats =
+        has_column(connection, "agent_session_message", "stats")?;
+    let has_topic_stats = has_column(connection, "message", "stats")?;
+
+    let mut agent_raw_ids: Vec<&str> = Vec::new();
+    let mut topic_raw_ids: Vec<&str> = Vec::new();
+    for session in sessions {
+        if session.message_count.is_none() {
+            continue;
+        }
+        if let Some(raw) = session.id.strip_prefix("session-") {
+            agent_raw_ids.push(raw);
+        } else if let Some(raw) = session.id.strip_prefix("topic-") {
+            topic_raw_ids.push(raw);
+        }
+    }
+    agent_raw_ids.sort_unstable();
+    agent_raw_ids.dedup();
+    topic_raw_ids.sort_unstable();
+    topic_raw_ids.dedup();
+
+    let mut existing_agents: HashSet<String> = HashSet::new();
+    let deleted_agent = if schema.has_session_deleted_at {
+        "AND deleted_at IS NULL"
+    } else {
+        ""
+    };
+    for chunk in agent_raw_ids.chunks(500) {
+        let ph = vec!["?"; chunk.len()].join(", ");
+        let params: Vec<&dyn ToSql> =
+            chunk.iter().map(|id| id as &dyn ToSql).collect();
+        let mut stmt = connection.prepare(&format!(
+            "SELECT id FROM agent_session WHERE id IN ({ph}) {deleted_agent}"
+        ))?;
+        let mut qrows = stmt.query(params.as_slice())?;
+        while let Some(r) = qrows.next()? {
+            existing_agents.insert(read_text(r.get_ref(0)?)?);
+        }
+    }
+
+    let mut existing_topics: HashMap<String, String> = HashMap::new();
+    for chunk in topic_raw_ids.chunks(500) {
+        let ph = vec!["?"; chunk.len()].join(", ");
+        let params: Vec<&dyn ToSql> =
+            chunk.iter().map(|id| id as &dyn ToSql).collect();
+        let mut stmt = connection.prepare(&format!(
+            "SELECT id, active_node_id FROM topic WHERE id IN ({ph}) \
+             AND deleted_at IS NULL"
+        ))?;
+        let mut qrows = stmt.query(params.as_slice())?;
+        while let Some(r) = qrows.next()? {
+            existing_topics
+                .insert(read_text(r.get_ref(0)?)?, read_text(r.get_ref(1)?)?);
+        }
+    }
+
+    let valid_agents: Vec<&str> =
+        existing_agents.iter().map(String::as_str).collect();
+    let agent_accums = load_agent_usage_accums(
+        connection,
+        &valid_agents,
+        has_agent_stats,
+        has_agent_deleted,
+    )?;
+    let topic_accums =
+        load_topic_usage_accums(connection, &existing_topics, has_topic_stats)?;
+
+    let empty_accum = CherryUsageAccum::new();
+    let mut out = Vec::with_capacity(sessions.len());
+    for session in sessions {
+        let Some(msg_count) = session.message_count else {
+            out.push(read(connection, session).map(|data| {
+                SessionUsage::from_session_data(&data, &session.model)
+            }));
+            continue;
+        };
+        let item = if let Some(raw) = session.id.strip_prefix("session-") {
+            if existing_agents.contains(raw) {
+                agent_accums
+                    .get(raw)
+                    .unwrap_or(&empty_accum)
+                    .to_usage(msg_count, &session.model)
+            } else {
+                Err(Kind::Cherry
+                    .missing_source(
+                        &session.source_path,
+                        Some(&session.id),
+                        Vec::new(),
+                    )
+                    .into())
+            }
+        } else if let Some(raw) = session.id.strip_prefix("topic-") {
+            match existing_topics.get(raw) {
+                None => Err(Kind::Cherry
+                    .missing_source(
+                        &session.source_path,
+                        Some(&session.id),
+                        Vec::new(),
+                    )
+                    .into()),
+                Some(active) if active.is_empty() => {
+                    empty_accum.to_usage(msg_count, &session.model)
+                }
+                Some(_) => match topic_accums.get(raw) {
+                    Some(accum) => accum.to_usage(msg_count, &session.model),
+                    None => Err(ProviderError::invalid(format!(
+                        "Invalid Cherry Studio active branch: {raw}"
+                    ))
+                    .into()),
+                },
+            }
+        } else {
+            Err(Kind::Cherry
+                .missing_source(
+                    &session.source_path,
+                    Some(&session.id),
+                    Vec::new(),
+                )
+                .into())
+        };
+        out.push(item);
+    }
+    Ok(out)
 }
 
 pub fn read(

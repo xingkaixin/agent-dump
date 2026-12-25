@@ -1,5 +1,7 @@
 use crate::providers::error::ProviderError;
+use crate::session::usage::{SessionUsage, UNKNOWN_MODEL, UsageTotals};
 use crate::session::{Session, SessionData};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub type DiagnosticSink<'a> =
@@ -143,6 +145,19 @@ pub trait Provider: Send + Sync {
         vec![session.source_path.clone()]
     }
 
+    fn session_fingerprint(&self, _session: &Session) -> Option<String> {
+        None
+    }
+
+    fn read_usages_bulk(
+        &self,
+        _sessions: &[&Session],
+        _zh: bool,
+        _diagnostics: &mut DiagnosticSink<'_>,
+    ) -> Option<Vec<crate::Result<SessionUsage>>> {
+        None
+    }
+
     fn json_payload(&self, data: &SessionData) -> serde_json::Value {
         serde_json::to_value(data).unwrap()
     }
@@ -257,4 +272,91 @@ pub fn render_search_roots(
         .into_iter()
         .map(|root| format!("{}: {root}", info.display_name))
         .collect()
+}
+
+pub(crate) struct MessageUsageSample {
+    pub model: Option<String>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub total_tokens: u64,
+    pub cost_usd: Option<f64>,
+}
+
+fn normalized_model_name(raw: Option<&str>, fallback: &str) -> String {
+    if let Some(model) = raw.map(str::trim).filter(|m| !m.is_empty()) {
+        return model.to_owned();
+    }
+    let fallback = fallback.trim();
+    if !fallback.is_empty() {
+        return fallback.to_owned();
+    }
+    UNKNOWN_MODEL.to_owned()
+}
+
+pub(crate) fn build_session_usage(
+    mut totals: UsageTotals,
+    samples: &[MessageUsageSample],
+    fallback_model: &str,
+) -> SessionUsage {
+    if totals.cache_read_tokens == 0 || totals.cache_write_tokens == 0 {
+        let mut msg_read = 0_u64;
+        let mut msg_write = 0_u64;
+        for sample in samples {
+            msg_read = msg_read.saturating_add(sample.cache_read_tokens);
+            msg_write = msg_write.saturating_add(sample.cache_write_tokens);
+        }
+        if totals.cache_read_tokens == 0 {
+            totals.cache_read_tokens = msg_read;
+        }
+        if totals.cache_write_tokens == 0 {
+            totals.cache_write_tokens = msg_write;
+        }
+    }
+    let session_has_cost = totals.has_recorded_cost();
+    let mut by_model: BTreeMap<String, UsageTotals> = BTreeMap::new();
+    let mut any_message_usage = false;
+    for sample in samples {
+        let cost = sample
+            .cost_usd
+            .filter(|value| value.is_finite() && *value >= 0.0)
+            .and_then(|value| {
+                if value > 0.0
+                    || (session_has_cost
+                        && (sample.total_tokens > 0
+                            || sample.input_tokens > 0
+                            || sample.output_tokens > 0))
+                {
+                    Some(value)
+                } else {
+                    None
+                }
+            });
+        let entry = UsageTotals {
+            messages: 1,
+            input_tokens: sample.input_tokens,
+            output_tokens: sample.output_tokens,
+            cache_read_tokens: sample.cache_read_tokens,
+            cache_write_tokens: sample.cache_write_tokens,
+            total_tokens: sample.total_tokens,
+            recorded_cost_usd: cost,
+        };
+        if !entry.has_any_tokens() && !entry.has_recorded_cost() {
+            continue;
+        }
+        any_message_usage = true;
+        let model =
+            normalized_model_name(sample.model.as_deref(), fallback_model);
+        by_model.entry(model).or_default().add_assign(&entry);
+    }
+    if !any_message_usage {
+        let fallback = normalized_model_name(None, fallback_model);
+        by_model.insert(fallback, totals.clone());
+    } else if by_model.len() == 1
+        && let Some((_, entry)) = by_model.iter_mut().next()
+    {
+        *entry = totals.clone();
+    }
+    SessionUsage { totals, by_model }
 }

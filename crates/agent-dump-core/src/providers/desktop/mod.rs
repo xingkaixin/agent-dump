@@ -17,15 +17,6 @@ pub(super) enum Cutoff {
     Updated(i64),
 }
 
-impl Cutoff {
-    const fn created(self) -> Option<i64> {
-        match self {
-            Self::Created(cutoff) => Some(cutoff),
-            Self::Updated(_) => None,
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 pub enum Kind {
     DeepChat,
@@ -70,6 +61,7 @@ pub struct Desktop {
     kind: Kind,
     database: PathBuf,
     search_roots: crate::providers::contract::SourceResolver,
+    readers: crate::providers::sqlite::connection::Readers,
 }
 
 impl Desktop {
@@ -78,6 +70,7 @@ impl Desktop {
             kind,
             database: PathBuf::from("."),
             search_roots: Box::new(move || search_roots(kind)),
+            readers: crate::providers::sqlite::connection::Readers::default(),
         }
     }
 
@@ -103,7 +96,7 @@ impl Desktop {
                 connection,
                 &self.database,
                 id,
-                cutoff.and_then(Cutoff::created),
+                cutoff,
             )
             .map(crate::providers::contract::Discovery::available),
             Kind::Cherry => crate::providers::desktop::cherry::sessions(
@@ -116,7 +109,7 @@ impl Desktop {
                 connection,
                 &self.database,
                 id,
-                cutoff.and_then(Cutoff::created),
+                cutoff,
             ),
         }
     }
@@ -142,8 +135,7 @@ impl Desktop {
             };
             return Err(self.kind.missing_source(path, None, roots).into());
         }
-        let result = crate::providers::sqlite::connection::connect(path)
-            .and_then(|connection| read(&connection));
+        let result = self.readers.read(path, read);
         if matches!(self.kind, Kind::DeepChat)
             && result.as_ref().err().is_some_and(|error| {
                 matches!(
@@ -242,6 +234,73 @@ impl Provider for Desktop {
         crate::providers::sqlite::connection::change_sources(
             &session.source_path,
         )
+    }
+
+    fn session_fingerprint(&self, session: &Session) -> Option<String> {
+        session
+            .source_metadata
+            .get("fingerprint")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    }
+
+    fn read_usages_bulk(
+        &self,
+        sessions: &[&Session],
+        _zh: bool,
+        _diagnostics: &mut crate::providers::contract::DiagnosticSink<'_>,
+    ) -> Option<Vec<crate::Result<crate::session::usage::SessionUsage>>> {
+        if sessions.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut results: Vec<
+            Option<crate::Result<crate::session::usage::SessionUsage>>,
+        > = (0..sessions.len()).map(|_| None).collect();
+        let mut by_path: Vec<(&Path, Vec<usize>)> = Vec::new();
+        for (idx, session) in sessions.iter().enumerate() {
+            let path = session.source_path.as_path();
+            if let Some(bucket) = by_path.iter_mut().find(|(p, _)| *p == path) {
+                bucket.1.push(idx);
+            } else {
+                by_path.push((path, vec![idx]));
+            }
+        }
+        for (path, indices) in by_path {
+            let batch: Vec<&Session> =
+                indices.iter().map(|&idx| sessions[idx]).collect();
+            let outcome =
+                self.with_database(path, |connection| match self.kind {
+                    Kind::DeepChat => {
+                        crate::providers::desktop::deepchat::read_usages_bulk(
+                            connection, &batch,
+                        )
+                    }
+                    Kind::Cherry => {
+                        crate::providers::desktop::cherry::read_usages_bulk(
+                            connection, &batch,
+                        )
+                    }
+                    Kind::MiniMax => {
+                        crate::providers::desktop::minimax::read_usages_bulk(
+                            connection, &batch,
+                        )
+                    }
+                });
+            match outcome {
+                Ok(batch_results) => {
+                    for (idx, res) in indices.into_iter().zip(batch_results) {
+                        results[idx] = Some(res);
+                    }
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    for idx in indices {
+                        results[idx] = Some(Err(message.clone().into()));
+                    }
+                }
+            }
+        }
+        Some(results.into_iter().map(Option::unwrap).collect())
     }
 
     fn source_root(&self) -> &Path {

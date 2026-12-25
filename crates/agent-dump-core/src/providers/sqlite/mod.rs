@@ -5,7 +5,7 @@ pub mod v2;
 use crate::compat::value::{json_object, string, text};
 use crate::providers::contract::{Provider, RawExport, Window};
 use crate::providers::sqlite::connection::{
-    Readers, connect, has_column, has_table, rows,
+    ContentHash, Hasher64, Readers, has_column, has_table, rows, table_columns,
 };
 use crate::session::timestamp::Timestamp;
 use crate::session::{Message, Part, Session, SessionData, epoch_seconds};
@@ -24,6 +24,9 @@ pub enum Kind {
 pub struct Facts {
     pub count: usize,
     pub title: Option<String>,
+    pub model: Option<String>,
+    pub msg_hash: ContentHash,
+    pub part_hash: ContentHash,
 }
 
 #[derive(Clone, Copy)]
@@ -142,7 +145,7 @@ impl SqliteProvider {
             let selected = if condition == "1" {
                 selected_v2_rows(&v2_rows)
             } else {
-                selected(connection, "session_v2", "1", &[], true)?
+                selected(connection, "session_v2", "1", &[], true)?.0
             };
             let needs_title: HashSet<String> = v2_rows
                 .iter()
@@ -180,47 +183,49 @@ impl SqliteProvider {
             let scope = format!("({condition}) AND {filter}");
             let mut bound = parameters.to_vec();
             bound.extend(cursor);
-            let selected = selected(
+            let (selected, children_map) = selected(
                 connection,
                 "session",
                 filter,
                 &Vec::from_iter(cursor),
                 layout.v2,
             )?;
+            let legacy_rows = rows(
+                connection,
+                &format!(
+                    "SELECT s.id, s.title, s.time_created, s.time_updated, \
+                     s.slug, s.directory, s.version, s.summary_files \
+                     FROM session s WHERE {scope} ORDER BY s.time_created DESC"
+                ),
+                &bound,
+            )?;
+            let needs_title: HashSet<String> = legacy_rows
+                .iter()
+                .filter(|row| {
+                    row["title"].as_str().and_then(session_title).is_none()
+                })
+                .map(|row| string(&row["id"]))
+                .collect();
             let messages = has_table(connection, "message")?;
             let facts = if messages {
                 Some(legacy::facts(
                     connection,
                     &format!("SELECT s.id FROM session s WHERE {scope}"),
                     &bound,
+                    Some(&needs_title),
                 )?)
             } else {
                 None
             };
-            let model = if messages {
-                "(SELECT m.data FROM message m \
-                 WHERE m.session_id = s.id \
-                 AND m.data LIKE '%\"modelID\"%' \
-                 ORDER BY m.time_created DESC LIMIT 1)"
-            } else {
-                "NULL"
-            };
-            for row in rows(
-                connection,
-                &format!(
-                    "SELECT s.id, s.title, s.time_created, s.time_updated, \
-                     s.slug, s.directory, s.version, s.summary_files, \
-                     {model} AS model_message_data FROM session s \
-                     WHERE {scope} ORDER BY s.time_created DESC"
-                ),
-                &bound,
-            )? {
+            let include_descendants = !layout.v2;
+            for row in legacy_rows {
                 sessions.extend(listed(
                     &row,
                     source,
                     false,
                     &selected,
                     facts.as_ref(),
+                    include_descendants.then_some(&children_map),
                 ));
             }
         }
@@ -300,6 +305,7 @@ struct V2Row {
     model: Option<String>,
     project_id: Option<String>,
     parent_id: Option<String>,
+    row_hash: u64,
 }
 
 fn value_ref_to_string(value: rusqlite::types::ValueRef<'_>) -> String {
@@ -356,15 +362,38 @@ fn query_v2_rows(
     condition: &str,
     parameters: &[&dyn ToSql],
 ) -> crate::Result<Vec<V2Row>> {
+    let cols = table_columns(connection, "session_v2")?;
+    let has_usage_cols = cols.contains("cost") && cols.contains("tokens_input");
+    let has_extra_tokens = cols.contains("tokens_reasoning")
+        && cols.contains("tokens_cache_read")
+        && cols.contains("tokens_cache_write");
+    let extra_cols = match (has_usage_cols, has_extra_tokens) {
+        (true, true) => {
+            "s.slug, s.summary_files, s.cost, s.tokens_input, \
+             s.tokens_output, s.tokens_reasoning, s.tokens_cache_read, \
+             s.tokens_cache_write"
+        }
+        (true, false) => {
+            "s.slug, s.summary_files, s.cost, s.tokens_input, \
+             s.tokens_output, NULL, NULL, NULL"
+        }
+        (false, _) => {
+            "s.slug, s.summary_files, NULL, NULL, NULL, NULL, NULL, NULL"
+        }
+    };
     let sql = format!(
         "SELECT s.id, s.title, s.time_created, s.time_updated, \
-         s.directory, s.version, s.model, s.project_id, s.parent_id \
-         FROM session_v2 s WHERE {condition}"
+         s.directory, s.version, s.model, s.project_id, s.parent_id, \
+         {extra_cols} FROM session_v2 s WHERE {condition}"
     );
     let mut statement = connection.prepare(&sql)?;
     let mut rows = statement.query(parameters)?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
+        let mut h = Hasher64::default();
+        for col in 0..17 {
+            h.write_value_ref(row.get_ref(col)?);
+        }
         out.push(V2Row {
             id: value_ref_to_string(row.get_ref(0)?),
             title: value_ref_to_opt_str(row.get_ref(1)?),
@@ -375,6 +404,7 @@ fn query_v2_rows(
             model: value_ref_to_opt_str(row.get_ref(6)?),
             project_id: value_ref_to_opt_str(row.get_ref(7)?),
             parent_id: value_ref_to_opt_str(row.get_ref(8)?),
+            row_hash: h.finish(),
         });
     }
     Ok(out)
@@ -431,6 +461,22 @@ fn build_v2_session(row: V2Row, path: &Path, facts: Option<&Facts>) -> Session {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let mut fp = Hasher64::default();
+    fp.write_u64(row.row_hash);
+    if let Some(f) = facts {
+        fp.write_u64(1);
+        let (mc, ms, mx) = f.msg_hash.tuple();
+        fp.write_u64(mc);
+        fp.write_u64(ms);
+        fp.write_u64(mx);
+        let (pc, ps, px) = f.part_hash.tuple();
+        fp.write_u64(pc);
+        fp.write_u64(ps);
+        fp.write_u64(px);
+    } else {
+        fp.write_u64(0);
+    }
+    let fingerprint = format!("v2:{:016x}", fp.finish());
     Session {
         id: row.id,
         title: display,
@@ -443,18 +489,23 @@ fn build_v2_session(row: V2Row, path: &Path, facts: Option<&Facts>) -> Session {
         project,
         message_count: facts.map(|f| f.count),
         subtargets: Vec::new(),
-        source_metadata: serde_json::json!({"schema": "v2"}),
+        source_metadata: serde_json::json!({
+            "schema": "v2",
+            "fingerprint": fingerprint,
+        }),
     }
 }
+
+type SelectionTree = (HashSet<String>, HashMap<String, Vec<String>>);
 
 fn selected_from_rows(
     rows: &[Value],
     orphans: bool,
     parent: bool,
     task: bool,
-) -> HashSet<String> {
+) -> SelectionTree {
     let known: HashSet<_> = rows.iter().map(|row| string(&row["id"])).collect();
-    let mut children: HashMap<&str, Vec<String>> = HashMap::new();
+    let mut children: HashMap<String, Vec<String>> = HashMap::new();
     let mut selected = HashSet::with_capacity(rows.len());
     for row in rows {
         let id = string(&row["id"]);
@@ -465,7 +516,7 @@ fn selected_from_rows(
                     && known.contains(*parent))
         });
         if let Some(parent) = child {
-            children.entry(parent).or_default().push(id);
+            children.entry(parent.to_owned()).or_default().push(id);
         } else if orphans
             || parent
             || !task
@@ -482,7 +533,7 @@ fn selected_from_rows(
             }
         }
     }
-    selected
+    (selected, children)
 }
 
 fn selected(
@@ -491,7 +542,7 @@ fn selected(
     filter: &str,
     parameters: &[&dyn ToSql],
     orphans: bool,
-) -> crate::Result<HashSet<String>> {
+) -> crate::Result<SelectionTree> {
     let parent = has_column(connection, table, "parent_id")?;
     let task = !parent && has_column(connection, table, "task_type")?;
     let rows = rows(
@@ -506,22 +557,106 @@ fn selected(
     Ok(selected_from_rows(&rows, orphans, parent, task))
 }
 
+fn legacy_fingerprint(
+    row: &Value,
+    facts: Option<&Facts>,
+    all_facts: Option<&HashMap<String, Facts>>,
+    children_map: Option<&HashMap<String, Vec<String>>>,
+) -> String {
+    let mut h = Hasher64::default();
+    for key in [
+        "id",
+        "title",
+        "time_created",
+        "time_updated",
+        "slug",
+        "directory",
+        "version",
+        "summary_files",
+    ] {
+        match &row[key] {
+            Value::Null => h.write_u64(0),
+            Value::String(s) => h.write_str(s),
+            other => {
+                if let Some(n) = other.as_i64() {
+                    h.write_i64(n);
+                } else if let Some(f) = other.as_f64() {
+                    h.write_u64(f.to_bits());
+                } else {
+                    h.write_str(&other.to_string());
+                }
+            }
+        }
+    }
+    if let Some(f) = facts {
+        h.write_u64(1);
+        let (mc, ms, mx) = f.msg_hash.tuple();
+        h.write_u64(mc);
+        h.write_u64(ms);
+        h.write_u64(mx);
+        let (pc, ps, px) = f.part_hash.tuple();
+        h.write_u64(pc);
+        h.write_u64(ps);
+        h.write_u64(px);
+    } else {
+        h.write_u64(0);
+    }
+    if let (Some(children), Some(all_facts)) = (children_map, all_facts) {
+        let id = text(&row["id"]);
+        if let Some(direct) = children.get(id) {
+            let mut seen = HashSet::from([id]);
+            let mut pending: Vec<&str> =
+                direct.iter().map(String::as_str).collect();
+            let mut desc_hash = ContentHash::default();
+            while let Some(child) = pending.pop() {
+                if seen.insert(child) {
+                    if let Some(next) = children.get(child) {
+                        pending.extend(next.iter().map(String::as_str));
+                    }
+                    if let Some(cf) = all_facts.get(child) {
+                        let (mc, ms, mx) = cf.msg_hash.tuple();
+                        let mut ch = Hasher64::default();
+                        ch.write_str(child);
+                        ch.write_u64(mc);
+                        ch.write_u64(ms);
+                        ch.write_u64(mx);
+                        desc_hash.mix(ch.finish());
+                    }
+                }
+            }
+            let (dc, ds, dx) = desc_hash.tuple();
+            h.write_u64(dc);
+            h.write_u64(ds);
+            h.write_u64(dx);
+        }
+    }
+    format!("legacy:{:016x}", h.finish())
+}
+
 fn listed(
     row: &Value,
     source: &Path,
     v2: bool,
     selected: &HashSet<String>,
     facts: Option<&HashMap<String, Facts>>,
+    children_map: Option<&HashMap<String, Vec<String>>>,
 ) -> Option<Session> {
     let id = string(&row["id"]);
     if !selected.contains(&id) {
         return None;
     }
-    let facts = match facts {
+    let row_facts = match facts {
         Some(facts) => Some(facts.get(&id)?),
         None => None,
     };
-    Some(build_session(row, source, v2, facts))
+    let mut session = build_session(row, source, v2, row_facts);
+    if !v2 {
+        let fp = legacy_fingerprint(row, row_facts, facts, children_map);
+        if let Some(obj) = session.source_metadata.as_object_mut() {
+            obj.insert("fingerprint".into(), Value::String(fp));
+        }
+    }
+    Some(session)
 }
 
 pub fn title(text: &str) -> Option<String> {
@@ -569,7 +704,7 @@ impl Provider for SqliteProvider {
         _diagnostics: &mut crate::providers::contract::DiagnosticSink<'_>,
     ) -> crate::Result<crate::providers::contract::Discovery> {
         self.ensure_database()?;
-        let Some(path) = &self.database else {
+        let Some(path) = self.database.clone() else {
             return Ok(crate::providers::contract::Discovery::default());
         };
         let cutoff = match window {
@@ -581,23 +716,23 @@ impl Provider for SqliteProvider {
                 Timestamp::days_ago(days)?.as_millisecond(),
             )),
         };
-        let connection = connect(path)?;
-        match cutoff {
-            Some(Cutoff::Created(cutoff)) => self.select(
-                &connection,
-                path,
-                "s.time_created >= ?",
-                &[&cutoff],
-            ),
-            Some(Cutoff::Updated(cutoff)) => self.select(
-                &connection,
-                path,
-                "COALESCE(s.time_updated, s.time_created) >= ?",
-                &[&cutoff],
-            ),
-            None => self.select(&connection, path, "1", &[]),
-        }
-        .map(crate::providers::contract::Discovery::available)
+        self.readers
+            .read(&path, |connection| match cutoff {
+                Some(Cutoff::Created(cutoff)) => self.select(
+                    connection,
+                    &path,
+                    "s.time_created >= ?",
+                    &[&cutoff],
+                ),
+                Some(Cutoff::Updated(cutoff)) => self.select(
+                    connection,
+                    &path,
+                    "COALESCE(s.time_updated, s.time_created) >= ?",
+                    &[&cutoff],
+                ),
+                None => self.select(connection, &path, "1", &[]),
+            })
+            .map(crate::providers::contract::Discovery::available)
     }
 
     fn find(
@@ -606,11 +741,14 @@ impl Provider for SqliteProvider {
         _diagnostics: &mut crate::providers::contract::DiagnosticSink<'_>,
     ) -> crate::Result<crate::providers::contract::Lookup> {
         self.ensure_database()?;
-        let Some(path) = self.database.as_deref() else {
+        let Some(path) = self.database.clone() else {
             return Ok(crate::providers::contract::Lookup::default());
         };
         Ok(crate::providers::contract::Lookup::new(
-            self.select(&connect(path)?, path, "s.id = ?", &[&id])?
+            self.readers
+                .read(&path, |connection| {
+                    self.select(connection, &path, "s.id = ?", &[&id])
+                })?
                 .into_iter()
                 .next(),
         ))
@@ -688,6 +826,199 @@ impl Provider for SqliteProvider {
         )
     }
 
+    fn session_fingerprint(&self, session: &Session) -> Option<String> {
+        session
+            .source_metadata
+            .get("fingerprint")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    }
+
+    fn read_usages_bulk(
+        &self,
+        sessions: &[&Session],
+        _zh: bool,
+        diagnostics: &mut crate::providers::contract::DiagnosticSink<'_>,
+    ) -> Option<Vec<crate::Result<crate::session::usage::SessionUsage>>> {
+        if sessions.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut results: Vec<
+            Option<crate::Result<crate::session::usage::SessionUsage>>,
+        > = (0..sessions.len()).map(|_| None).collect();
+        let mut by_path: Vec<(&Path, Vec<usize>)> = Vec::new();
+        for (idx, session) in sessions.iter().enumerate() {
+            let path = session.source_path.as_path();
+            if let Some(bucket) = by_path.iter_mut().find(|(p, _)| *p == path) {
+                bucket.1.push(idx);
+            } else {
+                by_path.push((path, vec![idx]));
+            }
+        }
+        for (path, indices) in by_path {
+            if !path.exists() {
+                let name = match self.kind {
+                    Kind::OpenCode => "OpenCode",
+                    Kind::ZCode => "ZCode",
+                };
+                for idx in indices {
+                    results[idx] = Some(Err(format!(
+                        "{name} database is missing: {}",
+                        path.display()
+                    )
+                    .into()));
+                }
+                continue;
+            }
+            let outcome = self.readers.read(path, |connection| {
+                let layout = self.layout(connection)?;
+                let mut v2_indices = Vec::new();
+                let mut legacy_indices = Vec::new();
+                let mut missing_v2 = Vec::new();
+                if layout.v2 {
+                    let mut v2_present: HashSet<String> = HashSet::new();
+                    let ids: Vec<&str> = indices
+                        .iter()
+                        .map(|&i| sessions[i].id.as_str())
+                        .collect();
+                    for chunk in ids.chunks(500) {
+                        let ph = vec!["?"; chunk.len()].join(", ");
+                        let params: Vec<&dyn ToSql> =
+                            chunk.iter().map(|id| id as &dyn ToSql).collect();
+                        let mut stmt = connection.prepare(&format!(
+                            "SELECT id FROM session_v2 WHERE id IN ({ph})"
+                        ))?;
+                        let mut qrows = stmt.query(params.as_slice())?;
+                        while let Some(r) = qrows.next()? {
+                            v2_present
+                                .insert(value_ref_to_string(r.get_ref(0)?));
+                        }
+                    }
+                    for &idx in &indices {
+                        if v2_present.contains(&sessions[idx].id) {
+                            v2_indices.push(idx);
+                        } else if sessions[idx].source_metadata["schema"]
+                            == "v2"
+                        {
+                            missing_v2.push(idx);
+                        } else {
+                            legacy_indices.push(idx);
+                        }
+                    }
+                } else {
+                    for &idx in &indices {
+                        if sessions[idx].source_metadata["schema"] == "v2" {
+                            missing_v2.push(idx);
+                        } else {
+                            legacy_indices.push(idx);
+                        }
+                    }
+                }
+
+                let mut batch_out: Vec<(
+                    usize,
+                    crate::Result<crate::session::usage::SessionUsage>,
+                )> = Vec::with_capacity(indices.len());
+                for idx in missing_v2 {
+                    batch_out.push((
+                        idx,
+                        Err(format!(
+                            "OpenCode V2 session source is missing: {}",
+                            sessions[idx].id
+                        )
+                        .into()),
+                    ));
+                }
+                if !v2_indices.is_empty() {
+                    let v2_batch: Vec<&Session> =
+                        v2_indices.iter().map(|&i| sessions[i]).collect();
+                    let v2_res = v2::read_usages_bulk(connection, &v2_batch)?;
+                    for (idx, res) in v2_indices.into_iter().zip(v2_res) {
+                        batch_out.push((idx, res));
+                    }
+                }
+                if !legacy_indices.is_empty() {
+                    let mut present_legacy: HashSet<String> = HashSet::new();
+                    if let Some(legacy) = &layout.legacy {
+                        let (filter, cursor) = legacy.filter();
+                        let ids: Vec<&str> = legacy_indices
+                            .iter()
+                            .map(|&i| sessions[i].id.as_str())
+                            .collect();
+                        for chunk in ids.chunks(500) {
+                            let ph = vec!["?"; chunk.len()].join(", ");
+                            let mut params: Vec<&dyn ToSql> = chunk
+                                .iter()
+                                .map(|id| id as &dyn ToSql)
+                                .collect();
+                            params.extend(cursor);
+                            let mut stmt = connection.prepare(&format!(
+                                "SELECT s.id FROM session s \
+                                 WHERE s.id IN ({ph}) AND {filter}"
+                            ))?;
+                            let mut qrows = stmt.query(params.as_slice())?;
+                            while let Some(r) = qrows.next()? {
+                                present_legacy
+                                    .insert(value_ref_to_string(r.get_ref(0)?));
+                            }
+                        }
+                    }
+                    let mut valid_legacy_indices = Vec::new();
+                    let name = match self.kind {
+                        Kind::OpenCode => "OpenCode",
+                        Kind::ZCode => "ZCode",
+                    };
+                    for idx in legacy_indices {
+                        if present_legacy.contains(&sessions[idx].id) {
+                            valid_legacy_indices.push(idx);
+                        } else {
+                            batch_out.push((
+                                idx,
+                                Err(format!(
+                                    "{name} session is missing: {}",
+                                    sessions[idx].id
+                                )
+                                .into()),
+                            ));
+                        }
+                    }
+                    if !valid_legacy_indices.is_empty() {
+                        let leg_batch: Vec<&Session> = valid_legacy_indices
+                            .iter()
+                            .map(|&i| sessions[i])
+                            .collect();
+                        let leg_res = legacy::read_usages_bulk(
+                            connection,
+                            &leg_batch,
+                            !layout.v2,
+                            diagnostics,
+                        )?;
+                        for (idx, res) in
+                            valid_legacy_indices.into_iter().zip(leg_res)
+                        {
+                            batch_out.push((idx, res));
+                        }
+                    }
+                }
+                Ok(batch_out)
+            });
+            match outcome {
+                Ok(pairs) => {
+                    for (idx, res) in pairs {
+                        results[idx] = Some(res);
+                    }
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    for idx in indices {
+                        results[idx] = Some(Err(message.clone().into()));
+                    }
+                }
+            }
+        }
+        Some(results.into_iter().map(Option::unwrap).collect())
+    }
+
     fn source_root(&self) -> &Path {
         &self.root
     }
@@ -720,8 +1051,12 @@ pub fn build_session(
             .and_then(|value| value["id"].as_str().map(str::to_owned))
             .unwrap_or_default()
     } else {
-        json_object(&row["model_message_data"])
-            .map(|value| text(&value["modelID"]).trim().to_owned())
+        facts
+            .and_then(|f| f.model.clone())
+            .or_else(|| {
+                json_object(&row["model_message_data"])
+                    .map(|value| text(&value["modelID"]).trim().to_owned())
+            })
             .unwrap_or_default()
     };
     Session {
@@ -1179,5 +1514,203 @@ mod tests {
                 "ses_a_recent".to_owned(),
             ])
         );
+    }
+
+    #[test]
+    fn opencode_v2_bulk_usage_matches_full_read_and_fingerprint_isolates_edits()
+    {
+        use crate::query::index::SearchIndex;
+        use crate::session::cache::StatCache;
+        use crate::session::usage::SessionUsage;
+        use crate::session::usage_cache::{
+            UsageCache, UsageCacheEntry, fingerprint,
+        };
+
+        let sql = "CREATE TABLE session_v2 (
+                id TEXT PRIMARY KEY, project_id TEXT, slug TEXT,
+                directory TEXT, title TEXT, version TEXT, summary_files INTEGER,
+                cost REAL, tokens_input INTEGER, tokens_output INTEGER,
+                tokens_reasoning INTEGER, tokens_cache_read INTEGER,
+                tokens_cache_write INTEGER, model TEXT, parent_id TEXT,
+                time_created INTEGER, time_updated INTEGER
+            );
+            CREATE TABLE session_message (
+                id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER,
+                time_created INTEGER, data TEXT
+            );
+            CREATE TABLE session_part (
+                message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT,
+                call_id TEXT, time_created INTEGER, time_updated INTEGER,
+                data TEXT
+            );
+            INSERT INTO session_v2 VALUES
+              ('s1', 'p', 's1', '/p', 'S1', '2.0', 0, 0.35, 100, 40, 10, 20, 5, '{\"id\":\"gpt-5\"}', NULL, 1000, 1000),
+              ('s2', 'p', 's2', '/p', 'S2', '2.0', 0, 0.10, 50, 10, 0, 0, 0, '{\"id\":\"claude-sonnet-4\"}', NULL, 2000, 2000);
+            INSERT INTO session_message VALUES
+              ('m1', 's1', 'user', 1, 1000, '{\"text\":\"hello\"}'),
+              ('m2', 's1', 'assistant', 2, 1001, '{\"model\":{\"id\":\"gpt-5\"},\"content\":[],\"cost\":0.20,\"tokens\":{\"input\":60,\"output\":20,\"reasoning\":10,\"cache\":{\"read\":15,\"write\":5}}}'),
+              ('m3', 's1', 'assistant', 3, 1002, '{\"model\":{\"id\":\"o4-mini\"},\"content\":[{\"type\":\"text\",\"text\":\"part2\"}],\"cost\":0.15,\"tokens\":{\"input\":40,\"output\":20,\"cache\":{\"read\":5,\"write\":0}}}'),
+              ('m4', 's2', 'user', 1, 2000, '{\"text\":\"untouched\"}'),
+              ('m5', 's2', 'assistant', 2, 2001, '{\"model\":{\"id\":\"claude-sonnet-4\"},\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"cost\":0.10,\"tokens\":{\"input\":50,\"output\":10,\"cache\":{\"read\":8,\"write\":0}}}');
+            INSERT INTO session_part VALUES
+              ('m2', 's1', 0, 'tool', 'c1', 1001, 1001, '{\"type\":\"tool\",\"id\":\"c1\",\"name\":\"bash\",\"state\":{\"status\":\"completed\",\"content\":[{\"type\":\"text\",\"text\":\"huge-output\"}]}}');";
+        let (dir, mut provider) = database(sql, Kind::OpenCode);
+        let sessions = listed(&mut provider);
+        assert_eq!(sessions.len(), 2);
+
+        let refs: Vec<&Session> = sessions.iter().collect();
+        let bulk = provider
+            .read_usages_bulk(&refs, false, &mut |_| Ok(()))
+            .unwrap();
+        for (s, res) in sessions.iter().zip(bulk) {
+            let full = provider.read(s, false, &mut |_| Ok(())).unwrap();
+            let expected = SessionUsage::from_session_data(&full, &s.model);
+            assert_eq!(res.unwrap(), expected, "v2 {}", s.id);
+        }
+
+        // Populate UsageCache & SearchIndex, then edit ONLY s1's cost & message body.
+        let info = crate::providers::contract::ProviderInfo {
+            name: "opencode",
+            display_name: "OpenCode",
+            scheme: "opencode",
+            identifier_label: "Session ID",
+            uri_prefixes: &["opencode://"],
+        };
+        let mut index = SearchIndex::at(&dir.path().join("search.db")).unwrap();
+        let mut usage_cache =
+            UsageCache::at(&dir.path().join("usage.db")).unwrap();
+        let mut warnings = Vec::new();
+        assert_eq!(
+            index
+                .update(&info, &provider, &sessions, false, &mut warnings)
+                .unwrap()
+                .0,
+            2
+        );
+        let mut stat_cache = StatCache::new();
+        let mut before_fp = HashMap::new();
+        let mut entries = Vec::new();
+        for s in &sessions {
+            let fp = fingerprint(&provider, s, &mut stat_cache);
+            let full = provider.read(s, false, &mut |_| Ok(())).unwrap();
+            entries.push(UsageCacheEntry {
+                provider: "opencode".into(),
+                session_id: s.id.clone(),
+                fingerprint: fp.clone(),
+                usage: SessionUsage::from_session_data(&full, &s.model),
+            });
+            before_fp.insert(s.id.clone(), fp);
+        }
+        usage_cache.put_batch(&entries);
+
+        // 1. Metadata/cost edit on s1 invalidates ONLY s1.
+        let conn = Connection::open(dir.path().join("source.sqlite")).unwrap();
+        conn.execute("UPDATE session_v2 SET cost = 0.99 WHERE id = 's1'", [])
+            .unwrap();
+        let after_cost = listed(&mut provider);
+        let mut stat_cache2 = StatCache::new();
+        for s in &after_cost {
+            let fp = fingerprint(&provider, s, &mut stat_cache2);
+            let hit = usage_cache
+                .with_reader(|r| r.get("opencode", &s.id, &fp))
+                .flatten();
+            if s.id == "s1" {
+                assert_ne!(before_fp[&s.id], fp);
+                assert!(hit.is_none());
+            } else {
+                assert_eq!(before_fp[&s.id], fp);
+                assert!(hit.is_some());
+            }
+        }
+        assert_eq!(
+            index
+                .update(&info, &provider, &after_cost, false, &mut warnings)
+                .unwrap()
+                .0,
+            1
+        );
+
+        // 2. Message body edit on s1 invalidates ONLY s1.
+        conn.execute(
+            "UPDATE session_message SET data = '{\"text\":\"hello edited\"}' WHERE id = 'm1'",
+            [],
+        )
+        .unwrap();
+        let after_body = listed(&mut provider);
+        assert_eq!(
+            index
+                .update(&info, &provider, &after_body, false, &mut warnings)
+                .unwrap()
+                .0,
+            1
+        );
+    }
+
+    #[test]
+    fn legacy_and_zcode_bulk_usage_matches_full_read_with_descendants_and_models()
+     {
+        use crate::session::usage::SessionUsage;
+
+        let sql = [
+            LEGACY,
+            "INSERT INTO session VALUES
+              ('parent', 'Parent', 2000, 2000, 'p', '/p', '1.0', NULL, NULL),
+              ('child', 'Child', 1500, 1500, 'c', '/p', '1.0', NULL, 'parent'),
+              ('solo', 'Solo', 1000, 1000, 's', '/p', '1.0', NULL, NULL);",
+            &message(
+                "p1",
+                "parent",
+                2000,
+                r#"{"role":"user"}"#,
+                &[r#"{"type":"text","text":"Go"}"#],
+            ),
+            &message(
+                "p2",
+                "parent",
+                2001,
+                r#"{"role":"assistant","modelID":"claude-sonnet-4","cost":0.05,"tokens":{"input":100,"output":25,"reasoning":5,"cache":{"read":20,"write":10}}}"#,
+                &[r#"{"type":"text","text":"Step 1"}"#],
+            ),
+            &message(
+                "p3",
+                "parent",
+                2002,
+                r#"{"role":"assistant","modelID":"gpt-5","cost":0.03,"tokens":{"input":50,"output":15,"cache":{"read":5,"write":0}}}"#,
+                &[r#"{"type":"tool","tool":"bash","callID":"c1","state":{"status":"completed","output":"big"}}"#],
+            ),
+            &message(
+                "c1",
+                "child",
+                1500,
+                r#"{"role":"assistant","modelID":"o4-mini","cost":0.02,"tokens":{"input":40,"output":10,"cache":{"read":10,"write":0}}}"#,
+                &[r#"{"type":"text","text":"Sub result"}"#],
+            ),
+            &message(
+                "s1",
+                "solo",
+                1000,
+                r#"{"role":"assistant","modelID":"claude-haiku-4","cost":0.0,"tokens":{"input":30,"output":10}}"#,
+                &[r#"{"type":"text","text":"Solo reply"}"#],
+            ),
+        ]
+        .concat();
+        for kind in [Kind::OpenCode, Kind::ZCode] {
+            let (_dir, mut provider) = database(&sql, kind);
+            let sessions = listed(&mut provider);
+            assert_eq!(sessions.len(), 3);
+            let parent = sessions.iter().find(|s| s.id == "parent").unwrap();
+            // Latest modelID extracted in legacy::facts without correlated subquery.
+            assert_eq!(parent.model, "gpt-5");
+
+            let refs: Vec<&Session> = sessions.iter().collect();
+            let bulk = provider
+                .read_usages_bulk(&refs, false, &mut |_| Ok(()))
+                .unwrap();
+            for (s, res) in sessions.iter().zip(bulk) {
+                let full = provider.read(s, false, &mut |_| Ok(())).unwrap();
+                let expected = SessionUsage::from_session_data(&full, &s.model);
+                assert_eq!(res.unwrap(), expected, "legacy {}", s.id);
+            }
+        }
     }
 }

@@ -393,26 +393,43 @@ fn load_matched_usages(
 
     let mut new_entries: Vec<UsageCacheEntry> = Vec::new();
     let mut failures: Vec<(String, String)> = Vec::new();
+
+    let mut group_buckets: Vec<(usize, Vec<usize>)> = Vec::new();
+    for &idx in &misses {
+        let g = matched[idx].0;
+        if let Some(bucket) = group_buckets.iter_mut().find(|(bg, _)| *bg == g)
+        {
+            bucket.1.push(idx);
+        } else {
+            group_buckets.push((g, vec![idx]));
+        }
+    }
+
+    let mut fallback_misses: Vec<usize> = Vec::new();
     parallel::ordered(
-        &misses,
-        |&idx| {
-            let (g, s) = matched[idx];
-            let group = &scan.groups[g];
-            let session = &group.sessions[s];
+        &group_buckets,
+        |(g, indices)| {
+            let group = &scan.groups[*g];
+            let sessions: Vec<_> = indices
+                .iter()
+                .map(|&idx| &group.sessions[matched[idx].1])
+                .collect();
             let mut diags: Vec<RecoverableDiagnostic> = Vec::new();
-            let result = group
+            let bulk = group
                 .provider
-                .read(session, zh, &mut |diag| {
+                .read_usages_bulk(&sessions, zh, &mut |diag| {
                     diags.push(diag);
                     Ok(())
                 })
-                .map(|data| {
-                    SessionUsage::from_session_data(&data, &session.model)
-                })
-                .map_err(|error| error.to_string());
-            (idx, result, diags)
+                .map(|results| {
+                    results
+                        .into_iter()
+                        .map(|r| r.map_err(|e| e.to_string()))
+                        .collect::<Vec<_>>()
+                });
+            (indices, bulk, diags)
         },
-        |(idx, result, diags)| {
+        |(indices, bulk, diags)| {
             for diag in &diags {
                 writeln!(
                     warnings,
@@ -420,39 +437,112 @@ fn load_matched_usages(
                     diagnostics::record_warning(diag, zh)
                 )?;
             }
-            let (g, s) = matched[idx];
-            let group = &scan.groups[g];
-            let session = &group.sessions[s];
-            match result {
-                Ok(usage) => {
-                    new_entries.push(UsageCacheEntry {
-                        provider: group.info.name.to_owned(),
-                        session_id: session.id.clone(),
-                        fingerprint: fingerprints[idx].clone(),
-                        usage: usage.clone(),
-                    });
-                    usages[idx] = Some(usage);
-                }
-                Err(error) => {
-                    failures
-                        .push((group.info.name.to_owned(), session.id.clone()));
-                    writeln!(
-                        warnings,
-                        "{}",
-                        terminal(
-                            "WARN_SESSION_PARSE_FAILED",
-                            zh,
-                            &[
-                                ("path", path_text(&session.source_path)),
-                                ("error", error),
-                            ],
-                        )
-                    )?;
+            let Some(results) = bulk else {
+                fallback_misses.extend(indices.iter().copied());
+                return Ok(());
+            };
+            for (&idx, result) in indices.iter().zip(results) {
+                let (g, s) = matched[idx];
+                let group = &scan.groups[g];
+                let session = &group.sessions[s];
+                match result {
+                    Ok(usage) => {
+                        new_entries.push(UsageCacheEntry {
+                            provider: group.info.name.to_owned(),
+                            session_id: session.id.clone(),
+                            fingerprint: fingerprints[idx].clone(),
+                            usage: usage.clone(),
+                        });
+                        usages[idx] = Some(usage);
+                    }
+                    Err(error) => {
+                        failures.push((
+                            group.info.name.to_owned(),
+                            session.id.clone(),
+                        ));
+                        writeln!(
+                            warnings,
+                            "{}",
+                            terminal(
+                                "WARN_SESSION_PARSE_FAILED",
+                                zh,
+                                &[
+                                    ("path", path_text(&session.source_path)),
+                                    ("error", error),
+                                ],
+                            )
+                        )?;
+                    }
                 }
             }
             Ok(())
         },
     )?;
+
+    if !fallback_misses.is_empty() {
+        parallel::ordered(
+            &fallback_misses,
+            |&idx| {
+                let (g, s) = matched[idx];
+                let group = &scan.groups[g];
+                let session = &group.sessions[s];
+                let mut diags: Vec<RecoverableDiagnostic> = Vec::new();
+                let result = group
+                    .provider
+                    .read(session, zh, &mut |diag| {
+                        diags.push(diag);
+                        Ok(())
+                    })
+                    .map(|data| {
+                        SessionUsage::from_session_data(&data, &session.model)
+                    })
+                    .map_err(|error| error.to_string());
+                (idx, result, diags)
+            },
+            |(idx, result, diags)| {
+                for diag in &diags {
+                    writeln!(
+                        warnings,
+                        "{}",
+                        diagnostics::record_warning(diag, zh)
+                    )?;
+                }
+                let (g, s) = matched[idx];
+                let group = &scan.groups[g];
+                let session = &group.sessions[s];
+                match result {
+                    Ok(usage) => {
+                        new_entries.push(UsageCacheEntry {
+                            provider: group.info.name.to_owned(),
+                            session_id: session.id.clone(),
+                            fingerprint: fingerprints[idx].clone(),
+                            usage: usage.clone(),
+                        });
+                        usages[idx] = Some(usage);
+                    }
+                    Err(error) => {
+                        failures.push((
+                            group.info.name.to_owned(),
+                            session.id.clone(),
+                        ));
+                        writeln!(
+                            warnings,
+                            "{}",
+                            terminal(
+                                "WARN_SESSION_PARSE_FAILED",
+                                zh,
+                                &[
+                                    ("path", path_text(&session.source_path)),
+                                    ("error", error),
+                                ],
+                            )
+                        )?;
+                    }
+                }
+                Ok(())
+            },
+        )?;
+    }
 
     if let Some(cache) = usage_cache {
         cache.put_batch(&new_entries);

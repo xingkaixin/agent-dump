@@ -23,6 +23,7 @@ pub struct SessionSignal {
     updated: i64,
     title: String,
     sources: Vec<PathSignal>,
+    fingerprint: Option<(PathBuf, String)>,
 }
 
 impl SessionSignal {
@@ -62,39 +63,49 @@ impl SessionSignal {
         .iso_utc();
         write_json_ascii_str(&mut encoded, &iso);
         encoded.push_str(",[");
-        for (i, source) in self.sources.iter().enumerate() {
-            if i > 0 {
-                encoded.push(',');
-            }
-            encoded.push('[');
+        if let Some((path, token)) = &self.fingerprint {
+            encoded.push_str("\"fp\",");
             write_json_ascii_str(
                 &mut encoded,
-                &crate::storage::source_io::path_text(&source.path),
+                &crate::storage::source_io::path_text(path),
             );
             encoded.push(',');
-            match source.modified {
-                Some(time) => {
-                    let nanos =
-                        crate::storage::source_io::system_time_nanos(time);
-                    let _ = write!(encoded, "{nanos}");
+            write_json_ascii_str(&mut encoded, token);
+        } else {
+            for (i, source) in self.sources.iter().enumerate() {
+                if i > 0 {
+                    encoded.push(',');
                 }
-                None => encoded.push_str("null"),
-            }
-            encoded.push(',');
-            match source.changed {
-                Some(changed) => {
-                    let _ = write!(encoded, "{changed}");
+                encoded.push('[');
+                write_json_ascii_str(
+                    &mut encoded,
+                    &crate::storage::source_io::path_text(&source.path),
+                );
+                encoded.push(',');
+                match source.modified {
+                    Some(time) => {
+                        let nanos =
+                            crate::storage::source_io::system_time_nanos(time);
+                        let _ = write!(encoded, "{nanos}");
+                    }
+                    None => encoded.push_str("null"),
                 }
-                None => encoded.push_str("null"),
-            }
-            encoded.push(',');
-            match source.size {
-                Some(size) => {
-                    let _ = write!(encoded, "{size}");
+                encoded.push(',');
+                match source.changed {
+                    Some(changed) => {
+                        let _ = write!(encoded, "{changed}");
+                    }
+                    None => encoded.push_str("null"),
                 }
-                None => encoded.push_str("null"),
+                encoded.push(',');
+                match source.size {
+                    Some(size) => {
+                        let _ = write!(encoded, "{size}");
+                    }
+                    None => encoded.push_str("null"),
+                }
+                encoded.push(']');
             }
-            encoded.push(']');
         }
         encoded.push_str("],");
         write_json_ascii_str(&mut encoded, &self.title);
@@ -112,6 +123,19 @@ impl SessionSignal {
         session: &Session,
         stat_cache: &mut StatCache,
     ) -> Self {
+        if let Some(token) = provider.session_fingerprint(session) {
+            // Keep source_path size cached once per DB for callers like
+            // SearchIndex byte-budget estimation.
+            stat_cache
+                .entry(session.source_path.clone())
+                .or_insert_with(|| stat_path(&session.source_path));
+            return Self {
+                updated: session.updated_at.as_microsecond(),
+                title: session.title.clone(),
+                sources: Vec::new(),
+                fingerprint: Some((session.source_path.clone(), token)),
+            };
+        }
         let mut sources = Vec::new();
         for path in provider.change_sources(session) {
             if sources
@@ -139,6 +163,7 @@ impl SessionSignal {
             updated: session.updated_at.as_microsecond(),
             title: session.title.clone(),
             sources,
+            fingerprint: None,
         }
     }
 }
@@ -201,22 +226,116 @@ impl Entry {
     }
 }
 
-struct ByteCount(usize);
-
-impl std::io::Write for ByteCount {
-    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-        self.0 += buffer.len();
-        Ok(buffer.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+fn value_estimated_len(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::Null => 4,
+        serde_json::Value::Bool(flag) => {
+            if *flag {
+                4
+            } else {
+                5
+            }
+        }
+        serde_json::Value::Number(number) => number.as_str().len(),
+        serde_json::Value::String(text) => text.len().saturating_add(2),
+        serde_json::Value::Array(items) => {
+            items.iter().fold(2_usize, |acc, item| {
+                acc.saturating_add(value_estimated_len(item))
+                    .saturating_add(1)
+            })
+        }
+        serde_json::Value::Object(map) => map_estimated_len(map),
     }
 }
 
+fn map_estimated_len(
+    map: &serde_json::Map<String, serde_json::Value>,
+) -> usize {
+    map.iter().fold(2_usize, |acc, (key, value)| {
+        acc.saturating_add(key.len())
+            .saturating_add(value_estimated_len(value))
+            .saturating_add(4)
+    })
+}
+
+fn opt_str_len(value: Option<&String>) -> usize {
+    value.map_or(4, |text| text.len().saturating_add(2))
+}
+
+fn part_estimated_len(part: &crate::session::Part) -> usize {
+    use crate::session::Part;
+    match part {
+        Part::Text(part) | Part::Reasoning(part) => {
+            48_usize.saturating_add(part.text.len())
+        }
+        Part::Plan(part) => 64_usize
+            .saturating_add(part.input.len())
+            .saturating_add(part.approval_status.len())
+            .saturating_add(value_estimated_len(&part.output)),
+        Part::Tool(part) => 96_usize
+            .saturating_add(part.tool.len())
+            .saturating_add(part.call_id.len())
+            .saturating_add(part.title.len())
+            .saturating_add(opt_str_len(part.subagent_type.as_ref()))
+            .saturating_add(opt_str_len(part.nickname.as_ref()))
+            .saturating_add(opt_str_len(part.subagent_id.as_ref()))
+            .saturating_add(map_estimated_len(&part.state)),
+        Part::Image(part) => 48_usize
+            .saturating_add(opt_str_len(part.mime_type.as_ref()))
+            .saturating_add(value_estimated_len(&part.data)),
+        Part::StepStart(part) | Part::StepFinish(part) => 48_usize
+            .saturating_add(value_estimated_len(&part.reason))
+            .saturating_add(value_estimated_len(&part.tokens))
+            .saturating_add(value_estimated_len(&part.cost)),
+        Part::Unknown(part) => 40_usize
+            .saturating_add(part.kind.len())
+            .saturating_add(part.data.as_ref().map_or(0, value_estimated_len)),
+    }
+}
+
+fn message_estimated_len(message: &crate::session::Message) -> usize {
+    let mut total = 128_usize
+        .saturating_add(message.id.len())
+        .saturating_add(message.role.len())
+        .saturating_add(opt_str_len(message.agent.as_ref()))
+        .saturating_add(opt_str_len(message.mode.as_ref()))
+        .saturating_add(opt_str_len(message.provider.as_ref()))
+        .saturating_add(opt_str_len(message.nickname.as_ref()))
+        .saturating_add(opt_str_len(message.subagent_id.as_ref()))
+        .saturating_add(opt_str_len(message.tool_call_id.as_ref()))
+        .saturating_add(opt_str_len(message.entry_id.as_ref()))
+        .saturating_add(message.model.as_ref().map_or(4, value_estimated_len))
+        .saturating_add(value_estimated_len(&message.time_completed))
+        .saturating_add(
+            message.entry_type.as_ref().map_or(0, value_estimated_len),
+        )
+        .saturating_add(
+            message.parent_id.as_ref().map_or(0, value_estimated_len),
+        )
+        .saturating_add(map_estimated_len(&message.tokens))
+        .saturating_add(map_estimated_len(&message.extra))
+        .saturating_add(message.metadata.as_ref().map_or(0, map_estimated_len));
+    for part in &message.parts {
+        total = total.saturating_add(part_estimated_len(part));
+    }
+    total
+}
+
 pub fn serialized_len(data: &SessionData) -> usize {
-    let mut count = ByteCount(0);
-    serde_json::to_writer(&mut count, data).map_or(usize::MAX, |()| count.0)
+    let mut total = 160_usize
+        .saturating_add(data.id.len())
+        .saturating_add(data.title.len())
+        .saturating_add(value_estimated_len(&data.slug))
+        .saturating_add(value_estimated_len(&data.directory))
+        .saturating_add(value_estimated_len(&data.version))
+        .saturating_add(value_estimated_len(&data.summary_files))
+        .saturating_add(data.metadata.as_ref().map_or(0, value_estimated_len))
+        .saturating_add(map_estimated_len(&data.extra))
+        .saturating_add(map_estimated_len(&data.stats.extra));
+    for message in &data.messages {
+        total = total.saturating_add(message_estimated_len(message));
+    }
+    total
 }
 
 pub struct SessionDataCache {
