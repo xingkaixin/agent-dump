@@ -5,13 +5,16 @@ use agent_dump_core::providers::registry;
 use agent_dump_core::query::project_path;
 use agent_dump_core::query::scanner::Scan;
 use agent_dump_core::storage::private_files;
-use agent_dump_core::storage::source_io::path_text;
+use agent_dump_core::storage::source_io::{self, path_text};
 use jiff::civil::Date;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub struct Target<'a> {
     pub raw_dir: &'a Path,
@@ -65,11 +68,12 @@ pub struct Summary {
     pub date_read_failed_count: usize,
 }
 
-struct RenderedUnit {
+struct UnitGroup {
     date: String,
+    project_directory: String,
     filename: String,
-    content: String,
-    manifest: ManifestUnit,
+    relative: String,
+    entries: Vec<Entry>,
 }
 
 fn check_prefix_not_symlink(prefix: &Path) -> crate::Result<()> {
@@ -157,38 +161,62 @@ pub fn guard_output_dir(raw: &Path, abs: &Path) -> crate::Result<()> {
     Ok(())
 }
 
-fn guard_child_dir(path: &Path) -> crate::Result<()> {
-    check_no_symlink_components(path)?;
-    if path.exists() {
-        if !path.is_dir() {
-            return Err(
-                "Collect bundle output path conflicts with a file".into()
-            );
+fn guard_local_dir(path: &Path) -> crate::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(
+                    "Collect bundle output must not be a symlink".into()
+                );
+            }
+            if !meta.is_dir() {
+                return Err(
+                    "Collect bundle output path conflicts with a file".into()
+                );
+            }
+            check_private_dir_mode(path)?;
+            Ok(())
         }
-        check_private_dir_mode(path)?;
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
     }
-    if registry::inside_source(path)? {
-        return Err(
-            "Collect output must be outside the Provider source directory"
-                .into(),
-        );
-    }
-    Ok(())
 }
 
-fn guard_child_file(path: &Path) -> crate::Result<()> {
-    check_no_symlink_components(path)?;
-    if path.is_dir() {
-        return Err(
-            "Collect bundle file path conflicts with a directory".into()
-        );
+fn guard_local_file(path: &Path) -> crate::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(
+                    "Collect bundle output must not be a symlink".into()
+                );
+            }
+            if meta.is_dir() {
+                return Err(
+                    "Collect bundle file path conflicts with a directory"
+                        .into(),
+                );
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
     }
-    if registry::inside_source(path)? {
-        return Err(
-            "Collect output must be outside the Provider source directory"
-                .into(),
-        );
+}
+
+fn write_new_private_file(path: &Path, bytes: &[u8]) -> crate::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    // `create_new` (O_CREAT|O_EXCL) atomically refuses pre-existing files and symlinks.
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
+    let mut file = options
+        .open(path)
+        .map_err(|error| source_io::Error::native(path, &error))?;
+    file.write_all(bytes)
+        .map_err(|error| source_io::Error::native(path, &error))?;
     Ok(())
 }
 
@@ -226,9 +254,20 @@ fn render_unit(
     date: &str,
     project_directory: &str,
     mode: Mode,
-    entries: &[&Entry],
+    entries: &[Entry],
 ) -> String {
-    let mut out = String::new();
+    let capacity: usize = 256
+        + entries
+            .iter()
+            .map(|entry| {
+                128 + entry
+                    .messages
+                    .iter()
+                    .map(|message| message.text.len() + 64)
+                    .sum::<usize>()
+            })
+            .sum::<usize>();
+    let mut out = String::with_capacity(capacity);
     let display_dir = if project_directory.is_empty() {
         "(unknown)".to_owned()
     } else {
@@ -319,8 +358,8 @@ fn render_instructions(
     )
 }
 
-fn build_units(entries: &[Entry], mode: Mode) -> Vec<RenderedUnit> {
-    let mut grouped: BTreeMap<(Date, String, String), Vec<&Entry>> =
+fn group_units(entries: Vec<Entry>, mode: Mode) -> Vec<UnitGroup> {
+    let mut grouped: BTreeMap<(Date, String, String), Vec<Entry>> =
         BTreeMap::new();
     for entry in entries {
         let project_directory = entry.session.working_directory();
@@ -356,57 +395,117 @@ fn build_units(entries: &[Entry], mode: Mode) -> Vec<RenderedUnit> {
         let slug = slug_for_directory(&project_directory);
         let filename = format!("{idx:03}-{slug}.md");
         let relative = format!("units/{date_text}/{filename}");
-        let content =
-            render_unit(&date_text, &project_directory, mode, &group_entries);
-        let chars = content.chars().count();
-        let sha256 = private_files::sha256_hex(content.as_bytes());
-        let uris: Vec<String> = group_entries.iter().map(|e| e.uri()).collect();
-        let manifest = ManifestUnit {
-            date: date_text.clone(),
-            project_directory,
-            session_count: uris.len(),
-            uris,
-            file: relative,
-            chars,
-            sha256,
-        };
-        units.push(RenderedUnit {
+        units.push(UnitGroup {
             date: date_text,
+            project_directory,
             filename,
-            content,
-            manifest,
+            relative,
+            entries: group_entries,
         });
     }
     units
 }
 
+fn write_unit_file(
+    units_root: &Path,
+    mode: Mode,
+    unit: UnitGroup,
+) -> crate::Result<ManifestUnit> {
+    let file_path = units_root.join(&unit.date).join(&unit.filename);
+    let content =
+        render_unit(&unit.date, &unit.project_directory, mode, &unit.entries);
+    let chars = content.chars().count();
+    let sha256 = private_files::sha256_hex(content.as_bytes());
+    let uris: Vec<String> = unit.entries.iter().map(Entry::uri).collect();
+    write_new_private_file(&file_path, content.as_bytes())?;
+    drop(content);
+    drop(unit.entries);
+    Ok(ManifestUnit {
+        date: unit.date,
+        project_directory: unit.project_directory,
+        session_count: uris.len(),
+        uris,
+        file: unit.relative,
+        chars,
+        sha256,
+    })
+}
+
+fn write_units_parallel(
+    units_root: &Path,
+    mode: Mode,
+    units: Vec<UnitGroup>,
+) -> crate::Result<Vec<ManifestUnit>> {
+    let total = units.len();
+    if total == 0 {
+        return Ok(Vec::new());
+    }
+    if total == 1 {
+        let unit = units.into_iter().next().unwrap();
+        return Ok(vec![write_unit_file(units_root, mode, unit)?]);
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(4, std::num::NonZero::get)
+        .min(total);
+    let queue = Mutex::new(units.into_iter().enumerate());
+    let stop = AtomicBool::new(false);
+    let slots: Mutex<Vec<Option<ManifestUnit>>> =
+        Mutex::new((0..total).map(|_| None).collect());
+    let first_error: Mutex<Option<crate::Error>> = Mutex::new(None);
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let (queue, stop, slots, first_error) =
+                (&queue, &stop, &slots, &first_error);
+            scope.spawn(move || {
+                loop {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let next = queue.lock().unwrap().next();
+                    let Some((index, unit)) = next else {
+                        break;
+                    };
+                    match write_unit_file(units_root, mode, unit) {
+                        Ok(manifest) => {
+                            slots.lock().unwrap()[index] = Some(manifest);
+                        }
+                        Err(error) => {
+                            stop.store(true, Ordering::Release);
+                            let mut slot = first_error.lock().unwrap();
+                            if slot.is_none() {
+                                *slot = Some(error);
+                            }
+                            drop(slot);
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some(error) = first_error.into_inner().unwrap() {
+        return Err(error);
+    }
+    Ok(slots
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .map(Option::unwrap)
+        .collect())
+}
+
 pub fn write_bundle(
     operation: &Operation,
     scan: &Scan,
-    entries: &[Entry],
+    entries: Vec<Entry>,
     since: Date,
     until: Date,
     target: &Target<'_>,
     gaps: &Gaps<'_>,
 ) -> crate::Result<Summary> {
     guard_output_dir(target.raw_dir, target.abs_dir)?;
-
-    let units_root = target.abs_dir.join("units");
-    let instructions_path = target.abs_dir.join("INSTRUCTIONS.md");
-    let manifest_path = target.abs_dir.join("manifest.json");
-    guard_child_dir(&units_root)?;
-    guard_child_file(&instructions_path)?;
-    guard_child_file(&manifest_path)?;
-
-    let rendered = build_units(entries, operation.mode);
-    let mut checked_dates = HashSet::new();
-    for unit in &rendered {
-        let date_dir = units_root.join(&unit.date);
-        if checked_dates.insert(unit.date.clone()) {
-            guard_child_dir(&date_dir)?;
-        }
-        guard_child_file(&date_dir.join(&unit.filename))?;
-    }
 
     let resolved_report = project_path(&path_text(target.report_path))?;
     if registry::inside_source(&resolved_report)? {
@@ -415,6 +514,21 @@ pub fn write_bundle(
                 .into(),
         );
     }
+
+    let units_root = target.abs_dir.join("units");
+    let instructions_path = target.abs_dir.join("INSTRUCTIONS.md");
+    let manifest_path = target.abs_dir.join("manifest.json");
+    guard_local_dir(&units_root)?;
+    guard_local_file(&instructions_path)?;
+    guard_local_file(&manifest_path)?;
+
+    let session_count =
+        entries.iter().map(Entry::uri).collect::<HashSet<_>>().len();
+    let grouped = group_units(entries, operation.mode);
+    let unit_count = grouped.len();
+    let unique_dates: BTreeSet<String> =
+        grouped.iter().map(|unit| unit.date.clone()).collect();
+
     let report_path = path_text(&resolved_report);
     let instructions =
         render_instructions(operation.mode, since, until, &report_path);
@@ -433,10 +547,6 @@ pub fn write_bundle(
         "partial"
     };
 
-    let session_count =
-        entries.iter().map(Entry::uri).collect::<HashSet<_>>().len();
-    let unit_count = rendered.len();
-
     let query = operation.query.as_ref().map(|q| {
         json!({
             "providers": q.providers,
@@ -448,20 +558,21 @@ pub fn write_bundle(
     });
 
     private_files::ensure_directory(target.abs_dir)?;
+    guard_local_dir(target.abs_dir)?;
     private_files::ensure_directory(&units_root)?;
+    guard_local_dir(&units_root)?;
 
-    let mut manifest_units = Vec::with_capacity(rendered.len());
-    for unit in rendered {
-        let date_dir = units_root.join(&unit.date);
-        guard_child_dir(&date_dir)?;
+    for date in &unique_dates {
+        let date_dir = units_root.join(date);
+        guard_local_dir(&date_dir)?;
         private_files::ensure_directory(&date_dir)?;
-        let file_path = date_dir.join(&unit.filename);
-        guard_child_file(&file_path)?;
-        private_files::write_bytes(&file_path, unit.content.as_bytes())?;
-        manifest_units.push(unit.manifest);
+        guard_local_dir(&date_dir)?;
     }
 
-    guard_child_file(&instructions_path)?;
+    let manifest_units =
+        write_units_parallel(&units_root, operation.mode, grouped)?;
+
+    guard_local_file(&instructions_path)?;
     private_files::write_bytes(&instructions_path, instructions.as_bytes())?;
 
     let timezone = jiff::tz::TimeZone::system()
@@ -489,7 +600,7 @@ pub fn write_bundle(
     };
     let manifest_json =
         format!("{}\n", serde_json::to_string_pretty(&manifest)?);
-    guard_child_file(&manifest_path)?;
+    guard_local_file(&manifest_path)?;
     private_files::write_bytes(&manifest_path, manifest_json.as_bytes())?;
 
     Ok(Summary {
@@ -509,7 +620,7 @@ pub fn write_bundle(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::collect::model::BundleMessage;
+    use crate::collect::model::{Action, BundleMessage};
     use agent_dump_core::providers::contract::ProviderInfo;
     use agent_dump_core::session::Session;
     use agent_dump_core::session::timestamp::Timestamp;
@@ -559,41 +670,173 @@ mod tests {
     #[test]
     fn pm_groups_by_date_and_project_while_insight_splits_by_session() {
         let d1: Date = "2026-01-15".parse().unwrap();
-        let e1 = entry(
-            d1,
-            "s1",
-            "/work/app",
-            vec![BundleMessage {
-                position: 1,
-                role: "user".into(),
-                text: "first".into(),
-            }],
-        );
-        let e2 = entry(
-            d1,
-            "s2",
-            "/work/app",
-            vec![BundleMessage {
-                position: 3,
-                role: "assistant".into(),
-                text: "second".into(),
-            }],
-        );
-        let entries = vec![e1, e2];
+        let make = || {
+            vec![
+                entry(
+                    d1,
+                    "s1",
+                    "/work/app",
+                    vec![BundleMessage {
+                        position: 1,
+                        role: "user".into(),
+                        text: "first".into(),
+                    }],
+                ),
+                entry(
+                    d1,
+                    "s2",
+                    "/work/app",
+                    vec![BundleMessage {
+                        position: 3,
+                        role: "assistant".into(),
+                        text: "second".into(),
+                    }],
+                ),
+            ]
+        };
 
-        let pm = build_units(&entries, Mode::Pm);
+        let pm = group_units(make(), Mode::Pm);
         assert_eq!(pm.len(), 1);
-        assert_eq!(pm[0].manifest.session_count, 2);
-        assert_eq!(pm[0].manifest.uris, vec!["codex://s1", "codex://s2"]);
-        assert_eq!(pm[0].manifest.file, "units/2026-01-15/001-app.md");
-        assert!(pm[0].content.contains("codex://s1#msg-1"));
-        assert!(pm[0].content.contains("codex://s2#msg-3"));
+        assert_eq!(pm[0].entries.len(), 2);
+        assert_eq!(
+            pm[0].entries.iter().map(Entry::uri).collect::<Vec<_>>(),
+            vec!["codex://s1", "codex://s2"]
+        );
+        assert_eq!(pm[0].relative, "units/2026-01-15/001-app.md");
+        let pm_text = render_unit(
+            &pm[0].date,
+            &pm[0].project_directory,
+            Mode::Pm,
+            &pm[0].entries,
+        );
+        assert!(pm_text.contains("codex://s1#msg-1"));
+        assert!(pm_text.contains("codex://s2#msg-3"));
 
-        let insight = build_units(&entries, Mode::Insight);
+        let insight = group_units(make(), Mode::Insight);
         assert_eq!(insight.len(), 2);
-        assert_eq!(insight[0].manifest.file, "units/2026-01-15/001-app.md");
-        assert_eq!(insight[1].manifest.file, "units/2026-01-15/002-app.md");
-        assert_eq!(insight[0].manifest.session_count, 1);
-        assert_eq!(insight[1].manifest.session_count, 1);
+        assert_eq!(insight[0].relative, "units/2026-01-15/001-app.md");
+        assert_eq!(insight[1].relative, "units/2026-01-15/002-app.md");
+        assert_eq!(insight[0].entries.len(), 1);
+        assert_eq!(insight[1].entries.len(), 1);
+    }
+
+    #[test]
+    fn parallel_write_bundle_is_deterministic_and_private() {
+        let base = std::env::temp_dir()
+            .join(format!("agent-dump-bundle-test-{}", uuid::Uuid::new_v4()));
+        private_files::ensure_directory(&base).unwrap();
+        let d1: Date = "2026-01-15".parse().unwrap();
+        let d2: Date = "2026-01-16".parse().unwrap();
+
+        let make_entries = || {
+            (0..24)
+                .map(|i| {
+                    entry(
+                        if i % 2 == 0 { d1 } else { d2 },
+                        &format!("s-{i:02}"),
+                        &format!("/work/proj-{}", i % 6),
+                        vec![BundleMessage {
+                            position: 1,
+                            role: "user".into(),
+                            text: format!("unit payload {i}"),
+                        }],
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let op = Operation {
+            days: None,
+            since: None,
+            until: None,
+            save: None,
+            output: None,
+            mode: Mode::Insight,
+            action: Action::EmitBundle,
+            json: false,
+            query: None,
+        };
+        let scan = Scan::default();
+        let gaps = Gaps {
+            query_failures: 0,
+            read_failed: &[],
+        };
+        let report_path = base.join("report.md");
+
+        let out_a = base.join("bundle-a");
+        let out_b = base.join("bundle-b");
+        let summary_a = write_bundle(
+            &op,
+            &scan,
+            make_entries(),
+            d1,
+            d2,
+            &Target {
+                raw_dir: &out_a,
+                abs_dir: &out_a,
+                report_path: &report_path,
+            },
+            &gaps,
+        )
+        .unwrap();
+        let summary_b = write_bundle(
+            &op,
+            &scan,
+            make_entries(),
+            d1,
+            d2,
+            &Target {
+                raw_dir: &out_b,
+                abs_dir: &out_b,
+                report_path: &report_path,
+            },
+            &gaps,
+        )
+        .unwrap();
+
+        assert_eq!(summary_a.unit_count, 24);
+        assert_eq!(summary_b.unit_count, 24);
+        assert_eq!(
+            std::fs::read(&summary_a.manifest_path).unwrap(),
+            std::fs::read(&summary_b.manifest_path).unwrap()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let manifest: Value = serde_json::from_slice(
+                &std::fs::read(&summary_a.manifest_path).unwrap(),
+            )
+            .unwrap();
+            let first =
+                out_a.join(manifest["units"][0]["file"].as_str().unwrap());
+            assert_eq!(
+                std::fs::metadata(&first).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_guards_and_private_create_reject_symlinks() {
+        let base = std::env::temp_dir()
+            .join(format!("agent-dump-symlink-test-{}", uuid::Uuid::new_v4()));
+        private_files::ensure_directory(&base).unwrap();
+        let target_dir = base.join("real-dir");
+        private_files::ensure_directory(&target_dir).unwrap();
+        let dir_link = base.join("dir-link");
+        std::os::unix::fs::symlink(&target_dir, &dir_link).unwrap();
+        assert!(guard_local_dir(&dir_link).is_err());
+
+        let target_file = base.join("real-file");
+        std::fs::write(&target_file, b"keep").unwrap();
+        let file_link = base.join("file-link");
+        std::os::unix::fs::symlink(&target_file, &file_link).unwrap();
+        assert!(guard_local_file(&file_link).is_err());
+        assert!(write_new_private_file(&file_link, b"overwrite").is_err());
+        assert_eq!(std::fs::read(&target_file).unwrap(), b"keep");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

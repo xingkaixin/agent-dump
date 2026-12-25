@@ -379,7 +379,7 @@ pub fn run(
         let summary = match bundle::write_bundle(
             operation,
             &scan,
-            &entries,
+            entries,
             since,
             until,
             &bundle::Target {
