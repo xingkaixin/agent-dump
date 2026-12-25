@@ -2,9 +2,10 @@ use crate::providers::sqlite::connection::{connect, has_column};
 use crate::session::Session;
 use crate::storage::sqlite_cache::{self, OpenError};
 use rusqlite::{Connection, OptionalExtension, Statement, params};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 const SCHEMA_VERSION: i64 = 1;
@@ -33,56 +34,191 @@ fn remove_sqlite_files(path: &Path) {
     }
 }
 
+fn path_has_parent_dir(path: &Path) -> bool {
+    path.components()
+        .any(|component| matches!(component, Component::ParentDir))
+}
+
+fn is_top_level_path(path: &Path) -> bool {
+    path.parent().is_none_or(|parent| parent.parent().is_none())
+}
+
 fn inside_selected_sources(
     cache_path: &Path,
     source_paths: &[PathBuf],
 ) -> bool {
-    let Some(target) =
-        crate::providers::registry::canonicalize_with_tail(cache_path).ok()
+    let Ok(target) =
+        crate::providers::registry::canonicalize_with_tail(cache_path)
     else {
         return true;
     };
-    let mut roots: HashSet<PathBuf> = HashSet::new();
-    let mut checked_ancestors: HashSet<PathBuf> = HashSet::new();
-    for path in source_paths {
-        if let Some(parent) = path.parent() {
-            roots.insert(parent.to_owned());
-            for ancestor in parent.ancestors() {
-                if ancestor.as_os_str().is_empty()
-                    || !checked_ancestors.insert(ancestor.to_owned())
-                {
-                    break;
-                }
-                if ancestor
-                    .symlink_metadata()
-                    .is_ok_and(|meta| meta.file_type().is_symlink())
-                {
-                    roots.insert(ancestor.to_owned());
-                }
-            }
-        }
-    }
+    let Ok(abs_cache) = std::path::absolute(cache_path) else {
+        return true;
+    };
+
+    let mut provider_roots: HashSet<PathBuf> = HashSet::new();
     for registration in crate::providers::registry::all() {
         let mut provider = (registration.open)();
-        if let Ok(search_roots) = provider.search_roots() {
-            for (_, root) in search_roots {
-                if root.exists() {
-                    roots.insert(root);
-                }
-            }
-        }
         if let Ok(protected) = provider.protected_roots() {
             for root in protected {
                 let archive = root.join("archived_sessions");
                 if archive.exists() {
-                    roots.insert(archive);
+                    provider_roots.insert(archive);
+                }
+                provider_roots.insert(root);
+            }
+        }
+        if let Ok(search_roots) = provider.search_roots() {
+            for (_, root) in search_roots {
+                if root.exists() {
+                    provider_roots.insert(root);
                 }
             }
         }
     }
-    for root in roots {
-        let Some(resolved) =
-            crate::providers::registry::canonicalize_with_tail(&root).ok()
+
+    let mut owned_roots: Vec<(PathBuf, usize)> =
+        Vec::with_capacity(provider_roots.len() * 2);
+    let mut seen_owned: HashSet<PathBuf> =
+        HashSet::with_capacity(provider_roots.len() * 2);
+    for root in provider_roots {
+        let Ok(resolved) =
+            crate::providers::registry::canonicalize_with_tail(&root)
+        else {
+            return true;
+        };
+        if crate::providers::registry::path_within(&target, &resolved) {
+            return true;
+        }
+        if let Ok(abs_root) = std::path::absolute(&root)
+            && seen_owned.insert(abs_root.clone())
+        {
+            let depth = abs_root.components().count();
+            owned_roots.push((abs_root, depth));
+        }
+        if seen_owned.insert(resolved.clone()) {
+            let depth = resolved.components().count();
+            owned_roots.push((resolved, depth));
+        }
+    }
+    owned_roots.sort_by(|a, b| b.1.cmp(&a.1));
+
+    let home = crate::providers::files::home()
+        .ok()
+        .and_then(|h| std::path::absolute(h).ok());
+    let mut checked_parents: HashSet<&Path> =
+        HashSet::with_capacity(source_paths.len().min(64));
+    let mut checked_owned_ancestors: HashSet<PathBuf> = HashSet::new();
+    let mut checked_orphan_ancestors: HashSet<PathBuf> = HashSet::new();
+    let mut extra_roots: HashSet<PathBuf> = HashSet::new();
+    let mut last_owned: Option<usize> = None;
+    let mut owned_dirs_to_check: Vec<PathBuf> = Vec::new();
+
+    for path in source_paths {
+        let Some(parent) = path.parent() else {
+            continue;
+        };
+        if !checked_parents.insert(parent) {
+            continue;
+        }
+        let abs_parent: Cow<'_, Path> =
+            if parent.is_absolute() && !path_has_parent_dir(parent) {
+                Cow::Borrowed(parent)
+            } else {
+                let Ok(abs) = std::path::absolute(parent) else {
+                    return true;
+                };
+                Cow::Owned(abs)
+            };
+
+        // Check if parent sits beneath a known provider root; if so, only
+        // inspect symlinks strictly below that root so shared host/temp
+        // symlinks above it (e.g. /tmp -> /private/tmp, symlinked $HOME)
+        // never disable caching.
+        let matched_idx = (!path_has_parent_dir(&abs_parent))
+            .then(|| {
+                if let Some(idx) = last_owned
+                    && crate::providers::registry::path_within(
+                        &abs_parent,
+                        &owned_roots[idx].0,
+                    )
+                {
+                    return Some(idx);
+                }
+                owned_roots.iter().position(|(root, _)| {
+                    crate::providers::registry::path_within(&abs_parent, root)
+                })
+            })
+            .flatten();
+
+        if let Some(idx) = matched_idx {
+            last_owned = Some(idx);
+            let root_depth = owned_roots[idx].1;
+            let parent_depth = abs_parent.components().count();
+            let steps = parent_depth.saturating_sub(root_depth);
+            for ancestor in abs_parent.ancestors().take(steps) {
+                if ancestor.as_os_str().is_empty()
+                    || !checked_owned_ancestors.insert(ancestor.to_owned())
+                {
+                    break;
+                }
+                owned_dirs_to_check.push(ancestor.to_owned());
+            }
+            continue;
+        }
+
+        extra_roots.insert(abs_parent.to_path_buf());
+        for ancestor in abs_parent.ancestors() {
+            if ancestor.as_os_str().is_empty()
+                || is_top_level_path(ancestor)
+                || home.as_deref().is_some_and(|h| {
+                    crate::providers::registry::path_within(h, ancestor)
+                })
+                || !checked_orphan_ancestors.insert(ancestor.to_owned())
+            {
+                break;
+            }
+            if ancestor
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.file_type().is_symlink())
+                && !crate::providers::registry::path_within(
+                    &abs_cache, ancestor,
+                )
+            {
+                extra_roots.insert(ancestor.to_owned());
+            }
+        }
+    }
+
+    if owned_dirs_to_check.len() >= 256 {
+        let _ = crate::parallel::ordered(
+            &owned_dirs_to_check,
+            |dir| {
+                dir.symlink_metadata()
+                    .is_ok_and(|meta| meta.file_type().is_symlink())
+                    .then(|| dir.clone())
+            },
+            |maybe_link| {
+                if let Some(link) = maybe_link {
+                    extra_roots.insert(link);
+                }
+                Ok(())
+            },
+        );
+    } else {
+        for dir in owned_dirs_to_check {
+            if dir
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.file_type().is_symlink())
+            {
+                extra_roots.insert(dir);
+            }
+        }
+    }
+
+    for root in extra_roots {
+        let Ok(resolved) =
+            crate::providers::registry::canonicalize_with_tail(&root)
         else {
             return true;
         };
@@ -168,9 +304,7 @@ impl DiscoveryCache {
     ) -> Option<Self> {
         // Never create directories or files inside any provider source tree,
         // including symlinked session directories.
-        if crate::providers::registry::inside_source(path).unwrap_or(true)
-            || inside_selected_sources(path, source_paths)
-        {
+        if inside_selected_sources(path, source_paths) {
             return None;
         }
         Self::at(path)
@@ -1328,5 +1462,43 @@ mod tests {
             assert_eq!(discovery.sessions.len(), 1);
         }
         assert_eq!(parses, 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_ancestor_allows_sibling_cache_but_blocks_source_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_root = dir.path().join("real-root");
+        let sessions_dir = real_root.join("sessions/p1");
+        let cache_dir = real_root.join("cache");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let session_file = sessions_dir.join("s1.jsonl");
+        std::fs::write(&session_file, "{}\n").unwrap();
+
+        let sym_root = dir.path().join("sym-root");
+        std::os::unix::fs::symlink(&real_root, &sym_root).unwrap();
+        let sym_session = sym_root.join("sessions/p1/s1.jsonl");
+        let sym_cache = sym_root.join("cache/discovery-cache.db");
+
+        // Shared symlinked ancestor above source and cache must allow caching.
+        assert!(
+            DiscoveryCache::open_checked_for_paths(
+                &sym_cache,
+                std::slice::from_ref(&sym_session),
+            )
+            .is_some()
+        );
+
+        // Cache placed inside the source directory itself must still be blocked.
+        let inside_source = sym_root.join("sessions/p1/never-create/cache.db");
+        assert!(
+            DiscoveryCache::open_checked_for_paths(
+                &inside_source,
+                std::slice::from_ref(&sym_session),
+            )
+            .is_none()
+        );
+        assert!(!inside_source.parent().unwrap().exists());
     }
 }

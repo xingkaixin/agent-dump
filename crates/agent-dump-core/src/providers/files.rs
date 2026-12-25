@@ -214,26 +214,32 @@ enum Probe {
     Uncached,
 }
 
+fn default_prune(
+    prune_mtime: bool,
+    metadata: &std::fs::Metadata,
+    since: Timestamp,
+) -> bool {
+    prune_mtime
+        && metadata
+            .modified()
+            .ok()
+            .and_then(|time| Timestamp::try_from(time).ok())
+            .is_some_and(|modified| modified < since)
+}
+
 fn probe(
     path: &Path,
-    prune_mtime: bool,
     since: Option<Timestamp>,
+    should_prune: &(impl Fn(&Path, &std::fs::Metadata, Timestamp) -> bool + Sync),
     fingerprinter: &Fingerprinter,
 ) -> Probe {
     let Ok(metadata) = path.metadata() else {
         return Probe::Uncached;
     };
-    if prune_mtime && let Some(since) = since {
-        let Some(modified) = metadata
-            .modified()
-            .ok()
-            .and_then(|time| Timestamp::try_from(time).ok())
-        else {
-            return Probe::Uncached;
-        };
-        if modified < since {
-            return Probe::Pruned;
-        }
+    if let Some(since) = since
+        && should_prune(path, &metadata, since)
+    {
+        return Probe::Pruned;
     }
     fingerprinter
         .fingerprint(path, &metadata)
@@ -248,20 +254,31 @@ pub fn discover<S: Send>(
     scan: impl Fn(&Path) -> crate::Result<S> + Sync,
     parse: impl FnMut(&Path, S, Option<Timestamp>) -> crate::Result<Option<Session>>,
 ) -> crate::Result<Discovery> {
-    let cache = (!files.paths.is_empty())
-        .then(|| DiscoveryCache::open_for_paths(&files.paths))
-        .flatten();
-    discover_with_cache(
+    discover_with_prune(
         provider,
         files,
         window,
-        prune_mtime,
-        cache,
+        |_, metadata, since| default_prune(prune_mtime, metadata, since),
         scan,
         parse,
     )
 }
 
+pub fn discover_with_prune<S: Send>(
+    provider: &'static str,
+    files: SourceFiles,
+    window: Window,
+    should_prune: impl Fn(&Path, &std::fs::Metadata, Timestamp) -> bool + Sync,
+    scan: impl Fn(&Path) -> crate::Result<S> + Sync,
+    parse: impl FnMut(&Path, S, Option<Timestamp>) -> crate::Result<Option<Session>>,
+) -> crate::Result<Discovery> {
+    let cache = (!files.paths.is_empty())
+        .then(|| DiscoveryCache::open_for_paths(&files.paths))
+        .flatten();
+    discover_impl(provider, files, window, cache, should_prune, scan, parse)
+}
+
+#[allow(dead_code)]
 pub fn discover_uncached<S: Send>(
     files: SourceFiles,
     window: Window,
@@ -272,12 +289,33 @@ pub fn discover_uncached<S: Send>(
     discover_with_cache("", files, window, prune_mtime, None, scan, parse)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn discover_with_cache<S: Send>(
     provider: &'static str,
     files: SourceFiles,
     window: Window,
     prune_mtime: bool,
+    cache: Option<DiscoveryCache>,
+    scan: impl Fn(&Path) -> crate::Result<S> + Sync,
+    parse: impl FnMut(&Path, S, Option<Timestamp>) -> crate::Result<Option<Session>>,
+) -> crate::Result<Discovery> {
+    discover_impl(
+        provider,
+        files,
+        window,
+        cache,
+        |_, metadata, since| default_prune(prune_mtime, metadata, since),
+        scan,
+        parse,
+    )
+}
+
+fn discover_impl<S: Send>(
+    provider: &'static str,
+    files: SourceFiles,
+    window: Window,
     mut cache: Option<DiscoveryCache>,
+    should_prune: impl Fn(&Path, &std::fs::Metadata, Timestamp) -> bool + Sync,
     scan: impl Fn(&Path) -> crate::Result<S> + Sync,
     mut parse: impl FnMut(
         &Path,
@@ -331,7 +369,12 @@ pub fn discover_with_cache<S: Send>(
                         |&(idx, path)| {
                             (
                                 idx,
-                                probe(path, prune_mtime, since, &fingerprinter),
+                                probe(
+                                    path,
+                                    since,
+                                    &should_prune,
+                                    &fingerprinter,
+                                ),
                             )
                         },
                         |(idx, probed)| {
@@ -342,7 +385,7 @@ pub fn discover_with_cache<S: Send>(
                 } else {
                     for (idx, path) in paths.iter().enumerate() {
                         let probed =
-                            probe(path, prune_mtime, since, &fingerprinter);
+                            probe(path, since, &should_prune, &fingerprinter);
                         handle(idx, probed);
                     }
                 }
@@ -360,11 +403,8 @@ pub fn discover_with_cache<S: Send>(
                         let path = paths[idx].as_path();
                         let scanned = (|| {
                             if cand.is_none()
-                                && prune_mtime
                                 && let Some(since) = since
-                                && Timestamp::try_from(
-                                    path.metadata()?.modified()?,
-                                )? < since
+                                && should_prune(path, &path.metadata()?, since)
                             {
                                 return Ok(None);
                             }
@@ -427,10 +467,8 @@ pub fn discover_with_cache<S: Send>(
         &paths,
         |path| {
             let scanned = (|| {
-                if prune_mtime
-                    && let Some(since) = since
-                    && Timestamp::try_from(path.metadata()?.modified()?)?
-                        < since
+                if let Some(since) = since
+                    && should_prune(path, &path.metadata()?, since)
                 {
                     return Ok(None);
                 }
@@ -463,6 +501,260 @@ pub fn discover_with_cache<S: Send>(
     Ok(discovery)
 }
 
+enum FindProbe {
+    OutsideRoot,
+    Error(crate::Error),
+    Candidate(CacheCandidate),
+    Uncached,
+}
+
+/// Checks whether `path` lies inside `base` with no symlinks or `..` segments
+/// between `base` and `path`, returning `path`'s metadata directly when safe
+/// and avoiding a `realpath` syscall.
+fn verified_no_symlink_metadata(
+    path: &Path,
+    base: &Path,
+) -> Option<std::fs::Metadata> {
+    let rel = path.strip_prefix(base).ok()?;
+    if rel
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let meta = path.symlink_metadata().ok()?;
+    if meta.file_type().is_symlink() {
+        return None;
+    }
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if dir == base {
+            return Some(meta);
+        }
+        let dir_meta = dir.symlink_metadata().ok()?;
+        if dir_meta.file_type().is_symlink() {
+            return None;
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+fn record_match(lookup: &mut Lookup, session: Session, id: &str) -> bool {
+    if session.id != id {
+        return false;
+    }
+    if lookup
+        .session
+        .as_ref()
+        .is_none_or(|found| session.created_at > found.created_at)
+    {
+        lookup.session = Some(session);
+    }
+    true
+}
+
+pub fn find_cached<S: Send>(
+    provider: &'static str,
+    base: Option<&Path>,
+    files: SourceFiles,
+    id: &str,
+    preferred: impl Fn(&Path) -> bool,
+    scan: impl Fn(&Path) -> crate::Result<S> + Sync,
+    mut parse: impl FnMut(&Path, S) -> crate::Result<Option<Session>>,
+) -> crate::Result<Lookup> {
+    let SourceFiles { paths, failures } = files;
+    let mut lookup = Lookup {
+        session: None,
+        failures,
+    };
+    let Some(base) = base.filter(|base| base.exists()) else {
+        return Ok(lookup);
+    };
+    let root = base.canonicalize()?;
+
+    let mut fallback = Vec::new();
+    for path in paths {
+        if preferred(&path) {
+            let result = (|| {
+                if !path.canonicalize()?.starts_with(&root) {
+                    return Ok(None);
+                }
+                let scanned = scan(&path)?;
+                parse(&path, scanned)
+            })();
+            match result {
+                Ok(Some(session)) => {
+                    if record_match(&mut lookup, session, id) {
+                        return Ok(lookup);
+                    }
+                }
+                Err(error) => lookup.failures.push(SessionFailure {
+                    source: crate::storage::source_io::path_text(&path),
+                    error,
+                }),
+                Ok(None) => {}
+            }
+        } else {
+            fallback.push(path);
+        }
+    }
+
+    if fallback.is_empty() {
+        return Ok(lookup);
+    }
+
+    let mut cache = DiscoveryCache::open_for_paths(&fallback);
+    if let Some(cache) = cache.as_mut() {
+        let mut fingerprinter = Fingerprinter::prepare(provider, &fallback);
+        let mut misses: Vec<(usize, Option<CacheCandidate>)> = Vec::new();
+        let mut probe_errors: Vec<SessionFailure> = Vec::new();
+        let read_ok = cache
+            .with_reader(|reader| {
+                let mut handle = |idx: usize, probed: FindProbe| match probed {
+                    FindProbe::OutsideRoot => {}
+                    FindProbe::Error(error) => {
+                        probe_errors.push(SessionFailure {
+                            source: crate::storage::source_io::path_text(
+                                &fallback[idx],
+                            ),
+                            error,
+                        });
+                    }
+                    FindProbe::Candidate(cand) => {
+                        if let Some(session) =
+                            reader.get(provider, &cand.key, &cand.fingerprint)
+                        {
+                            record_match(&mut lookup, session, id);
+                        } else {
+                            misses.push((idx, Some(cand)));
+                        }
+                    }
+                    FindProbe::Uncached => misses.push((idx, None)),
+                };
+                let probe_one = |path: &Path| {
+                    if let Some(meta) = verified_no_symlink_metadata(path, base)
+                    {
+                        return fingerprinter
+                            .fingerprint(path, &meta)
+                            .map_or(FindProbe::Uncached, FindProbe::Candidate);
+                    }
+                    match path.canonicalize() {
+                        Ok(canonical) if canonical.starts_with(&root) => path
+                            .metadata()
+                            .ok()
+                            .and_then(|meta| {
+                                fingerprinter.fingerprint(path, &meta)
+                            })
+                            .map_or(FindProbe::Uncached, FindProbe::Candidate),
+                        Ok(_) => FindProbe::OutsideRoot,
+                        Err(error) => FindProbe::Error(error.into()),
+                    }
+                };
+                if fallback.len() >= 16 {
+                    let indexed: Vec<(usize, &Path)> = fallback
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, path)| (idx, path.as_path()))
+                        .collect();
+                    let _ = crate::parallel::ordered(
+                        &indexed,
+                        |&(idx, path)| (idx, probe_one(path)),
+                        |(idx, probed)| {
+                            handle(idx, probed);
+                            Ok(())
+                        },
+                    );
+                } else {
+                    for (idx, path) in fallback.iter().enumerate() {
+                        handle(idx, probe_one(path));
+                    }
+                }
+            })
+            .is_some();
+
+        if read_ok {
+            lookup.failures.extend(probe_errors);
+            if !misses.is_empty() {
+                let mut pending_writes: Vec<(String, String, String)> =
+                    Vec::new();
+                crate::parallel::ordered(
+                    &misses,
+                    |miss| {
+                        let path = fallback[miss.0].as_path();
+                        (miss, scan(path))
+                    },
+                    |(&(idx, ref cand), scanned)| {
+                        let path = fallback[idx].as_path();
+                        match scanned.and_then(|s| parse(path, s)) {
+                            Ok(Some(session)) => {
+                                if let Some(cand) = cand
+                                    && fingerprinter.is_cacheable(cand)
+                                    && let Ok(json) =
+                                        serde_json::to_string(&session)
+                                {
+                                    pending_writes.push((
+                                        cand.key.clone(),
+                                        cand.fingerprint.clone(),
+                                        json,
+                                    ));
+                                }
+                                record_match(&mut lookup, session, id);
+                            }
+                            Err(error) => {
+                                lookup.failures.push(SessionFailure {
+                                    source:
+                                        crate::storage::source_io::path_text(
+                                            path,
+                                        ),
+                                    error,
+                                });
+                            }
+                            Ok(None) => {}
+                        }
+                        Ok(())
+                    },
+                )?;
+                if !pending_writes.is_empty() {
+                    cache.put_batch(provider, &pending_writes);
+                }
+            }
+            return Ok(lookup);
+        }
+    }
+
+    crate::parallel::ordered(
+        &fallback,
+        |path| {
+            let scanned = (|| {
+                if verified_no_symlink_metadata(path, base).is_none()
+                    && !path.canonicalize()?.starts_with(&root)
+                {
+                    return Ok(None);
+                }
+                scan(path).map(Some)
+            })();
+            (path, scanned)
+        },
+        |(path, scanned)| {
+            match scanned.and_then(|scanned| {
+                scanned.map_or(Ok(None), |scanned| parse(path, scanned))
+            }) {
+                Ok(Some(session)) => {
+                    record_match(&mut lookup, session, id);
+                }
+                Err(error) => lookup.failures.push(SessionFailure {
+                    source: crate::storage::source_io::path_text(path),
+                    error,
+                }),
+                Ok(None) => {}
+            }
+            Ok(())
+        },
+    )?;
+    Ok(lookup)
+}
+
 pub fn find(
     base: Option<&Path>,
     files: SourceFiles,
@@ -475,38 +767,171 @@ pub fn find(
         session: None,
         failures,
     };
-    if let Some(base) = base.filter(|base| base.exists()) {
-        let root = base.canonicalize()?;
-        for direct in [true, false] {
-            for path in &paths {
-                if direct && !preferred(path) {
-                    continue;
+    let Some(base) = base.filter(|base| base.exists()) else {
+        return Ok(lookup);
+    };
+    let root = base.canonicalize()?;
+
+    let mut fallback = Vec::new();
+    for path in paths {
+        if preferred(&path) {
+            let result = (|| {
+                if !path.canonicalize()?.starts_with(&root) {
+                    return Ok(None);
                 }
-                let result = (|| {
-                    if !path.canonicalize()?.starts_with(&root) {
-                        return Ok(None);
+                parse(&path)
+            })();
+            match result {
+                Ok(Some(session)) => {
+                    if record_match(&mut lookup, session, id) {
+                        return Ok(lookup);
                     }
-                    parse(path)
-                })();
+                }
+                Err(error) => lookup.failures.push(SessionFailure {
+                    source: crate::storage::source_io::path_text(&path),
+                    error,
+                }),
+                Ok(None) => {}
+            }
+        } else {
+            fallback.push(path);
+        }
+    }
+
+    if fallback.len() >= 16 {
+        crate::parallel::ordered(
+            &fallback,
+            |path| (path, path.canonicalize()),
+            |(path, canonical)| {
+                let result = match canonical {
+                    Ok(canonical) if canonical.starts_with(&root) => {
+                        parse(path)
+                    }
+                    Ok(_) => Ok(None),
+                    Err(error) => Err(error.into()),
+                };
                 match result {
-                    Ok(Some(session)) if session.id == id => {
-                        if lookup.session.as_ref().is_none_or(|found| {
-                            session.created_at > found.created_at
-                        }) {
-                            lookup.session = Some(session);
-                        }
-                        if direct {
-                            return Ok(lookup);
-                        }
+                    Ok(Some(session)) => {
+                        record_match(&mut lookup, session, id);
                     }
                     Err(error) => lookup.failures.push(SessionFailure {
                         source: crate::storage::source_io::path_text(path),
                         error,
                     }),
-                    _ => {}
+                    Ok(None) => {}
                 }
+                Ok(())
+            },
+        )?;
+    } else {
+        for path in &fallback {
+            let result = (|| {
+                if !path.canonicalize()?.starts_with(&root) {
+                    return Ok(None);
+                }
+                parse(path)
+            })();
+            match result {
+                Ok(Some(session)) => {
+                    record_match(&mut lookup, session, id);
+                }
+                Err(error) => lookup.failures.push(SessionFailure {
+                    source: crate::storage::source_io::path_text(path),
+                    error,
+                }),
+                Ok(None) => {}
             }
         }
     }
     Ok(lookup)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn find_cached_fallback_scans_parallel_and_respects_root_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sessions");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let mut paths = Vec::new();
+        for i in 0..24usize {
+            let path = root.join(format!("file-{i}.jsonl"));
+            std::fs::write(&path, format!("{i}")).unwrap();
+            paths.push(path);
+        }
+        let target_id = "non-filename-id";
+        let target_path = root.join("file-17.jsonl");
+        std::fs::write(&target_path, target_id).unwrap();
+
+        #[cfg(unix)]
+        {
+            let external = outside.join("escaped.jsonl");
+            std::fs::write(&external, target_id).unwrap();
+            let link = root.join("escape-link.jsonl");
+            std::os::unix::fs::symlink(&external, &link).unwrap();
+            paths.push(link);
+        }
+
+        let scans = AtomicUsize::new(0);
+        let created_base = "2026-01-15T12:00:00Z".parse::<Timestamp>().unwrap();
+        let lookup = find_cached(
+            "claude",
+            Some(&root),
+            SourceFiles {
+                paths: paths.clone(),
+                failures: Vec::new(),
+            },
+            target_id,
+            |_| false,
+            |path| {
+                scans.fetch_add(1, Ordering::Relaxed);
+                let body = std::fs::read_to_string(path)?;
+                Ok(body)
+            },
+            |path, body| {
+                Ok(Some(Session::new(
+                    body,
+                    "Title".into(),
+                    path.to_owned(),
+                    created_base,
+                    created_base,
+                )))
+            },
+        )
+        .unwrap();
+        let found = lookup.session.expect("fallback should find target");
+        assert_eq!(found.id, target_id);
+        assert_eq!(found.source_path, target_path);
+        assert_eq!(scans.load(Ordering::Relaxed), 24);
+
+        // Missing ID returns None cleanly.
+        let miss = find_cached(
+            "claude",
+            Some(&root),
+            SourceFiles {
+                paths,
+                failures: Vec::new(),
+            },
+            "does-not-exist",
+            |_| false,
+            |path| std::fs::read_to_string(path).map_err(Into::into),
+            |path, body| {
+                Ok(Some(Session::new(
+                    body,
+                    "Title".into(),
+                    path.to_owned(),
+                    created_base,
+                    created_base,
+                )))
+            },
+        )
+        .unwrap();
+        assert!(miss.session.is_none());
+    }
 }
