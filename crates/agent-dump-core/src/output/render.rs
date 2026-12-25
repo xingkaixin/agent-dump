@@ -1,7 +1,7 @@
 use crate::session::{Part, Session, SessionData};
 use std::fmt::Write;
 
-const fn unsafe_char(c: char) -> bool {
+pub(crate) const fn unsafe_char(c: char) -> bool {
     matches!(
         c,
         '\u{0}'..='\u{8}'
@@ -13,6 +13,41 @@ const fn unsafe_char(c: char) -> bool {
             | '\u{202a}'..='\u{202e}'
             | '\u{2066}'..='\u{2069}'
     )
+}
+
+pub(crate) fn unsafe_byte_len(bytes: &[u8], i: usize) -> usize {
+    let b = bytes[i];
+    if b < 0x80 {
+        usize::from(!((b >= 0x20 && b != 0x7f) || b == b'\t' || b == b'\n'))
+    } else if i + 1 < bytes.len()
+        && ((b == 0xC2 && (0x80..=0x9F).contains(&bytes[i + 1]))
+            || (b == 0xD8 && bytes[i + 1] == 0x9C))
+    {
+        2
+    } else if b == 0xE2
+        && i + 2 < bytes.len()
+        && ((bytes[i + 1] == 0x80
+            && (bytes[i + 2] == 0x8E
+                || bytes[i + 2] == 0x8F
+                || (0xAA..=0xAE).contains(&bytes[i + 2])))
+            || (bytes[i + 1] == 0x81 && (0xA6..=0xA9).contains(&bytes[i + 2])))
+    {
+        3
+    } else {
+        0
+    }
+}
+
+pub(crate) fn has_unsafe_body_char(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if unsafe_byte_len(bytes, i) != 0 {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 pub fn safe_body(text: &str) -> String {
     let mut safe = String::with_capacity(text.len());
@@ -29,32 +64,11 @@ fn visit_safe_body<E>(
     let mut start = 0;
     let mut i = 0;
     while i < len {
-        let b = bytes[i];
-        let skip = if b < 0x80 {
-            if (b >= 0x20 && b != 0x7f) || b == b'\t' || b == b'\n' {
-                i += 1;
-                continue;
-            }
-            1
-        } else if i + 1 < len
-            && ((b == 0xC2 && (0x80..=0x9F).contains(&bytes[i + 1]))
-                || (b == 0xD8 && bytes[i + 1] == 0x9C))
-        {
-            2
-        } else if b == 0xE2
-            && i + 2 < len
-            && ((bytes[i + 1] == 0x80
-                && (bytes[i + 2] == 0x8E
-                    || bytes[i + 2] == 0x8F
-                    || (0xAA..=0xAE).contains(&bytes[i + 2])))
-                || (bytes[i + 1] == 0x81
-                    && (0xA6..=0xA9).contains(&bytes[i + 2])))
-        {
-            3
-        } else {
+        let skip = unsafe_byte_len(bytes, i);
+        if skip == 0 {
             i += 1;
             continue;
-        };
+        }
         if start < i {
             emit(&text[start..i])?;
         }
@@ -80,22 +94,67 @@ fn write_safe_body(
 ) -> std::io::Result<()> {
     visit_safe_body(text, |piece| output.write_all(piece.as_bytes()))
 }
-pub fn safe_line(text: &str) -> String {
-    let replaced: String = text
-        .chars()
-        .map(|c| if unsafe_char(c) { ' ' } else { c })
-        .collect();
-    let collapsed = replaced.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.chars().count() > 500 {
-        format!("{}…", collapsed.chars().take(499).collect::<String>())
-    } else {
-        collapsed
+pub fn safe_line_limit(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 || text.is_empty() {
+        return String::new();
     }
+    let mut out = String::with_capacity(text.len().min(max_chars.min(512) * 4));
+    let mut count = 0usize;
+    let mut pending_space = false;
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let ch = if b < 0x80 {
+            i += 1;
+            if b <= 0x20 || b == 0x7f {
+                if count > 0 {
+                    pending_space = true;
+                }
+                continue;
+            }
+            char::from(b)
+        } else {
+            let Some(ch) = text[i..].chars().next() else {
+                break;
+            };
+            i += ch.len_utf8();
+            if unsafe_char(ch) || ch.is_whitespace() {
+                if count > 0 {
+                    pending_space = true;
+                }
+                continue;
+            }
+            ch
+        };
+        if pending_space {
+            if count == max_chars {
+                out.pop();
+                out.push('…');
+                break;
+            }
+            out.push(' ');
+            count += 1;
+            pending_space = false;
+        }
+        if count == max_chars {
+            out.pop();
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+        count += 1;
+    }
+    out
+}
+
+pub fn safe_line(text: &str) -> String {
+    safe_line_limit(text, 500)
 }
 
 fn truncate(text: &str, limit: usize) -> String {
     let text = text.trim();
-    if text.chars().count() > limit {
+    if text.chars().nth(limit).is_some() {
         format!(
             "{}...",
             text.chars().take(limit - 3).collect::<String>().trim_end()
@@ -532,7 +591,7 @@ pub fn formatted_title(
     session: &Session,
     time_field: crate::query::TimeField,
 ) -> String {
-    let title = if session.title.chars().count() > 60 {
+    let title = if session.title.chars().nth(60).is_some() {
         format!("{}...", session.title.chars().take(60).collect::<String>())
     } else {
         session.title.clone()
@@ -703,6 +762,68 @@ mod tests {
             super::safe_body("\x1b[2J测试\u{202e}\n\tmore\rtext\u{7f}\u{85}"),
             "[2J测试\n\tmoretext"
         );
+    }
+
+    #[test]
+    fn safe_line_limit_matches_legacy_semantics_across_edge_cases() {
+        fn legacy(text: &str, max_chars: usize) -> String {
+            if max_chars == 0 {
+                return String::new();
+            }
+            let replaced: String = text
+                .chars()
+                .map(|c| if unsafe_char(c) { ' ' } else { c })
+                .collect();
+            let collapsed =
+                replaced.split_whitespace().collect::<Vec<_>>().join(" ");
+            if collapsed.chars().count() > max_chars {
+                format!(
+                    "{}…",
+                    collapsed.chars().take(max_chars - 1).collect::<String>()
+                )
+            } else {
+                collapsed
+            }
+        }
+
+        let long_ascii = "word ".repeat(300);
+        let long_cjk = "中文测试 ".repeat(200);
+        let trailing_spaces = format!("{}{}", "a".repeat(500), "   \t\x1b  ");
+        let exact_plus_one = format!("{}b", "a".repeat(500));
+        let cases = [
+            "",
+            "   \t\r\n\x1b\u{202e}\u{61c}\u{85}\u{3000}\u{00a0}  ",
+            "a",
+            "ab",
+            "abcde",
+            "abcde   ",
+            "abcde f",
+            "abcd  e",
+            "abc de",
+            "abc\x1b[31m\u{200e}def\u{2066}ghi",
+            "e\u{0301}a\u{0308}  \u{3000}中文\u{202e}测试",
+            long_ascii.as_str(),
+            long_cjk.as_str(),
+            trailing_spaces.as_str(),
+            exact_plus_one.as_str(),
+        ];
+        for limit in [0, 1, 5, 59, 60, 500] {
+            for case in cases {
+                assert_eq!(
+                    safe_line_limit(case, limit),
+                    legacy(case, limit),
+                    "limit={limit}, input={case:?}"
+                );
+            }
+        }
+        for case in cases {
+            assert_eq!(safe_line(case), legacy(case, 500));
+        }
+
+        let huge = "hello world ".repeat(200_000);
+        let preview = safe_line_limit(&huge, 60);
+        assert_eq!(preview.chars().count(), 60);
+        assert!(preview.ends_with('…'));
     }
 
     #[test]

@@ -1,8 +1,10 @@
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+
+const COPY_BUFFER_BYTES: usize = 128 * 1024;
 
 fn filename(id: &str) -> crate::Result<String> {
     let normalized = id.replace('\\', "/");
@@ -12,7 +14,7 @@ fn filename(id: &str) -> crate::Result<String> {
         .unwrap_or("");
     let reason = if matches!(name, "" | "." | "..") {
         Some("no usable filename component")
-    } else if crate::output::render::safe_body(name) != name
+    } else if crate::output::render::has_unsafe_body_char(name)
         || name.contains(['\t', '\n'])
     {
         Some("filename contains a control character")
@@ -274,16 +276,17 @@ fn markdown_with_stem(
     })
 }
 
-fn html_with_stem(
-    stem: &str,
-    html: &str,
-    output: &Path,
-    suffix: &str,
-) -> crate::Result<PathBuf> {
-    write_stem(output, stem, suffix, |file| {
-        file.write_all(html.as_bytes())?;
-        Ok(())
-    })
+fn copy_buffered(source: &Path, destination: &mut fs::File) -> io::Result<()> {
+    let mut reader = fs::File::open(source)?;
+    let mut buf = vec![0u8; COPY_BUFFER_BYTES];
+    loop {
+        let count = reader.read(&mut buf)?;
+        if count == 0 {
+            break;
+        }
+        destination.write_all(&buf[..count])?;
+    }
+    Ok(())
 }
 
 pub fn raw(
@@ -293,7 +296,7 @@ pub fn raw(
 ) -> crate::Result<PathBuf> {
     write(output, session_id, ".raw.jsonl", |file| {
         if !crate::storage::zstd::compressed(source) {
-            io::copy(&mut fs::File::open(source)?, file)?;
+            copy_buffered(source, file)?;
             return Ok(());
         }
         let (frames, _) = crate::storage::zstd::frames(&fs::read(source)?)
@@ -375,18 +378,24 @@ impl Excerpt<'_> {
                 )
             }
             OutputFormat::Html => {
-                let html = crate::output::html::render_excerpt(
-                    self.uri,
-                    self.provider,
-                    self.session,
-                    self.data,
-                    &crate::output::html::ExcerptMeta {
-                        locator: self.locator,
-                        range: self.range.clone(),
-                        incomplete: self.incomplete,
-                    },
-                );
-                html_with_stem(&stem, &html, output, &format!("{suffix}.html"))
+                write_stem(output, &stem, &format!("{suffix}.html"), |file| {
+                    let mut writer =
+                        io::BufWriter::with_capacity(COPY_BUFFER_BYTES, file);
+                    crate::output::html::write_excerpt(
+                        &mut writer,
+                        self.uri,
+                        self.provider,
+                        self.session,
+                        self.data,
+                        &crate::output::html::ExcerptMeta {
+                            locator: self.locator,
+                            range: self.range.clone(),
+                            incomplete: self.incomplete,
+                        },
+                    )?;
+                    writer.flush()?;
+                    Ok(())
+                })
             }
             OutputFormat::Raw | OutputFormat::Print => {
                 Err("Context exports support only JSON, Markdown, and HTML"
@@ -431,7 +440,7 @@ impl SessionExport<'_> {
                 RawExport::File(source) => {
                     write_stem_in(dir, &stem, ".raw.jsonl", |file| {
                         if !crate::storage::zstd::compressed(source) {
-                            io::copy(&mut fs::File::open(source)?, file)?;
+                            copy_buffered(source, file)?;
                             return Ok(());
                         }
                         let (frames, _) =
@@ -507,18 +516,19 @@ impl SessionExport<'_> {
                     })
                 }
             }
-            OutputFormat::Html => {
-                let html = crate::output::html::render_session(
+            OutputFormat::Html => write_stem_in(dir, &stem, ".html", |file| {
+                let mut writer =
+                    io::BufWriter::with_capacity(COPY_BUFFER_BYTES, file);
+                crate::output::html::write_session(
+                    &mut writer,
                     self.canonical_uri,
                     self.provider_name,
                     self.session,
                     self.data.unwrap(),
-                );
-                write_stem_in(dir, &stem, ".html", |file| {
-                    file.write_all(html.as_bytes())?;
-                    Ok(())
-                })
-            }
+                )?;
+                writer.flush()?;
+                Ok(())
+            }),
             OutputFormat::Print => unreachable!(),
         }
     }
@@ -660,5 +670,19 @@ mod tests {
 
         let control = make_session("bad\x07id", "Control");
         assert!(readable_stem(&control).is_err());
+    }
+
+    #[test]
+    fn raw_buffered_copy_preserves_multibuffer_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.jsonl");
+        let out_dir = dir.path().join("exports");
+        let payload: Vec<u8> = (0..(COPY_BUFFER_BYTES * 2 + 1234))
+            .map(|i| u8::try_from(i % 251).unwrap())
+            .collect();
+        fs::write(&source, &payload).unwrap();
+
+        let exported = raw("raw-buf-1", &source, &out_dir).unwrap();
+        assert_eq!(fs::read(&exported).unwrap(), payload);
     }
 }
