@@ -831,12 +831,18 @@ mod tests {
         assert!(failed.is_empty());
         assert_eq!(depth, 1);
         assert_eq!(groups.len(), 2);
-        assert_eq!(groups[0].project_directory, "/proj/fast");
+        assert_eq!(
+            groups[0].project_directory,
+            entries[0].session.working_directory()
+        );
         assert_eq!(
             groups[0].session_uris,
             vec!["codex://fast-1", "codex://fast-2"]
         );
-        assert_eq!(groups[1].project_directory, "/proj/slow");
+        assert_eq!(
+            groups[1].project_directory,
+            entries[2].session.working_directory()
+        );
         assert_eq!(groups[1].session_uris, vec!["codex://straggler"]);
     }
 }
