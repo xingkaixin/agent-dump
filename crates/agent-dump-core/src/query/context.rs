@@ -13,11 +13,15 @@ pub struct Location {
     pub snippet: String,
 }
 
-struct HashWriter(Sha256);
+struct HashWriter {
+    hasher: Sha256,
+    bytes: usize,
+}
 
 impl std::io::Write for HashWriter {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.update(bytes);
+        self.hasher.update(bytes);
+        self.bytes = self.bytes.saturating_add(bytes.len());
         Ok(bytes.len())
     }
 
@@ -26,13 +30,7 @@ impl std::io::Write for HashWriter {
     }
 }
 
-pub fn revision(data: &SessionData) -> crate::Result<String> {
-    let mut writer = std::io::BufWriter::new(HashWriter(Sha256::new()));
-    serde_json::to_writer(&mut writer, &(&data.id, &data.messages))?;
-    let hasher = writer
-        .into_inner()
-        .map_err(std::io::IntoInnerError::into_error)?
-        .0;
+fn finalize_hex(hasher: Sha256) -> crate::Result<String> {
     let mut hash = String::with_capacity(64);
     for byte in hasher.finalize() {
         write!(hash, "{byte:02x}")?;
@@ -40,12 +38,71 @@ pub fn revision(data: &SessionData) -> crate::Result<String> {
     Ok(hash)
 }
 
+pub fn revision(data: &SessionData) -> crate::Result<String> {
+    Ok(revision_and_bytes(data)?.0)
+}
+
+pub fn revision_and_bytes(
+    data: &SessionData,
+) -> crate::Result<(String, usize)> {
+    let mut writer = std::io::BufWriter::with_capacity(
+        64 * 1024,
+        HashWriter {
+            hasher: Sha256::new(),
+            bytes: 0,
+        },
+    );
+    serde_json::to_writer(&mut writer, &(&data.id, &data.messages))?;
+    let inner = writer
+        .into_inner()
+        .map_err(std::io::IntoInnerError::into_error)?;
+    Ok((finalize_hex(inner.hasher)?, inner.bytes))
+}
+
+/// Computes the exact same SHA-256 revision as `revision(data)` while
+/// streaming each serialized `Message` JSON payload to `visit` in one pass.
+pub fn revision_with_message_json(
+    data: &SessionData,
+    mut visit: impl FnMut(&[u8]) -> crate::Result<()>,
+) -> crate::Result<(String, usize)> {
+    let mut hasher = Sha256::new();
+    let mut total_bytes = 0usize;
+    let mut feed = |bytes: &[u8]| {
+        hasher.update(bytes);
+        total_bytes = total_bytes.saturating_add(bytes.len());
+    };
+    let mut buf = Vec::with_capacity(4096);
+    feed(b"[");
+    serde_json::to_writer(&mut buf, &data.id)?;
+    feed(&buf);
+    feed(b",[");
+    for (index, message) in data.messages.iter().enumerate() {
+        if index > 0 {
+            feed(b",");
+        }
+        buf.clear();
+        serde_json::to_writer(&mut buf, message)?;
+        feed(&buf);
+        visit(&buf)?;
+    }
+    feed(b"]]");
+    Ok((finalize_hex(hasher)?, total_bytes))
+}
+
 pub fn locate(
     data: &SessionData,
     query: &Query,
 ) -> crate::Result<Vec<Location>> {
     let revision = revision(data)?;
-    Ok(evidence(data, query)
+    Ok(locate_with_revision(data, &revision, query))
+}
+
+pub fn locate_with_revision(
+    data: &SessionData,
+    revision: &str,
+    query: &Query,
+) -> Vec<Location> {
+    evidence(data, query)
         .into_iter()
         .map(|(index, snippet)| {
             let position = index + 1;
@@ -56,7 +113,7 @@ pub fn locate(
                 snippet,
             }
         })
-        .collect())
+        .collect()
 }
 
 pub fn hits(data: &SessionData, query: &Query) -> Vec<usize> {
@@ -122,6 +179,24 @@ pub fn window_with_revision(
     after: usize,
     zh: bool,
 ) -> crate::Result<Range<usize>> {
+    window_with_revision_len(
+        data.messages.len(),
+        revision,
+        locator,
+        before,
+        after,
+        zh,
+    )
+}
+
+pub fn window_with_revision_len(
+    total_messages: usize,
+    revision: &str,
+    locator: &str,
+    before: usize,
+    after: usize,
+    zh: bool,
+) -> crate::Result<Range<usize>> {
     let Some((expected, position)) = locator.split_once(':') else {
         return Err(
             crate::output::i18n::t("MESSAGE_LOCATOR_INVALID", zh, &[]).into()
@@ -130,7 +205,7 @@ pub fn window_with_revision(
     let position = position
         .parse::<usize>()
         .ok()
-        .filter(|p| *p > 0 && *p <= data.messages.len());
+        .filter(|p| *p > 0 && *p <= total_messages);
     if expected != revision || position.is_none() {
         return Err(
             crate::output::i18n::t("MESSAGE_LOCATOR_STALE", zh, &[]).into()
@@ -141,7 +216,7 @@ pub fn window_with_revision(
         ..index
             .saturating_add(after)
             .saturating_add(1)
-            .min(data.messages.len()))
+            .min(total_messages))
 }
 
 #[cfg(test)]
@@ -211,5 +286,41 @@ mod tests {
                 .to_string(),
             crate::output::i18n::t("MESSAGE_LOCATOR_INVALID", false, &[])
         );
+    }
+
+    #[test]
+    fn revision_streaming_variants_match_exact_sha256_and_bytes() {
+        let data = sample_data();
+        let (rev, bytes) = revision_and_bytes(&data).unwrap();
+        let expected_json =
+            serde_json::to_vec(&(&data.id, &data.messages)).unwrap();
+        assert_eq!(bytes, expected_json.len());
+
+        let mut captured = Vec::new();
+        let (stream_rev, stream_bytes) =
+            revision_with_message_json(&data, |msg_bytes| {
+                captured.push(msg_bytes.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(stream_rev, rev);
+        assert_eq!(stream_bytes, bytes);
+        assert_eq!(captured.len(), data.messages.len());
+        for (idx, raw) in captured.iter().enumerate() {
+            assert_eq!(
+                raw.as_slice(),
+                serde_json::to_vec(&data.messages[idx]).unwrap().as_slice()
+            );
+        }
+
+        let empty = SessionData {
+            messages: Vec::new(),
+            ..data
+        };
+        let (empty_rev, empty_bytes) = revision_and_bytes(&empty).unwrap();
+        let (empty_stream_rev, empty_stream_bytes) =
+            revision_with_message_json(&empty, |_| Ok(())).unwrap();
+        assert_eq!(empty_stream_rev, empty_rev);
+        assert_eq!(empty_stream_bytes, empty_bytes);
     }
 }
