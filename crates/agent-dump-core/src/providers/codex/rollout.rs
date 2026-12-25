@@ -22,16 +22,20 @@ pub fn compressed(path: &Path) -> bool {
     path.extension().is_some_and(|extension| extension == "zst")
 }
 
-pub fn stem(path: &Path) -> String {
+pub fn id(path: &Path) -> String {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let name = name.strip_suffix(".zst").unwrap_or(&name);
-    name.strip_suffix(".jsonl").unwrap_or(name).to_owned()
-}
-
-pub fn id(path: &Path) -> String {
-    let stem = stem(path);
-    let parts: Vec<_> = stem.split('-').collect();
-    parts[parts.len().saturating_sub(5)..].join("-")
+    let stem = name.strip_suffix(".jsonl").unwrap_or(name);
+    let mut dashes = 0usize;
+    for (idx, byte) in stem.bytes().enumerate().rev() {
+        if byte == b'-' {
+            dashes += 1;
+            if dashes == 5 {
+                return stem[idx + 1..].to_owned();
+            }
+        }
+    }
+    stem.to_owned()
 }
 
 /// Codex keeps the plain rollout while it may still append to it.

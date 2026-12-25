@@ -2,12 +2,14 @@ use crate::providers::text::clean;
 use crate::session::{ImagePart, Message, Part, ToolPart};
 use regex::Regex;
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::sync::LazyLock;
 
 type Position = (usize, usize);
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 enum PendingKind {
     Bash,
     Patch,
@@ -64,8 +66,437 @@ struct BackgroundBash {
 }
 
 #[derive(Default)]
+struct PendingIndex {
+    entries: Vec<Option<PendingTool>>,
+    by_pos: HashMap<Position, usize>,
+    by_kind: HashMap<PendingKind, VecDeque<usize>>,
+    exact_bash: HashMap<String, VecDeque<usize>>,
+    unresolved_bash: VecDeque<usize>,
+    exact_view_image: HashMap<String, VecDeque<usize>>,
+    unresolved_view_image: VecDeque<usize>,
+    exact_mcp: HashMap<(PendingKind, u64), VecDeque<usize>>,
+    mcp_loose: HashMap<PendingKind, VecDeque<usize>>,
+}
+
+impl PendingIndex {
+    fn insert(
+        &mut self,
+        kind: PendingKind,
+        position: Position,
+        messages: &[Message],
+    ) {
+        let id = self.entries.len();
+        let args = messages
+            .get(position.0)
+            .and_then(|m| m.parts.get(position.1))
+            .and_then(|part| match part {
+                Part::Tool(tool) => tool_args(tool),
+                _ => None,
+            });
+        match &kind {
+            PendingKind::Bash => {
+                if let Some(cmd) = args
+                    .and_then(|v| v["cmd"].as_str())
+                    .filter(|cmd| !cmd.is_empty())
+                {
+                    self.exact_bash
+                        .entry(cmd.to_owned())
+                        .or_default()
+                        .push_back(id);
+                }
+                let unresolved = match args {
+                    None | Some(Value::Null) => true,
+                    Some(Value::Object(map)) => map
+                        .get("cmd")
+                        .and_then(Value::as_str)
+                        .is_none_or(|cmd| cmd.is_empty() || cmd.contains("${")),
+                    _ => false,
+                };
+                if unresolved {
+                    self.unresolved_bash.push_back(id);
+                }
+            }
+            PendingKind::ViewImage => {
+                if let Some(path) = args
+                    .and_then(|v| v["path"].as_str())
+                    .map(strip_file_uri)
+                    .filter(|path| !path.is_empty())
+                {
+                    self.exact_view_image
+                        .entry(path)
+                        .or_default()
+                        .push_back(id);
+                }
+                let unresolved = match args {
+                    None | Some(Value::Null) => true,
+                    Some(Value::Object(map)) => {
+                        map.get("path").and_then(Value::as_str).is_none_or(
+                            |path| path.is_empty() || path.contains("${"),
+                        )
+                    }
+                    _ => false,
+                };
+                if unresolved {
+                    self.unresolved_view_image.push_back(id);
+                }
+            }
+            PendingKind::Mcp { .. } => {
+                if let Some(args) = args {
+                    self.exact_mcp
+                        .entry((kind.clone(), value_hash(args)))
+                        .or_default()
+                        .push_back(id);
+                }
+                if matches!(args, None | Some(Value::Null | Value::Object(_))) {
+                    self.mcp_loose
+                        .entry(kind.clone())
+                        .or_default()
+                        .push_back(id);
+                }
+            }
+            PendingKind::Patch
+            | PendingKind::ImageGeneration
+            | PendingKind::WebSearch => {
+                self.by_kind.entry(kind.clone()).or_default().push_back(id);
+            }
+        }
+        self.entries.push(Some(PendingTool { kind, position }));
+        if let Some(old) = self.by_pos.insert(position, id) {
+            self.entries[old] = None;
+        }
+    }
+
+    fn evict_position(&mut self, pos: Position) {
+        if let Some(id) = self.by_pos.remove(&pos) {
+            self.entries[id] = None;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn take_match(
+        &mut self,
+        pending_background_bash: &[BackgroundBash],
+        incoming_pid: Option<&str>,
+        kind: &PendingKind,
+        part: &Part,
+        messages: &[Message],
+        active_decoded: Option<&[Position]>,
+        exact_only: bool,
+    ) -> Option<Position> {
+        let Part::Tool(incoming) = part else {
+            return None;
+        };
+        let incoming_args = tool_args(incoming);
+        let bound_different_pid = |pos: Position| {
+            incoming_pid.is_some_and(|pid| {
+                pending_background_bash.iter().any(|bg| {
+                    bg.position == pos
+                        && bg.exact_pool
+                        && !bg.process_ids.is_empty()
+                        && !bg.process_ids.iter().any(|bound| bound == pid)
+                })
+            })
+        };
+
+        if let Some(decoded) = active_decoded.filter(|d| !d.is_empty()) {
+            let mut best: Option<(usize, Position)> = None;
+            let mut stale = Vec::new();
+            for &pos in decoded {
+                let Some(&id) = self.by_pos.get(&pos) else {
+                    continue;
+                };
+                let Some(entry) = self.entries[id].as_ref() else {
+                    continue;
+                };
+                if !is_running(messages, pos) {
+                    stale.push((id, pos));
+                    continue;
+                }
+                if entry.kind != *kind
+                    || bound_different_pid(pos)
+                    || best.is_some_and(|(best_id, _)| id >= best_id)
+                {
+                    continue;
+                }
+                let matched = if exact_only {
+                    exact_input_match(
+                        kind,
+                        &messages[pos.0].parts[pos.1],
+                        incoming_args,
+                    )
+                } else {
+                    loose_input_match(
+                        kind,
+                        &messages[pos.0].parts[pos.1],
+                        incoming_args,
+                        true,
+                    )
+                };
+                if matched {
+                    best = Some((id, pos));
+                }
+            }
+            for (id, pos) in stale {
+                self.entries[id] = None;
+                self.by_pos.remove(&pos);
+            }
+            if let Some((id, pos)) = best {
+                self.entries[id] = None;
+                self.by_pos.remove(&pos);
+                return Some(pos);
+            }
+        }
+
+        if exact_only {
+            match kind {
+                PendingKind::Bash => {
+                    let cmd = incoming_args
+                        .and_then(|v| v["cmd"].as_str())
+                        .filter(|c| !c.is_empty())?;
+                    let deque = self.exact_bash.get_mut(cmd)?;
+                    let matched = take_from_deque(
+                        deque,
+                        &mut self.entries,
+                        &mut self.by_pos,
+                        messages,
+                        |pos| {
+                            !bound_different_pid(pos)
+                                && exact_input_match(
+                                    kind,
+                                    &messages[pos.0].parts[pos.1],
+                                    incoming_args,
+                                )
+                        },
+                    );
+                    if deque.is_empty() {
+                        self.exact_bash.remove(cmd);
+                    }
+                    matched
+                }
+                PendingKind::ViewImage => {
+                    let path = incoming_args
+                        .and_then(|v| v["path"].as_str())
+                        .filter(|p| !p.is_empty())?;
+                    let deque = self.exact_view_image.get_mut(path)?;
+                    let matched = take_from_deque(
+                        deque,
+                        &mut self.entries,
+                        &mut self.by_pos,
+                        messages,
+                        |pos| {
+                            !bound_different_pid(pos)
+                                && exact_input_match(
+                                    kind,
+                                    &messages[pos.0].parts[pos.1],
+                                    incoming_args,
+                                )
+                        },
+                    );
+                    if deque.is_empty() {
+                        self.exact_view_image.remove(path);
+                    }
+                    matched
+                }
+                PendingKind::Mcp { .. } => {
+                    let key = (kind.clone(), value_hash(incoming_args?));
+                    let deque = self.exact_mcp.get_mut(&key)?;
+                    let matched = take_from_deque(
+                        deque,
+                        &mut self.entries,
+                        &mut self.by_pos,
+                        messages,
+                        |pos| {
+                            !bound_different_pid(pos)
+                                && exact_input_match(
+                                    kind,
+                                    &messages[pos.0].parts[pos.1],
+                                    incoming_args,
+                                )
+                        },
+                    );
+                    if deque.is_empty() {
+                        self.exact_mcp.remove(&key);
+                    }
+                    matched
+                }
+                PendingKind::Patch
+                | PendingKind::ImageGeneration
+                | PendingKind::WebSearch => None,
+            }
+        } else {
+            match kind {
+                PendingKind::Bash => take_from_deque(
+                    &mut self.unresolved_bash,
+                    &mut self.entries,
+                    &mut self.by_pos,
+                    messages,
+                    |pos| {
+                        !bound_different_pid(pos)
+                            && loose_input_match(
+                                kind,
+                                &messages[pos.0].parts[pos.1],
+                                incoming_args,
+                                false,
+                            )
+                    },
+                ),
+                PendingKind::ViewImage => take_from_deque(
+                    &mut self.unresolved_view_image,
+                    &mut self.entries,
+                    &mut self.by_pos,
+                    messages,
+                    |pos| {
+                        !bound_different_pid(pos)
+                            && loose_input_match(
+                                kind,
+                                &messages[pos.0].parts[pos.1],
+                                incoming_args,
+                                false,
+                            )
+                    },
+                ),
+                PendingKind::Mcp { .. } => {
+                    let deque = self.mcp_loose.get_mut(kind)?;
+                    let matched = take_from_deque(
+                        deque,
+                        &mut self.entries,
+                        &mut self.by_pos,
+                        messages,
+                        |pos| {
+                            !bound_different_pid(pos)
+                                && loose_input_match(
+                                    kind,
+                                    &messages[pos.0].parts[pos.1],
+                                    incoming_args,
+                                    false,
+                                )
+                        },
+                    );
+                    if deque.is_empty() {
+                        self.mcp_loose.remove(kind);
+                    }
+                    matched
+                }
+                PendingKind::Patch
+                | PendingKind::ImageGeneration
+                | PendingKind::WebSearch => {
+                    let deque = self.by_kind.get_mut(kind)?;
+                    let matched = take_from_deque(
+                        deque,
+                        &mut self.entries,
+                        &mut self.by_pos,
+                        messages,
+                        |pos| !bound_different_pid(pos),
+                    );
+                    if deque.is_empty() {
+                        self.by_kind.remove(kind);
+                    }
+                    matched
+                }
+            }
+        }
+    }
+}
+
+fn is_running(messages: &[Message], pos: Position) -> bool {
+    matches!(
+        messages.get(pos.0).and_then(|m| m.parts.get(pos.1)),
+        Some(Part::Tool(tool)) if tool_status(tool) == "running"
+    )
+}
+
+fn take_from_deque(
+    deque: &mut VecDeque<usize>,
+    entries: &mut [Option<PendingTool>],
+    by_pos: &mut HashMap<Position, usize>,
+    messages: &[Message],
+    mut predicate: impl FnMut(Position) -> bool,
+) -> Option<Position> {
+    while let Some(&id) = deque.front() {
+        let Some(entry) = entries.get(id).and_then(Option::as_ref) else {
+            deque.pop_front();
+            continue;
+        };
+        let pos = entry.position;
+        if !is_running(messages, pos) {
+            entries[id] = None;
+            by_pos.remove(&pos);
+            deque.pop_front();
+            continue;
+        }
+        break;
+    }
+    let mut matched = None;
+    let mut saw_dead = false;
+    for (idx, &id) in deque.iter().enumerate() {
+        let Some(entry) = entries.get(id).and_then(Option::as_ref) else {
+            saw_dead = true;
+            continue;
+        };
+        let pos = entry.position;
+        if !is_running(messages, pos) {
+            entries[id] = None;
+            by_pos.remove(&pos);
+            saw_dead = true;
+            continue;
+        }
+        if predicate(pos) {
+            matched = Some((idx, id, pos));
+            break;
+        }
+    }
+    if let Some((idx, id, pos)) = matched {
+        entries[id] = None;
+        by_pos.remove(&pos);
+        if !saw_dead {
+            if idx == 0 {
+                deque.pop_front();
+            } else {
+                deque.remove(idx);
+            }
+        }
+    }
+    if saw_dead {
+        deque.retain(|&id| entries.get(id).is_some_and(Option::is_some));
+    }
+    matched.map(|(_, _, pos)| pos)
+}
+
+fn value_hash(value: &Value) -> u64 {
+    fn hash_into(value: &Value, state: &mut DefaultHasher) {
+        std::mem::discriminant(value).hash(state);
+        match value {
+            Value::Null => {}
+            Value::Bool(b) => b.hash(state),
+            Value::Number(n) => n.hash(state),
+            Value::String(s) => s.hash(state),
+            Value::Array(items) => {
+                items.len().hash(state);
+                for item in items {
+                    hash_into(item, state);
+                }
+            }
+            Value::Object(map) => {
+                map.len().hash(state);
+                let mut acc = 0_u64;
+                for (k, v) in map {
+                    let mut entry_hasher = DefaultHasher::new();
+                    k.hash(&mut entry_hasher);
+                    hash_into(v, &mut entry_hasher);
+                    acc = acc.wrapping_add(entry_hasher.finish());
+                }
+                acc.hash(state);
+            }
+        }
+    }
+    let mut hasher = DefaultHasher::new();
+    hash_into(value, &mut hasher);
+    hasher.finish()
+}
+
+#[derive(Default)]
 pub struct ToolEvents {
-    pending: Vec<PendingTool>,
+    pending: PendingIndex,
     completed: HashSet<String>,
     active_exec: Option<ExecScope>,
     running_cells: HashMap<String, ExecScope>,
@@ -135,6 +566,7 @@ impl ToolEvents {
         namespace: &str,
         name: &str,
         position: Position,
+        messages: &[Message],
     ) {
         let kind = if let Some(server) = namespace.strip_prefix("mcp__") {
             let server = server.trim_end_matches("__");
@@ -157,7 +589,11 @@ impl ToolEvents {
                 _ => return,
             }
         };
-        self.pending.push(PendingTool { kind, position });
+        self.pending.insert(kind, position, messages);
+    }
+
+    pub fn evict_position(&mut self, position: Position) {
+        self.pending.evict_position(position);
     }
 
     pub fn complete(
@@ -253,8 +689,9 @@ impl ToolEvents {
         }
         assign_view_images(&scope.view_images, status, output, messages);
         assign_view_images(&scope.decoded, status, output, messages);
-        self.pending
-            .retain(|entry| !scope.decoded.contains(&entry.position));
+        for &pos in &scope.decoded {
+            self.pending.evict_position(pos);
+        }
         Some(ExecFinish {
             message: scope.message,
             had_structured_events: scope.structured_events,
@@ -359,8 +796,9 @@ impl ToolEvents {
         if status == "completed" {
             self.sync_background_bash(&scope, Some(output), messages, true);
         }
-        self.pending
-            .retain(|entry| !scope.decoded.contains(&entry.position));
+        for &pos in &scope.decoded {
+            self.pending.evict_position(pos);
+        }
         let has_output =
             output.as_array().is_some_and(|items| !items.is_empty());
         if let Some(part_idx) = scope.placeholder
@@ -469,10 +907,11 @@ impl ToolEvents {
                 .and_then(|m| m.parts.get_mut(part_idx))
         {
             apply_completed_part(kind, prev, part);
-            self.pending
-                .retain(|entry| entry.position != (msg_idx, part_idx));
-            self.pending_background_bash
-                .retain(|entry| entry.position != (msg_idx, part_idx));
+            self.pending.evict_position((msg_idx, part_idx));
+            if !self.pending_background_bash.is_empty() {
+                self.pending_background_bash
+                    .retain(|entry| entry.position != (msg_idx, part_idx));
+            }
             return None;
         }
 
@@ -525,8 +964,7 @@ impl ToolEvents {
                 for entry in &mut self.pending_background_bash {
                     entry.process_ids.retain(|p| p != pid);
                 }
-                self.pending
-                    .retain(|entry| entry.position != (msg_idx, part_idx));
+                self.pending.evict_position((msg_idx, part_idx));
                 if let Some(Part::Tool(prev)) = messages
                     .get_mut(msg_idx)
                     .and_then(|m| m.parts.get_mut(part_idx))
@@ -542,8 +980,7 @@ impl ToolEvents {
             .active_exec
             .as_ref()
             .map(|scope| scope.decoded.as_slice());
-        if let Some(index) = find_pending_match(
-            &self.pending,
+        if let Some(pos) = self.pending.take_match(
             &self.pending_background_bash,
             incoming_pid.as_deref(),
             kind,
@@ -552,7 +989,6 @@ impl ToolEvents {
             active_decoded,
             true,
         ) {
-            let pos = self.pending.remove(index).position;
             self.finish_pending_match(
                 pos,
                 incoming_pid.as_deref(),
@@ -576,7 +1012,7 @@ impl ToolEvents {
                 })
         {
             let pos = self.pending_background_bash.remove(index).position;
-            self.pending.retain(|entry| entry.position != pos);
+            self.pending.evict_position(pos);
             self.finish_pending_match(
                 pos,
                 incoming_pid.as_deref(),
@@ -588,8 +1024,7 @@ impl ToolEvents {
         }
 
         // 5. Pass B: loose/FIFO match on pending decoded/direct tools (active exec first, then global).
-        if let Some(index) = find_pending_match(
-            &self.pending,
+        if let Some(pos) = self.pending.take_match(
             &self.pending_background_bash,
             incoming_pid.as_deref(),
             kind,
@@ -598,7 +1033,6 @@ impl ToolEvents {
             active_decoded,
             false,
         ) {
-            let pos = self.pending.remove(index).position;
             self.finish_pending_match(
                 pos,
                 incoming_pid.as_deref(),
@@ -662,11 +1096,13 @@ impl ToolEvents {
         part: Part,
         messages: &mut [Message],
     ) {
-        self.pending_background_bash
-            .retain(|entry| entry.position != pos);
-        if let Some(pid) = incoming_pid {
-            for entry in &mut self.pending_background_bash {
-                entry.process_ids.retain(|p| p != pid);
+        if !self.pending_background_bash.is_empty() {
+            self.pending_background_bash
+                .retain(|entry| entry.position != pos);
+            if let Some(pid) = incoming_pid {
+                for entry in &mut self.pending_background_bash {
+                    entry.process_ids.retain(|p| p != pid);
+                }
             }
         }
         if let Some(exec) = self.active_exec.as_mut()
@@ -862,76 +1298,6 @@ fn settle_tool_part(
         };
         tool.state.insert("error".into(), error);
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn find_pending_match(
-    pending: &[PendingTool],
-    pending_background_bash: &[BackgroundBash],
-    incoming_pid: Option<&str>,
-    kind: &PendingKind,
-    part: &Part,
-    messages: &[Message],
-    active_decoded: Option<&[Position]>,
-    exact_only: bool,
-) -> Option<usize> {
-    let Part::Tool(incoming) = part else {
-        return None;
-    };
-    let incoming_args = tool_args(incoming);
-    let bound_different_pid = |pos: Position| {
-        incoming_pid.is_some_and(|pid| {
-            pending_background_bash.iter().any(|bg| {
-                bg.position == pos
-                    && bg.exact_pool
-                    && !bg.process_ids.is_empty()
-                    && !bg.process_ids.iter().any(|bound| bound == pid)
-            })
-        })
-    };
-
-    let scopes: [Option<&[Position]>; 2] = match active_decoded {
-        Some(decoded) if !decoded.is_empty() => [Some(decoded), None],
-        _ => [None, None],
-    };
-    let is_running = |pos: Position| {
-        matches!(
-            messages.get(pos.0).and_then(|m| m.parts.get(pos.1)),
-            Some(Part::Tool(tool)) if tool_status(tool) == "running"
-        )
-    };
-
-    for scope in scopes {
-        let candidates = |filter_pos: Position| {
-            scope.is_none_or(|positions| positions.contains(&filter_pos))
-                && !bound_different_pid(filter_pos)
-        };
-        if let Some(index) = pending.iter().position(|entry| {
-            entry.kind == *kind
-                && candidates(entry.position)
-                && is_running(entry.position)
-                && if exact_only {
-                    exact_input_match(
-                        kind,
-                        &messages[entry.position.0].parts[entry.position.1],
-                        incoming_args,
-                    )
-                } else {
-                    loose_input_match(
-                        kind,
-                        &messages[entry.position.0].parts[entry.position.1],
-                        incoming_args,
-                        scope.is_some(),
-                    )
-                }
-        }) {
-            return Some(index);
-        }
-        if scope.is_none() {
-            break;
-        }
-    }
-    None
 }
 
 fn exact_input_match(
