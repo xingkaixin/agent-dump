@@ -27,16 +27,24 @@ pub fn select(
     zh: bool,
     warnings: &mut impl Write,
 ) -> crate::Result<Selection> {
+    select_with(groups, query, zh, warnings, SearchIndex::open)
+}
+
+fn select_with(
+    groups: &[ScannedProvider],
+    query: &Query,
+    zh: bool,
+    warnings: &mut impl Write,
+    open_index: impl FnOnce() -> crate::Result<SearchIndex>,
+) -> crate::Result<Selection> {
     let text =
         TextQuery::new(query.keyword.as_deref().unwrap_or(""), Mode::Terms);
-    let mut selection = None;
-    if query.roles.is_none()
-        && (!text.literals.is_empty() || query.has_facets())
-        && !groups.is_empty()
-    {
-        let result = indexed(groups, query, &text, zh, warnings);
+    let mut index_selection = None;
+    if (!text.literals.is_empty() || query.has_facets()) && !groups.is_empty() {
+        let result =
+            indexed_with_open(open_index, groups, query, &text, zh, warnings);
         match result {
-            Ok(result) => selection = Some(result),
+            Ok(result) => index_selection = Some(result),
             Err(error) => {
                 let kind = if error.is::<rusqlite::Error>() {
                     "DatabaseError"
@@ -63,22 +71,23 @@ pub fn select(
             }
         }
     }
-    let indexed = selection.is_some();
-    let mut selection = match selection {
-        Some(s) => s,
+    let indexed = index_selection.is_some() && query.roles.is_none();
+    let mut selection = match index_selection {
+        Some(s) if query.roles.is_none() => s,
+        Some(pre) => {
+            let candidates: Vec<(usize, usize)> =
+                pre.matches.iter().map(|m| (m.group, m.session)).collect();
+            let mut evaluated = eval_candidates(
+                groups, candidates, query, &text, zh, warnings,
+            )?;
+            evaluated.failures.extend(pre.failures);
+            evaluated
+        }
         None => fallback(groups, query, &text, zh, warnings)?,
     };
     selection.matches.sort_by(|a, b| {
-        let sa = &groups[a.group].sessions[a.session];
-        let sb = &groups[b.group].sessions[b.session];
         let time = || {
-            sb.updated_at
-                .cmp(&sa.updated_at)
-                .then_with(|| sb.created_at.cmp(&sa.created_at))
-                .then_with(|| {
-                    groups[a.group].info.name.cmp(groups[b.group].info.name)
-                })
-                .then_with(|| sa.id.cmp(&sb.id))
+            compare_session_time(groups, a.group, a.session, b.group, b.session)
         };
         if query.mode == Mode::Terms {
             b.rank.total_cmp(&a.rank).then_with(time)
@@ -103,6 +112,33 @@ pub fn select(
     Ok(selection)
 }
 
+fn compare_session_time(
+    groups: &[ScannedProvider],
+    ga: usize,
+    sa_idx: usize,
+    gb: usize,
+    sb_idx: usize,
+) -> std::cmp::Ordering {
+    let sa = &groups[ga].sessions[sa_idx];
+    let sb = &groups[gb].sessions[sb_idx];
+    sb.updated_at
+        .cmp(&sa.updated_at)
+        .then_with(|| sb.created_at.cmp(&sa.created_at))
+        .then_with(|| groups[ga].info.name.cmp(groups[gb].info.name))
+        .then_with(|| sa.id.cmp(&sb.id))
+}
+
+#[derive(Debug)]
+struct EarlyStop;
+
+impl std::fmt::Display for EarlyStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("early stop")
+    }
+}
+
+impl std::error::Error for EarlyStop {}
+
 struct ScopedGroups<'a> {
     positions: HashMap<(String, String), (usize, usize)>,
     groups: Vec<(&'a ScannedProvider, Cow<'a, [Session]>)>,
@@ -119,6 +155,7 @@ fn collect_scoped_groups<'a>(
 ) -> ScopedGroups<'a> {
     let mut positions = HashMap::new();
     let mut scoped_groups = Vec::with_capacity(groups.len());
+    let mut path_cache = HashMap::new();
     let filter_by_path = query.path.is_some();
     let scope_indexing = scope_indexing_by_path(query, text);
     for (g, group) in groups.iter().enumerate() {
@@ -138,7 +175,9 @@ fn collect_scoped_groups<'a>(
         }
         if !scope_indexing {
             for (s, session) in group.sessions.iter().enumerate() {
-                if query.includes_path(&session.directory) {
+                if query
+                    .includes_path_cached(&session.directory, &mut path_cache)
+                {
                     positions.insert(
                         (group.info.name.to_owned(), session.id.clone()),
                         (g, s),
@@ -153,7 +192,7 @@ fn collect_scoped_groups<'a>(
         }
         let mut matched = Vec::new();
         for (s, session) in group.sessions.iter().enumerate() {
-            if query.includes_path(&session.directory) {
+            if query.includes_path_cached(&session.directory, &mut path_cache) {
                 positions.insert(
                     (group.info.name.to_owned(), session.id.clone()),
                     (g, s),
@@ -171,7 +210,8 @@ fn collect_scoped_groups<'a>(
     }
 }
 
-fn indexed(
+fn indexed_with_open(
+    open_index: impl FnOnce() -> crate::Result<SearchIndex>,
     groups: &[ScannedProvider],
     query: &Query,
     text: &TextQuery,
@@ -182,7 +222,7 @@ fn indexed(
     if scoped.positions.is_empty() {
         return Ok(Selection::default());
     }
-    let mut index = SearchIndex::open()?;
+    let mut index = open_index()?;
     indexed_scoped(&mut index, groups, scoped, query, text, zh, warnings)
 }
 
@@ -233,15 +273,13 @@ fn indexed_scoped(
             }
         }
     }
-    let mut keys: HashSet<(String, String)> =
-        positions.keys().cloned().collect();
-    if query.has_facets() {
-        keys = index.filter_facets(query, &keys)?;
-        if keys.is_empty() {
-            return Ok(selection);
-        }
-    }
+    let keys: HashSet<(String, String)> = positions.keys().cloned().collect();
     if text.literals.is_empty() {
+        let keys = if query.has_facets() {
+            index.filter_facets(query, &keys)?
+        } else {
+            keys
+        };
         for key in keys {
             if let Some(&(group, session)) = positions.get(&key) {
                 let title = groups[group].sessions[session].title.clone();
@@ -255,7 +293,7 @@ fn indexed_scoped(
         }
         return Ok(selection);
     }
-    for result in index.search(text, &keys)? {
+    for result in index.search_with_facets(text, query, &keys)? {
         if let Some(&(group, session)) =
             positions.get(&(result.provider, result.id))
         {
@@ -279,15 +317,17 @@ fn fallback(
 ) -> crate::Result<Selection> {
     let mut selection = Selection::default();
     let mut candidates = Vec::new();
+    let mut path_cache = HashMap::new();
+    let no_content_filter = text.literals.is_empty()
+        && query.roles.is_none()
+        && !query.has_facets();
     for (g, group) in groups.iter().enumerate() {
         for (s, session) in group.sessions.iter().enumerate() {
-            if !query.includes_path(&session.directory) {
+            if !query.includes_path_cached(&session.directory, &mut path_cache)
+            {
                 continue;
             }
-            if text.literals.is_empty()
-                && query.roles.is_none()
-                && !query.has_facets()
-            {
+            if no_content_filter {
                 selection.matches.push(Match {
                     group: g,
                     session: s,
@@ -299,9 +339,99 @@ fn fallback(
             }
         }
     }
+    if candidates.is_empty() {
+        return Ok(selection);
+    }
+    eval_candidates(groups, candidates, query, text, zh, warnings)
+}
+
+fn eval_candidates(
+    groups: &[ScannedProvider],
+    mut candidates: Vec<(usize, usize)>,
+    query: &Query,
+    text: &TextQuery,
+    zh: bool,
+    warnings: &mut impl Write,
+) -> crate::Result<Selection> {
+    let mut selection = Selection::default();
+    if candidates.is_empty() {
+        return Ok(selection);
+    }
+    let early_limit = query.limit.filter(|_| {
+        query.mode == Mode::Phrase
+            || query.roles.is_some()
+            || text.literals.is_empty()
+    });
+    if early_limit == Some(0) {
+        return Ok(selection);
+    }
+    if early_limit.is_some() {
+        candidates.sort_by(|&(ga, sa), &(gb, sb)| {
+            compare_session_time(groups, ga, sa, gb, sb)
+        });
+    } else {
+        candidates.sort_unstable();
+    }
     let cache = SessionDataCache::default();
-    crate::parallel::ordered(
-        &candidates,
+    if let Some(limit) = early_limit {
+        let mut offset = 0;
+        let mut multiplier = 1usize;
+        while offset < candidates.len() && selection.matches.len() < limit {
+            let needed = limit - selection.matches.len();
+            let batch_len = needed
+                .saturating_mul(multiplier)
+                .min(256.max(needed))
+                .min(candidates.len() - offset);
+            let stopped = eval_candidate_slice(
+                groups,
+                &candidates[offset..offset + batch_len],
+                &cache,
+                query,
+                text,
+                early_limit,
+                zh,
+                &mut selection,
+                warnings,
+            )?;
+            offset += batch_len;
+            if stopped {
+                break;
+            }
+            multiplier = multiplier.saturating_mul(2).min(16);
+        }
+    } else {
+        eval_candidate_slice(
+            groups,
+            &candidates,
+            &cache,
+            query,
+            text,
+            None,
+            zh,
+            &mut selection,
+            warnings,
+        )?;
+    }
+    Ok(selection)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Candidate evaluator shares query context, cache, and output sinks across slices"
+)]
+fn eval_candidate_slice(
+    groups: &[ScannedProvider],
+    slice: &[(usize, usize)],
+    cache: &SessionDataCache,
+    query: &Query,
+    text: &TextQuery,
+    early_limit: Option<usize>,
+    zh: bool,
+    selection: &mut Selection,
+    warnings: &mut impl Write,
+) -> crate::Result<bool> {
+    let outcome = crate::parallel::ordered(
+        slice,
         |&(g, s)| {
             let group = &groups[g];
             let session = &group.sessions[s];
@@ -333,12 +463,19 @@ fn fallback(
             let group = &groups[g];
             let session = &group.sessions[s];
             match result {
-                Ok(Some((snippet, rank))) => selection.matches.push(Match {
-                    group: g,
-                    session: s,
-                    snippet,
-                    rank,
-                }),
+                Ok(Some((snippet, rank))) => {
+                    selection.matches.push(Match {
+                        group: g,
+                        session: s,
+                        snippet,
+                        rank,
+                    });
+                    if early_limit
+                        .is_some_and(|limit| selection.matches.len() >= limit)
+                    {
+                        return Err(Box::new(EarlyStop));
+                    }
+                }
                 Ok(None) => {}
                 Err(error) => {
                     selection
@@ -366,8 +503,12 @@ fn fallback(
             }
             Ok(())
         },
-    )?;
-    Ok(selection)
+    );
+    match outcome {
+        Ok(()) => Ok(false),
+        Err(err) if err.is::<EarlyStop>() => Ok(true),
+        Err(err) => Err(err),
+    }
 }
 
 fn evidence(
@@ -1033,6 +1174,222 @@ mod tests {
             assert_eq!(
                 scoped.matches[0].rank.to_bits(),
                 in_full.rank.to_bits()
+            );
+        }
+    }
+
+    #[test]
+    fn role_filter_uses_index_prefilter_and_falls_back_on_index_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("repo");
+        std::fs::create_dir_all(&proj).unwrap();
+
+        let mut sessions = vec![
+            make_session(dir.path(), "user-hit", "Plain title", &proj),
+            make_session(dir.path(), "asst-hit", "Plain title", &proj),
+            make_session(dir.path(), "title-hit", "zephyrite title", &proj),
+        ];
+        for i in 0..17 {
+            sessions.push(make_session(
+                dir.path(),
+                &format!("noise-{i:02}"),
+                "Noise",
+                &proj,
+            ));
+        }
+
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let groups = vec![ScannedProvider {
+            info: provider_info("codex"),
+            provider: Box::new(MockProvider::with_messages(
+                Arc::clone(&reads),
+                |s| match s.id.as_str() {
+                    "user-hit" => Ok(vec![
+                        Message::new(
+                            "m1".into(),
+                            "user",
+                            1,
+                            vec![Part::text("zephyrite in user msg".into(), 1)],
+                        ),
+                        facet_message("assistant reply", None, true, None),
+                    ]),
+                    "asst-hit" => Ok(vec![
+                        Message::new(
+                            "m1".into(),
+                            "user",
+                            1,
+                            vec![Part::text("normal question".into(), 1)],
+                        ),
+                        facet_message("zephyrite in asst", None, true, None),
+                    ]),
+                    "title-hit" => Ok(vec![Message::new(
+                        "m1".into(),
+                        "user",
+                        1,
+                        vec![Part::text("unrelated user body".into(), 1)],
+                    )]),
+                    _ => Ok(vec![Message::new(
+                        "m1".into(),
+                        "user",
+                        1,
+                        vec![Part::text("background chatter".into(), 1)],
+                    )]),
+                },
+            )),
+            sessions,
+        }];
+
+        let db_path = dir.path().join("index.db");
+        // Pre-warm the index once.
+        {
+            let mut index = SearchIndex::at(&db_path).unwrap();
+            let index_groups = [IndexGroup {
+                info: groups[0].info,
+                provider: groups[0].provider.as_ref(),
+                sessions: &groups[0].sessions,
+            }];
+            index
+                .update_groups(&index_groups, false, &mut Vec::new())
+                .unwrap();
+        }
+        reads.lock().unwrap().clear();
+
+        // Warm role + keyword query should only read the 3 FTS candidates.
+        let query = Query {
+            keyword: Some("zephyrite".into()),
+            roles: Some(BTreeSet::from(["user".into()])),
+            mode: Mode::Terms,
+            ..Query::default()
+        };
+        let mut warnings = Vec::new();
+        let selection =
+            select_with(&groups, &query, false, &mut warnings, || {
+                SearchIndex::at(&db_path)
+            })
+            .unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(selection.matches.len(), 1);
+        assert_eq!(
+            groups[0].sessions[selection.matches[0].session].id,
+            "user-hit"
+        );
+        assert_eq!(selection.matches[0].rank.to_bits(), 0.0_f64.to_bits());
+        assert!(selection.matches[0].snippet.contains("**zephyrite**"));
+
+        let mut read_ids = reads.lock().unwrap().clone();
+        read_ids.sort();
+        assert_eq!(read_ids, vec!["asst-hit", "title-hit", "user-hit"]);
+
+        // Warm role + facet query (no keyword) should only read the 2 error candidates.
+        reads.lock().unwrap().clear();
+        let facet_role_query = Query {
+            roles: Some(BTreeSet::from(["user".into()])),
+            has: BTreeSet::from([HasFlag::Error]),
+            ..Query::default()
+        };
+        let facet_sel = select_with(
+            &groups,
+            &facet_role_query,
+            false,
+            &mut warnings,
+            || SearchIndex::at(&db_path),
+        )
+        .unwrap();
+        assert_eq!(facet_sel.matches.len(), 2);
+        let mut facet_reads = reads.lock().unwrap().clone();
+        facet_reads.sort();
+        assert_eq!(facet_reads, vec!["asst-hit", "user-hit"]);
+
+        // Index error falls back cleanly with warning and identical result.
+        reads.lock().unwrap().clear();
+        let mut err_warnings = Vec::new();
+        let fallback_sel =
+            select_with(&groups, &query, false, &mut err_warnings, || {
+                Err("simulated index failure".into())
+            })
+            .unwrap();
+        assert!(!err_warnings.is_empty());
+        assert_eq!(fallback_sel.matches.len(), 1);
+        assert_eq!(
+            groups[0].sessions[fallback_sel.matches[0].session].id,
+            "user-hit"
+        );
+        assert_eq!(reads.lock().unwrap().len(), 20);
+    }
+
+    #[test]
+    fn fallback_limit_stops_early_and_preserves_exact_time_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("repo");
+        std::fs::create_dir_all(&proj).unwrap();
+
+        // Build 50 sessions in scrambled timestamp order; top 2 newest have no
+        // user message so early stop must skip them and collect the next 5.
+        let mut sessions = Vec::with_capacity(50);
+        for i in 0..50_i64 {
+            let ts = Timestamp::from_microsecond(((i * 37) % 50) * 1_000_000)
+                .unwrap();
+            let mut s = Session::new(
+                format!("s-{i:02}"),
+                format!("Title {i}"),
+                dir.path().join(format!("s-{i:02}.jsonl")),
+                Timestamp::UNIX_EPOCH,
+                ts,
+            );
+            s.directory = proj.to_string_lossy().into_owned();
+            sessions.push(s);
+        }
+
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let groups = vec![ScannedProvider {
+            info: provider_info("codex"),
+            provider: Box::new(MockProvider::with_messages(
+                Arc::clone(&reads),
+                |s| {
+                    let secs = s.updated_at.as_microsecond() / 1_000_000;
+                    let role = if secs >= 48 { "assistant" } else { "user" };
+                    Ok(vec![Message::new(
+                        "m1".into(),
+                        role,
+                        1,
+                        vec![Part::text(format!("body {secs}"), 1)],
+                    )])
+                },
+            )),
+            sessions,
+        }];
+
+        for mode in [Mode::Phrase, Mode::Terms] {
+            reads.lock().unwrap().clear();
+            let query = Query {
+                roles: Some(BTreeSet::from(["user".into()])),
+                limit: Some(5),
+                mode,
+                ..Query::default()
+            };
+            let mut warnings = Vec::new();
+            let selection =
+                select_with(&groups, &query, false, &mut warnings, || {
+                    unreachable!("role-only query should not open index")
+                })
+                .unwrap();
+
+            assert!(warnings.is_empty());
+            let matched_secs: Vec<i64> = selection
+                .matches
+                .iter()
+                .map(|m| {
+                    groups[m.group].sessions[m.session]
+                        .updated_at
+                        .as_microsecond()
+                        / 1_000_000
+                })
+                .collect();
+            assert_eq!(matched_secs, vec![47, 46, 45, 44, 43]);
+            assert!(
+                reads.lock().unwrap().len() <= 15,
+                "expected early stop far below 50 reads, got {}",
+                reads.lock().unwrap().len()
             );
         }
     }
