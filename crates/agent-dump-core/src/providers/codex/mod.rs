@@ -23,6 +23,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 const TITLE_RECORDS: usize = 20;
 const TAIL_WINDOW: u64 = 64 * 1024;
@@ -50,6 +51,7 @@ pub struct Codex {
     roots: SourceRoots,
     titles: Option<HashMap<String, String>>,
     paths: Vec<PathBuf>,
+    rollout_index: OnceLock<children::RolloutIndex>,
 }
 
 struct Scan {
@@ -951,6 +953,7 @@ impl Codex {
             roots,
             titles: None,
             paths: Vec::new(),
+            rollout_index: OnceLock::new(),
         }
     }
 
@@ -1029,6 +1032,7 @@ impl Codex {
         }
         rollout::prefer_plain(&mut files.paths);
         self.paths.clone_from(&files.paths);
+        self.rollout_index = OnceLock::new();
         Ok(files)
     }
 
@@ -1257,7 +1261,8 @@ impl Provider for Codex {
         self.titles = None;
         let suffix = format!("-{id}");
         let files = self.files()?;
-        file_sessions::find(
+        file_sessions::find_cached(
+            "codex",
             self.scope().as_deref(),
             files,
             id,
@@ -1270,7 +1275,8 @@ impl Provider for Codex {
                     },
                 )
             },
-            |path| self.parse(path, Self::scan(path)?, diagnostics),
+            Self::scan,
+            |path, scan| self.parse(path, scan, diagnostics),
         )
     }
 
@@ -1303,7 +1309,13 @@ impl Provider for Codex {
             )
             .into());
         }
-        transcript::read(session, zh, &self.paths, diagnostics)
+        transcript::read(
+            session,
+            zh,
+            &self.paths,
+            &self.rollout_index,
+            diagnostics,
+        )
     }
 
     fn json_payload(&self, data: &SessionData) -> serde_json::Value {
@@ -2640,5 +2652,195 @@ mod tests {
             .session
             .unwrap();
         assert_eq!(s5.title, "custom-repo");
+    }
+
+    #[test]
+    fn tool_events_large_n_and_settle_exec_calls_reconcile_in_fifo_order() {
+        let directory = tempfile::tempdir().unwrap();
+        let sessions = directory.path().join("sessions");
+        let id = "019e0000-0000-7000-8000-000000000099";
+        let mut records = vec![
+            meta(id, Value::Null),
+            said("2026-01-15T00:00:01Z", "user", "run many tools"),
+        ];
+        let n = 1500usize;
+        for i in 0..n {
+            records.push(item(
+                "2026-01-15T00:00:02Z",
+                serde_json::json!({
+                    "type": "function_call",
+                    "name": "exec_command",
+                    "call_id": format!("call-{i}"),
+                    "arguments": serde_json::json!({"cmd": format!("echo {i}")}).to_string()
+                }),
+            ));
+            records.push(item(
+                "2026-01-15T00:00:02Z",
+                serde_json::json!({
+                    "type": "function_call_output",
+                    "call_id": format!("call-{i}"),
+                    "output": format!("out-{i}")
+                }),
+            ));
+        }
+        // Unsettled exec_command calls reconciled by exact cmd match in reverse order.
+        for i in 0..50usize {
+            records.push(item(
+                "2026-01-15T00:00:03Z",
+                serde_json::json!({
+                    "type": "function_call",
+                    "name": "exec_command",
+                    "call_id": format!("late-{i}"),
+                    "arguments": serde_json::json!({"cmd": format!("late-cmd-{i}")}).to_string()
+                }),
+            ));
+        }
+        for i in (0..50usize).rev() {
+            records.push(event(
+                "event_msg",
+                "2026-01-15T00:00:04Z",
+                serde_json::json!({
+                    "type": "item_completed",
+                    "item": {
+                        "id": format!("item-late-{i}"),
+                        "type": "CommandExecution",
+                        "command": format!("late-cmd-{i}"),
+                        "aggregated_output": format!("reconciled-{i}"),
+                        "exit_code": 0,
+                        "status": "completed"
+                    }
+                }),
+            ));
+        }
+        // Multi-subcall custom exec settled by custom_tool_call_output.
+        records.push(item(
+            "2026-01-15T00:00:05Z",
+            serde_json::json!({
+                "type": "custom_tool_call",
+                "name": "exec",
+                "call_id": "exec-multi",
+                "input": "await tools.exec_command({ cmd: 'a' }); await tools.exec_command({ cmd: 'b' });"
+            }),
+        ));
+        records.push(item(
+            "2026-01-15T00:00:06Z",
+            serde_json::json!({
+                "type": "custom_tool_call_output",
+                "call_id": "exec-multi",
+                "output": "done"
+            }),
+        ));
+
+        write(
+            &sessions.join(format!("rollout-2026-01-15T00-00-00-{id}.jsonl")),
+            &records,
+        );
+        let mut provider = fixed(directory.path());
+        let data = read(&mut provider, id);
+        let tools: Vec<&crate::session::ToolPart> = data
+            .messages
+            .iter()
+            .flat_map(|m| &m.parts)
+            .filter_map(|p| match p {
+                crate::session::Part::Tool(t) => Some(t.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tools.len(), n + 50 + 2);
+        assert!(
+            tools
+                .iter()
+                .all(|t| t.state["status"].as_str() == Some("completed"))
+        );
+        assert_eq!(
+            tools[n].state["output"][0]["text"].as_str(),
+            Some("reconciled-0")
+        );
+        assert_eq!(
+            tools[n + 49].state["output"][0]["text"].as_str(),
+            Some("reconciled-49")
+        );
+    }
+
+    #[test]
+    fn children_resolve_index_reuses_lookup_for_ids_and_spawn_windows() {
+        let directory = tempfile::tempdir().unwrap();
+        let sessions = directory.path().join("sessions");
+        let parent = "019e0000-0000-7000-8000-000000000001";
+        let child_by_id = "019f0000-0000-7000-8000-000000000010";
+        let child_by_spawn = "019bbef3-b898-7000-8000-000000000020";
+        write(
+            &sessions
+                .join(format!("rollout-2026-01-15T00-00-00-{parent}.jsonl")),
+            &[
+                meta(parent, Value::Null),
+                said(
+                    "2026-01-15T00:00:01Z",
+                    "user",
+                    &format!("see {child_by_id}"),
+                ),
+                item(
+                    "2026-01-15T00:00:02.100Z",
+                    serde_json::json!({
+                        "type": "function_call", "name": "spawn_agent",
+                        "arguments": "{}", "call_id": "s1"
+                    }),
+                ),
+                item(
+                    "2026-01-15T00:00:02.300Z",
+                    serde_json::json!({
+                        "type": "function_call_output", "call_id": "s1",
+                        "output": "{}"
+                    }),
+                ),
+            ],
+        );
+        for (cid, reply) in
+            [(child_by_id, "id reply"), (child_by_spawn, "spawn reply")]
+        {
+            write(
+                &sessions
+                    .join(format!("rollout-2026-01-15T00-00-00-{cid}.jsonl")),
+                &[
+                    meta(
+                        cid,
+                        serde_json::json!({"thread_source": "subagent", "parent_thread_id": parent}),
+                    ),
+                    said("2026-01-15T00:00:03Z", "assistant", reply),
+                ],
+            );
+        }
+        // Populate many unrelated rollouts to exercise indexed lookup.
+        for i in 0..200u32 {
+            let other = format!("01900000-0000-7000-8000-{i:012x}");
+            write(
+                &sessions
+                    .join(format!("rollout-2026-01-15T00-00-00-{other}.jsonl")),
+                &[
+                    meta(&other, Value::Null),
+                    said("2026-01-15T00:00:01Z", "user", "noise"),
+                ],
+            );
+        }
+        let mut provider = fixed(directory.path());
+        let discovery =
+            provider.discover(Window::All, &mut |_| Ok(())).unwrap();
+        let parent_session = discovery
+            .sessions
+            .iter()
+            .find(|s| s.id == parent)
+            .unwrap()
+            .clone();
+        let data = provider
+            .read(&parent_session, false, &mut |_| Ok(()))
+            .unwrap();
+        assert!(provider.rollout_index.get().is_some());
+        let texts: Vec<_> = data
+            .messages
+            .iter()
+            .filter_map(|m| m.parts[0].content())
+            .collect();
+        assert!(texts.contains(&"id reply"));
+        assert!(texts.contains(&"spawn reply"));
     }
 }

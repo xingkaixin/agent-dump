@@ -4,8 +4,10 @@ use crate::providers::codex::usage::{Totals, Usage};
 use crate::providers::contract::{DiagnosticSink, RecoverableDiagnostic};
 use crate::session::{Message, Part, parse_timestamp};
 use serde_json::Value;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// Absorbs clock steps between a spawn record and the child's id.
 const SPAWN_MARGIN: i64 = 1000;
@@ -112,11 +114,50 @@ fn mentions(value: &Value, ids: &mut HashSet<String>) {
     }
 }
 
+enum IdSlot {
+    One(usize),
+    Many(Vec<usize>),
+}
+
+pub struct RolloutIndex {
+    by_id: HashMap<String, IdSlot>,
+    by_created: Vec<(i64, usize)>,
+}
+
+impl RolloutIndex {
+    pub fn new(paths: &[PathBuf]) -> Self {
+        let mut by_id: HashMap<String, IdSlot> =
+            HashMap::with_capacity(paths.len());
+        let mut by_created = Vec::with_capacity(paths.len());
+        for (idx, path) in paths.iter().enumerate() {
+            let id = rollout::id(path);
+            if let Some(time) = created(&id) {
+                by_created.push((time, idx));
+            }
+            match by_id.entry(id) {
+                Entry::Vacant(slot) => {
+                    slot.insert(IdSlot::One(idx));
+                }
+                Entry::Occupied(mut slot) => match slot.get_mut() {
+                    IdSlot::One(first) => {
+                        let first = *first;
+                        *slot.get_mut() = IdSlot::Many(vec![first, idx]);
+                    }
+                    IdSlot::Many(list) => list.push(idx),
+                },
+            }
+        }
+        by_created.sort_unstable();
+        Self { by_id, by_created }
+    }
+}
+
 /// Subagent rollouts of `parent` among the threads its rollout references.
 pub fn resolve(
     parent: &str,
     references: References,
     paths: &[PathBuf],
+    index: &OnceLock<RolloutIndex>,
 ) -> Vec<PathBuf> {
     let References {
         ids,
@@ -128,32 +169,91 @@ pub fn resolve(
     if spawns.is_empty() && ids.iter().all(|id| id == parent) {
         return Vec::new();
     }
-    paths
-        .iter()
-        .filter(|path| {
-            let id = rollout::id(path);
-            id != parent
-                && (ids.contains(&id)
-                    || created(&id).is_some_and(|time| {
-                        spawns.iter().any(|&(start, end)| {
-                            (start - SPAWN_MARGIN..=end + SPAWN_MARGIN)
-                                .contains(&time)
-                        })
-                    }))
+    let index = index.get_or_init(|| RolloutIndex::new(paths));
+    let mut candidates = Vec::new();
+    for id in &ids {
+        if id == parent {
+            continue;
+        }
+        if let Some(slot) = index.by_id.get(id) {
+            match slot {
+                IdSlot::One(idx) => candidates.push(*idx),
+                IdSlot::Many(list) => candidates.extend_from_slice(list),
+            }
+        }
+    }
+    if !spawns.is_empty() && !index.by_created.is_empty() {
+        let mut windows: Vec<(i64, i64)> = spawns
+            .into_iter()
+            .filter_map(|(start, end)| {
+                let lo = start.saturating_sub(SPAWN_MARGIN);
+                let hi = end.saturating_add(SPAWN_MARGIN);
+                (lo <= hi).then_some((lo, hi))
+            })
+            .collect();
+        windows.sort_unstable();
+        let mut merged: Vec<(i64, i64)> = Vec::with_capacity(windows.len());
+        for (lo, hi) in windows {
+            if let Some(last_win) = merged.last_mut()
+                && lo <= last_win.1.saturating_add(1)
+            {
+                last_win.1 = last_win.1.max(hi);
+            } else {
+                merged.push((lo, hi));
+            }
+        }
+        for (lo, hi) in merged {
+            let start = index.by_created.partition_point(|&(ts, _)| ts < lo);
+            for &(ts, idx) in &index.by_created[start..] {
+                if ts > hi {
+                    break;
+                }
+                candidates.push(idx);
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    candidates.sort_unstable();
+    candidates.dedup();
+    candidates
+        .into_iter()
+        .filter_map(|idx| {
+            let path = &paths[idx];
+            (rollout::id(path) != parent
+                && matches!(
+                    parent_thread(path),
+                    Ok(Some(found)) if found == parent
+                ))
+            .then(|| path.clone())
         })
-        .filter(|path| {
-            matches!(parent_thread(path), Ok(Some(found)) if found == parent)
-        })
-        .cloned()
         .collect()
 }
 
 /// Codex thread ids are UUID v7, which lead with their creation time.
 fn created(id: &str) -> Option<i64> {
-    if id.as_bytes().get(14) != Some(&b'7') {
+    let bytes = id.as_bytes();
+    if bytes.get(14) != Some(&b'7') {
         return None;
     }
-    i64::from_str_radix(&id.get(..13)?.replace('-', ""), 16).ok()
+    let prefix = bytes.get(..13)?;
+    let mut value = 0_i64;
+    let mut digits = 0_usize;
+    for &b in prefix {
+        if b == b'-' {
+            continue;
+        }
+        let digit = match b {
+            b'0'..=b'9' => i64::from(b - b'0'),
+            b'a'..=b'f' => i64::from(b - b'a' + 10),
+            b'A'..=b'F' => i64::from(b - b'A' + 10),
+            _ => return None,
+        };
+        value = value.checked_mul(16)?.checked_add(digit)?;
+        digits += 1;
+    }
+    (digits > 0).then_some(value)
 }
 
 fn parent_thread(path: &Path) -> crate::Result<Option<String>> {

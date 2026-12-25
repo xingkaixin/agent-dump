@@ -92,12 +92,12 @@ impl KimiCode {
         }
         let session =
             path.parent().ok_or("Kimi-Code session has no directory")?;
-        let transcript = wire::read(&session.join(WIRE), &mut |_| Ok(()))?;
+        let meta = wire::scan_meta(&session.join(WIRE))?;
         Ok(Scan {
             state,
-            message_count: transcript.messages.len(),
-            prompt: transcript.prompt,
-            model: transcript.model,
+            message_count: meta.message_count,
+            prompt: meta.prompt,
+            model: meta.model,
         })
     }
 
@@ -201,12 +201,36 @@ impl Provider for KimiCode {
         _diagnostics: &mut crate::providers::contract::DiagnosticSink<'_>,
     ) -> crate::Result<crate::providers::contract::Discovery> {
         self.work_dirs = None;
-        file_sessions::discover(
+        file_sessions::discover_with_prune(
             "kimi-code",
             self.files()?,
             window,
-            // updated_at follows wire.jsonl, which can be newer than state.json.
-            !matches!(window, Window::Updated(_)),
+            |path, metadata, since| match window {
+                Window::All => false,
+                Window::Created(_) => metadata
+                    .modified()
+                    .ok()
+                    .and_then(|t| Timestamp::try_from(t).ok())
+                    .is_some_and(|modified| modified < since),
+                Window::Updated(_) => {
+                    let Some(state_mtime) = metadata
+                        .modified()
+                        .ok()
+                        .and_then(|t| Timestamp::try_from(t).ok())
+                    else {
+                        return false;
+                    };
+                    let Some(wire_mtime) = path
+                        .parent()
+                        .and_then(|dir| dir.join(WIRE).metadata().ok())
+                        .and_then(|meta| meta.modified().ok())
+                        .and_then(|t| Timestamp::try_from(t).ok())
+                    else {
+                        return false;
+                    };
+                    state_mtime.max(wire_mtime) < since
+                }
+            },
             Self::scan,
             |path, scan, _| self.parse(path, scan),
         )
@@ -219,7 +243,8 @@ impl Provider for KimiCode {
     ) -> crate::Result<crate::providers::contract::Lookup> {
         self.work_dirs = None;
         let files = self.files()?;
-        file_sessions::find(
+        file_sessions::find_cached(
+            "kimi-code",
             self.roots.base.clone().as_deref(),
             files,
             id,
@@ -228,7 +253,8 @@ impl Provider for KimiCode {
                     .and_then(Path::file_name)
                     .is_some_and(|name| name == id)
             },
-            |path| self.parse(path, Self::scan(path)?),
+            Self::scan,
+            |path, scan| self.parse(path, scan),
         )
     }
 
@@ -282,5 +308,77 @@ impl Provider for KimiCode {
             return Err(self.missing("raw session source is missing", &path)?);
         }
         Ok(RawExport::File(path))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::time::{Duration, SystemTime};
+
+    fn set_mtime_days_ago(path: &Path, days: u64) {
+        let old = SystemTime::now() - Duration::from_secs(days * 86_400);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+
+    #[test]
+    fn updated_window_prunes_when_both_state_and_wire_are_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let write_sess = |id: &str, state_days: u64, wire_days: u64| {
+            let sdir = dir.path().join("sessions/bucket").join(id);
+            let wire_path = sdir.join(WIRE);
+            std::fs::create_dir_all(wire_path.parent().unwrap()).unwrap();
+            let state = sdir.join("state.json");
+            std::fs::write(
+                &state,
+                json!({"createdAt": 1_700_000_000_000_i64, "workDir": "/w"})
+                    .to_string(),
+            )
+            .unwrap();
+            std::fs::write(
+                &wire_path,
+                format!(
+                    "{}\n{}\n",
+                    json!({"type": "llm.request", "model": "kimi-k2"}),
+                    json!({
+                        "type": "context.append_message",
+                        "time": 1_700_000_000_000_i64,
+                        "message": {"role": "user", "content": format!("Task {id}")}
+                    })
+                ),
+            )
+            .unwrap();
+            if state_days > 0 {
+                set_mtime_days_ago(&state, state_days);
+            }
+            if wire_days > 0 {
+                set_mtime_days_ago(&wire_path, wire_days);
+            }
+        };
+
+        write_sess("stale", 30, 30);
+        write_sess("wire-fresh", 30, 0);
+
+        let mut provider = KimiCode {
+            roots: SourceRoots::fixed(
+                dir.path().to_owned(),
+                "sessions",
+                dir.path().join("fallback"),
+                "KIMI_CODE_HOME/sessions",
+            ),
+            work_dirs: None,
+        };
+        let recent = provider
+            .discover(Window::Updated(7), &mut |_| Ok(()))
+            .unwrap();
+        let ids: Vec<&str> =
+            recent.sessions.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["wire-fresh"]);
     }
 }

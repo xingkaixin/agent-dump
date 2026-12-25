@@ -17,12 +17,14 @@ use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 #[derive(Default)]
 struct Decoder {
     messages: Vec<Message>,
     peer_indices: HashSet<usize>,
     pending_calls: HashMap<String, (usize, usize)>,
+    pending_exec_subcalls: HashMap<String, Vec<(usize, usize)>>,
     tool_events: ToolEvents,
     nicknames: HashMap<String, String>,
     current_assistant: Option<usize>,
@@ -514,7 +516,12 @@ impl Decoder {
                 "running",
                 timestamp,
             );
-            self.tool_events.register(raw_namespace, raw_name, pos);
+            self.tool_events.register(
+                raw_namespace,
+                raw_name,
+                pos,
+                &self.messages,
+            );
             if is_exec {
                 self.tool_events.start_exec(
                     call_id,
@@ -527,6 +534,7 @@ impl Decoder {
         }
         let target = exec::output_target(&calls);
         let mut positions = Vec::with_capacity(calls.len());
+        let mut subcall_positions = Vec::new();
         for (index, call) in calls.into_iter().enumerate() {
             let (raw_name, raw_namespace) = exec::split_tool_name(&call.name);
             let arguments = if raw_name == "apply_patch" {
@@ -537,10 +545,11 @@ impl Decoder {
             } else {
                 call.args.clone()
             };
-            let id = if Some(index) == target {
-                call_id.clone()
-            } else {
+            let is_subcall = Some(index) != target;
+            let id = if is_subcall {
                 format!("{call_id}#{index}")
+            } else {
+                call_id.clone()
             };
             let pos = self.push_tool(
                 tool_name(raw_name, raw_namespace),
@@ -549,8 +558,22 @@ impl Decoder {
                 "running",
                 timestamp,
             );
-            self.tool_events.register(raw_namespace, raw_name, pos);
+            self.tool_events.register(
+                raw_namespace,
+                raw_name,
+                pos,
+                &self.messages,
+            );
+            if is_subcall && !call_id.is_empty() {
+                subcall_positions.push(pos);
+            }
             positions.push(pos);
+        }
+        if !subcall_positions.is_empty() {
+            self.pending_exec_subcalls
+                .entry(call_id.clone())
+                .or_default()
+                .extend(subcall_positions);
         }
         if let Some(&first_pos) = positions.first() {
             self.tool_events
@@ -626,13 +649,9 @@ impl Decoder {
         if call_id.is_empty() {
             return;
         }
-        let prefix = format!("{call_id}#");
-        let positions: Vec<(usize, usize)> = self
-            .pending_calls
-            .iter()
-            .filter(|(id, _)| id.starts_with(&prefix))
-            .map(|(_, &pos)| pos)
-            .collect();
+        let Some(positions) = self.pending_exec_subcalls.remove(call_id) else {
+            return;
+        };
         let settled = if status == "completed" {
             "completed"
         } else {
@@ -647,6 +666,7 @@ impl Decoder {
                     == Some("running")
             {
                 tool.state.insert("status".into(), settled.into());
+                self.tool_events.evict_position((msg_idx, part_idx));
             }
         }
     }
@@ -745,6 +765,9 @@ impl Decoder {
                     tool.state.insert("output".into(), output.clone());
                 }
                 tool.state.insert("status".into(), status.into());
+                if status != "running" {
+                    self.tool_events.evict_position((msg_idx, part_idx));
+                }
                 if status == "error" {
                     let error = if parts.is_empty() {
                         Value::String("Tool call failed".into())
@@ -1302,6 +1325,7 @@ pub fn read(
     session: &Session,
     zh: bool,
     rollouts: &[PathBuf],
+    rollout_index: &OnceLock<children::RolloutIndex>,
     diagnostics: &mut crate::providers::contract::DiagnosticSink<'_>,
 ) -> crate::Result<SessionData> {
     let mut decoder = Decoder::default();
@@ -1360,7 +1384,7 @@ pub fn read(
         .map(Usage::totals)
         .unwrap_or_default();
     children::merge(
-        &children::resolve(&session.id, references, rollouts),
+        &children::resolve(&session.id, references, rollouts, rollout_index),
         &mut decoder.messages,
         &mut peer_flags,
         &mut totals,

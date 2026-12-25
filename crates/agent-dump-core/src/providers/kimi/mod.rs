@@ -1,7 +1,7 @@
 pub(super) mod transcript;
 pub(super) mod wire;
 
-use crate::compat::value::text;
+use crate::compat::value::{field, string, text};
 use crate::providers::contract::{Provider, RawExport, Window};
 use crate::providers::files::{
     self as file_sessions, SourceFiles, SourceRoots,
@@ -13,7 +13,7 @@ use crate::session::{
 };
 use md5::{Digest, Md5};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
@@ -86,8 +86,34 @@ pub(super) fn timestamp(value: &Value) -> Option<Timestamp> {
     epoch_seconds(milliseconds / 1000.0)
 }
 
-fn modified(path: &Path) -> Option<Timestamp> {
-    Timestamp::try_from(path.metadata().ok()?.modified().ok()?).ok()
+fn modified_meta(meta: &std::fs::Metadata) -> Option<Timestamp> {
+    Timestamp::try_from(meta.modified().ok()?).ok()
+}
+
+fn should_prune_session(
+    path: &Path,
+    metadata: &std::fs::Metadata,
+    since: Timestamp,
+) -> bool {
+    let Some(mut latest) = modified_meta(metadata) else {
+        return false;
+    };
+    let Some(dir) = path.parent() else {
+        return latest < since;
+    };
+    for name in ["context.jsonl", "wire.jsonl"] {
+        match dir.join(name).metadata() {
+            Ok(meta) => {
+                let Some(ts) = modified_meta(&meta) else {
+                    return false;
+                };
+                latest = latest.max(ts);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+    }
+    latest < since
 }
 
 pub(super) fn title(text: &str) -> Option<String> {
@@ -104,36 +130,158 @@ pub(super) fn user_title(text: &str) -> Option<String> {
         .and_then(normalize_title)
 }
 
-fn first_user_title(context: &Path, wire: &Path) -> Option<String> {
-    for (path, is_wire) in [(context, false), (wire, true)] {
-        let Ok(file) = crate::storage::source_io::open(path) else {
+fn first_user_title_in(path: &Path, is_wire: bool) -> Option<String> {
+    let file = crate::storage::source_io::open(path).ok()?;
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line).ok()? == 0 {
+            break;
+        }
+        let Ok(record) = crate::compat::json::from_slice(&line) else {
             continue;
         };
-        for line in std::io::BufReader::new(file).split(b'\n') {
-            let Ok(line) = line else {
-                break;
-            };
-            let Ok(record) = crate::compat::json::from_slice(&line) else {
+        let content = if is_wire {
+            let message = &record["message"];
+            if message["type"] != "TurnBegin" {
                 continue;
-            };
-            let content = if is_wire {
-                let message = &record["message"];
-                if message["type"] != "TurnBegin" {
-                    continue;
-                }
-                &message["payload"]["user_input"]
-            } else if record["role"] == "user" {
-                &record["content"]
-            } else {
-                continue;
-            };
-            if let Some(title) = user_title(&transcript::content_text(content))
-            {
-                return Some(title);
             }
+            &message["payload"]["user_input"]
+        } else if record["role"] == "user" {
+            &record["content"]
+        } else {
+            continue;
+        };
+        if let Some(title) = user_title(&transcript::content_text(content)) {
+            return Some(title);
         }
     }
     None
+}
+
+fn has_nonempty_tool_output(content: &Value) -> bool {
+    match content {
+        Value::Array(items) => items.iter().any(|item| {
+            if item["type"] == "text" {
+                !field(item, "text").trim().is_empty()
+            } else {
+                item.as_str().is_some_and(|s| !s.trim().is_empty())
+            }
+        }),
+        Value::Null => false,
+        _ => !string(content).trim().is_empty(),
+    }
+}
+
+/// Counts visible messages in `context.jsonl` (matching `transcript::read`)
+/// and optionally extracts the first user title in a single streaming pass.
+fn scan_context_meta(
+    context: &Path,
+    need_title: bool,
+) -> Option<(usize, Option<String>)> {
+    let file = crate::storage::source_io::open(context).ok()?;
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    let mut line = Vec::new();
+    let mut count = 0usize;
+    let mut found_title = None;
+    let mut pending: HashSet<String> = HashSet::new();
+    let mut ignored: HashSet<String> = HashSet::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line).ok()? == 0 {
+            break;
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let Ok(record) = crate::compat::json::from_slice(&line) else {
+            continue;
+        };
+        if !record.is_object() {
+            continue;
+        }
+        match text(&record["role"]) {
+            "user" => {
+                let body = transcript::content_text(&record["content"]);
+                if need_title && found_title.is_none() {
+                    found_title = user_title(&body);
+                }
+                if !body.trim().is_empty() {
+                    count += 1;
+                }
+            }
+            "assistant" => {
+                let mut has_part = false;
+                if let Some(content) = record["content"].as_array() {
+                    for item in content {
+                        let reasoning = item["type"] == "think";
+                        if !reasoning && item["type"] != "text" {
+                            continue;
+                        }
+                        let body = field(
+                            item,
+                            if reasoning { "think" } else { "text" },
+                        );
+                        if !body.trim().is_empty() {
+                            has_part = true;
+                            break;
+                        }
+                    }
+                } else if let Some(body) = record["content"].as_str()
+                    && !body.trim().is_empty()
+                {
+                    has_part = true;
+                }
+                if let Some(calls) = record["tool_calls"].as_array() {
+                    for call in calls {
+                        let function = &call["function"];
+                        let name = field(function, "name");
+                        let name = name.trim();
+                        let call_id = field(call, "id");
+                        let call_id = call_id.trim();
+                        if name.is_empty() || call_id.is_empty() {
+                            continue;
+                        }
+                        if name == "SetTodoList" {
+                            ignored.insert(call_id.to_owned());
+                            continue;
+                        }
+                        pending.insert(call_id.to_owned());
+                        has_part = true;
+                    }
+                }
+                if has_part {
+                    count += 1;
+                }
+            }
+            "tool" => {
+                let call_id = field(&record, "tool_call_id");
+                let call_id = call_id.trim();
+                if ignored.contains(call_id) {
+                    continue;
+                }
+                let matched = !call_id.is_empty() && pending.contains(call_id);
+                if !matched && has_nonempty_tool_output(&record["content"]) {
+                    count += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    Some((count, found_title))
+}
+
+struct ScannedSession {
+    id: String,
+    title: String,
+    created_at: Timestamp,
+    updated_at: Timestamp,
+    directory: PathBuf,
+    hash: String,
+    context_file: Option<PathBuf>,
+    wire_file: Option<PathBuf>,
+    message_count: Option<usize>,
 }
 
 fn subagent_wires(session: &Path) -> Vec<PathBuf> {
@@ -186,16 +334,13 @@ impl Kimi {
         })
     }
 
-    fn scan(path: &Path) -> crate::Result<Value> {
-        crate::compat::json::from_slice(&crate::storage::source_io::read(path)?)
-    }
-
-    fn parse(
-        &mut self,
+    fn scan(
         path: &Path,
-        metadata: &Value,
         cutoff: Option<Timestamp>,
-    ) -> crate::Result<Option<Session>> {
+    ) -> crate::Result<Option<ScannedSession>> {
+        let metadata = crate::compat::json::from_slice(
+            &crate::storage::source_io::read(path)?,
+        )?;
         if !metadata.is_object() {
             return Err("session metadata must be a JSON object".into());
         }
@@ -216,7 +361,9 @@ impl Kimi {
         }
         let context = directory.join("context.jsonl");
         let wire = directory.join("wire.jsonl");
-        if !context.exists() && !wire.exists() {
+        let context_meta = context.metadata().ok();
+        let wire_meta = wire.metadata().ok();
+        if context_meta.is_none() && wire_meta.is_none() {
             return Ok(None);
         }
         let id = match text(&metadata["session_id"]).trim() {
@@ -233,8 +380,8 @@ impl Kimi {
         }
         let updated_at = [
             metadata["wire_mtime"].as_f64().and_then(epoch_seconds),
-            modified(&context),
-            modified(&wire),
+            context_meta.as_ref().and_then(modified_meta),
+            wire_meta.as_ref().and_then(modified_meta),
         ]
         .into_iter()
         .flatten()
@@ -244,44 +391,70 @@ impl Kimi {
         } else {
             "title"
         };
-        let title = title(text(&metadata[explicit]))
-            .or_else(|| first_user_title(&context, &wire))
-            .unwrap_or_else(|| "Untitled Session".into());
+        let mut session_title = title(text(&metadata[explicit]));
+        let message_count = if let Some(meta) = &context_meta
+            && meta.len() <= crate::providers::jsonl::FULL_SCAN_LIMIT
+        {
+            let need_title = session_title.is_none();
+            if let Some((count, ctx_title)) =
+                scan_context_meta(&context, need_title)
+            {
+                if session_title.is_none() {
+                    session_title = ctx_title;
+                }
+                Some(count)
+            } else {
+                None
+            }
+        } else {
+            if session_title.is_none() && context_meta.is_some() {
+                session_title = first_user_title_in(&context, false);
+            }
+            None
+        };
+        if session_title.is_none() && wire_meta.is_some() {
+            session_title = first_user_title_in(&wire, true);
+        }
         let hash = directory
             .parent()
             .and_then(Path::file_name)
             .unwrap_or_default()
-            .to_string_lossy();
-        let settings = self.settings();
-        let cwd = settings.work_dirs.get(hash.as_ref()).cloned();
-        let model = settings.model.clone();
-        let message_count = if context.exists()
-            && context.metadata()?.len()
-                <= crate::providers::jsonl::FULL_SCAN_LIMIT
-        {
-            crate::providers::kimi::transcript::read(&context, &mut |_| Ok(()))
-                .ok()
-                .map(|messages| messages.len())
-        } else {
-            None
-        };
-        Ok(Some(Session {
+            .to_string_lossy()
+            .into_owned();
+        Ok(Some(ScannedSession {
             id,
-            title,
+            title: session_title.unwrap_or_else(|| "Untitled Session".into()),
             created_at,
             updated_at,
+            directory: directory.to_owned(),
+            hash,
+            context_file: context_meta.map(|_| context),
+            wire_file: wire_meta.map(|_| wire),
+            message_count,
+        }))
+    }
+
+    fn finish(&mut self, scanned: ScannedSession) -> Session {
+        let settings = self.settings();
+        let cwd = settings.work_dirs.get(&scanned.hash).cloned();
+        let model = settings.model.clone();
+        Session {
+            id: scanned.id,
+            title: scanned.title,
+            created_at: scanned.created_at,
+            updated_at: scanned.updated_at,
             subtargets: Vec::new(),
             source_metadata: serde_json::json!({
-                "context_file": context.exists().then_some(&context),
-                "wire_file": wire.exists().then_some(&wire),
+                "context_file": scanned.context_file,
+                "wire_file": scanned.wire_file,
             }),
-            source_path: directory.to_owned(),
+            source_path: scanned.directory,
             directory: cwd.unwrap_or_default(),
             version: Value::Null,
             model,
             project: None,
-            message_count,
-        }))
+            message_count: scanned.message_count,
+        }
     }
 }
 
@@ -292,13 +465,15 @@ impl Provider for Kimi {
         _diagnostics: &mut crate::providers::contract::DiagnosticSink<'_>,
     ) -> crate::Result<crate::providers::contract::Discovery> {
         self.settings = None;
-        file_sessions::discover(
+        let cutoff =
+            window.created_days().map(Timestamp::days_ago).transpose()?;
+        file_sessions::discover_with_prune(
             "kimi",
             self.files()?,
             window,
-            false,
-            Self::scan,
-            |path, metadata, cutoff| self.parse(path, &metadata, cutoff),
+            should_prune_session,
+            |path| Self::scan(path, cutoff),
+            |_, scanned, _| Ok(scanned.map(|s| self.finish(s))),
         )
     }
 
@@ -309,7 +484,8 @@ impl Provider for Kimi {
     ) -> crate::Result<crate::providers::contract::Lookup> {
         self.settings = None;
         let files = self.files()?;
-        file_sessions::find(
+        file_sessions::find_cached(
+            "kimi",
             self.roots.base.clone().as_deref(),
             files,
             id,
@@ -318,7 +494,8 @@ impl Provider for Kimi {
                     .and_then(Path::file_name)
                     .is_some_and(|name| name == id)
             },
-            |path| self.parse(path, &Self::scan(path)?, None),
+            |path| Self::scan(path, None),
+            |_, scanned| Ok(scanned.map(|s| self.finish(s))),
         )
     }
 
@@ -474,5 +651,97 @@ impl Provider for Kimi {
             .into());
         }
         Ok(RawExport::File(source))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::time::{Duration, SystemTime};
+
+    fn set_mtime_days_ago(path: &Path, days: u64) {
+        let old = SystemTime::now() - Duration::from_secs(days * 86_400);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+
+    #[test]
+    fn updated_window_prunes_stale_sessions_and_keeps_active_context_or_wire() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions/proj");
+
+        let write_sess = |id: &str, state_days: u64, ctx_days: u64| {
+            let sdir = sessions.join(id);
+            std::fs::create_dir_all(&sdir).unwrap();
+            let state = sdir.join("state.json");
+            std::fs::write(
+                &state,
+                json!({
+                    "session_id": id,
+                    "createdAt": 1_700_000_000_000_i64
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let ctx = sdir.join("context.jsonl");
+            std::fs::write(
+                &ctx,
+                format!(
+                    "{}\n{}\n",
+                    json!({"role": "user", "content": format!("Hello {id}")}),
+                    json!({
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "Hi"}],
+                        "tool_calls": [
+                            {"id": "t1", "function": {"name": "Shell", "arguments": "{}"}},
+                            {"id": "t2", "function": {"name": "SetTodoList", "arguments": "{}"}}
+                        ]
+                    }),
+                ),
+            )
+            .unwrap();
+            if state_days > 0 {
+                set_mtime_days_ago(&state, state_days);
+            }
+            if ctx_days > 0 {
+                set_mtime_days_ago(&ctx, ctx_days);
+            }
+            ctx
+        };
+
+        let _stale = write_sess("stale", 30, 30);
+        let active_ctx = write_sess("active", 30, 0);
+
+        // Verify scan_context_meta matches transcript::read message count.
+        let full =
+            crate::providers::kimi::transcript::read(&active_ctx, &mut |_| {
+                Ok(())
+            })
+            .unwrap();
+        let (count, found_title) =
+            scan_context_meta(&active_ctx, true).unwrap();
+        assert_eq!(count, full.len());
+        assert_eq!(found_title.as_deref(), Some("Hello active"));
+
+        let mut provider = Kimi {
+            roots: SourceRoots::fixed(
+                dir.path().to_owned(),
+                "sessions",
+                dir.path().join("fallback"),
+                "KIMI_SHARE_DIR/sessions",
+            ),
+            settings: None,
+        };
+        let recent = provider
+            .discover(Window::Updated(7), &mut |_| Ok(()))
+            .unwrap();
+        let ids: Vec<&str> =
+            recent.sessions.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["active"]);
     }
 }

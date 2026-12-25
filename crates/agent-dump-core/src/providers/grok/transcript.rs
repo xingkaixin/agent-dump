@@ -989,10 +989,18 @@ fn is_visible(value: &str) -> bool {
     }
 }
 
-/// Returns `true` if `value` contains a `<` that could form or split one of
-/// `providers::text::clean`'s stripped tags (or user-side T3 wrapper tags)
-/// across adjacent streamed chunks.
-fn has_clean_tag_risk(value: &str, is_user: bool) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TagMatch {
+    None,
+    Prefix,
+    Full,
+}
+
+const fn is_ascii_word(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn classify_open_tag(after_lt: &[u8], is_user: bool) -> TagMatch {
     const TAGS: &[&[u8]] = &[
         b"command-message",
         b"command-name",
@@ -1003,29 +1011,129 @@ fn has_clean_tag_risk(value: &str, is_user: bool) -> bool {
     ];
     const USER_TAGS: &[&[u8]] =
         &[b"t3_code_instructions", b"runtime_info", b"user_request"];
-    let bytes = value.as_bytes();
-    for (idx, &byte) in bytes.iter().enumerate() {
-        if byte != b'<' {
-            continue;
-        }
-        let mut rest = &bytes[idx + 1..];
-        if rest.first() == Some(&b'/') {
-            rest = &rest[1..];
-        }
-        if rest.is_empty() {
-            return true;
-        }
-        for &tag in TAGS
-            .iter()
-            .chain(if is_user { USER_TAGS } else { &[] }.iter())
-        {
-            let prefix_len = rest.len().min(tag.len());
-            if rest[..prefix_len].eq_ignore_ascii_case(&tag[..prefix_len]) {
-                return true;
+    let rest = after_lt.strip_prefix(b"/").unwrap_or(after_lt);
+    if rest.is_empty() {
+        return TagMatch::Prefix;
+    }
+    let mut prefix = false;
+    for &tag in TAGS
+        .iter()
+        .chain(if is_user { USER_TAGS } else { &[] }.iter())
+    {
+        if rest.len() > tag.len() {
+            if rest[..tag.len()].eq_ignore_ascii_case(tag)
+                && !is_ascii_word(rest[tag.len()])
+            {
+                return TagMatch::Full;
             }
+        } else if rest.eq_ignore_ascii_case(&tag[..rest.len()]) {
+            prefix = true;
         }
     }
-    false
+    if prefix {
+        TagMatch::Prefix
+    } else {
+        TagMatch::None
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ActiveStream {
+    #[default]
+    None,
+    UserText,
+    AgentText,
+    AgentThought,
+}
+
+#[derive(Default)]
+struct TagOverlap {
+    stream: ActiveStream,
+    user_prompt: Option<i64>,
+    assistant_prompt: Option<String>,
+    tail: String,
+}
+
+impl TagOverlap {
+    fn reset(&mut self) {
+        self.stream = ActiveStream::None;
+        self.user_prompt = None;
+        self.assistant_prompt = None;
+        self.tail.clear();
+    }
+
+    fn select_user(&mut self, prompt_index: Option<i64>) {
+        let same = self.stream == ActiveStream::UserText
+            && (prompt_index.is_none()
+                || self.user_prompt.is_none()
+                || prompt_index == self.user_prompt);
+        if !same {
+            self.tail.clear();
+        }
+        self.stream = ActiveStream::UserText;
+        self.user_prompt = prompt_index;
+        self.assistant_prompt = None;
+    }
+
+    fn select_assistant(
+        &mut self,
+        stream: ActiveStream,
+        prompt_id: Option<&str>,
+    ) {
+        let same = self.stream == stream
+            && !(prompt_id.is_some()
+                && self.assistant_prompt.is_some()
+                && prompt_id != self.assistant_prompt.as_deref());
+        if !same {
+            self.tail.clear();
+        }
+        self.stream = stream;
+        self.user_prompt = None;
+        if let Some(pid) = prompt_id {
+            self.assistant_prompt = Some(pid.to_owned());
+        } else if !same {
+            self.assistant_prompt = None;
+        }
+    }
+
+    /// Checks whether `body` (together with any trailing `<...` prefix carried
+    /// from the immediately preceding chunk in the same text part) forms one of
+    /// `providers::text::clean`'s stripped tags (or user-side T3 wrapper tags).
+    fn check(&mut self, body: &str, is_user: bool) -> bool {
+        let bytes = body.as_bytes();
+        if !self.tail.is_empty() {
+            let tail_bytes = self.tail.as_bytes();
+            let take = bytes.len().min(24);
+            let mut combined = [0u8; 64];
+            let tail_len = tail_bytes.len().min(32);
+            combined[..tail_len].copy_from_slice(&tail_bytes[..tail_len]);
+            combined[tail_len..tail_len + take].copy_from_slice(&bytes[..take]);
+            let total = tail_len + take;
+            match classify_open_tag(&combined[1..total], is_user) {
+                TagMatch::Full => return true,
+                TagMatch::Prefix => {
+                    self.tail.push_str(body);
+                    return false;
+                }
+                TagMatch::None => self.tail.clear(),
+            }
+        }
+        for (idx, &byte) in bytes.iter().enumerate() {
+            if byte != b'<' {
+                continue;
+            }
+            match classify_open_tag(&bytes[idx + 1..], is_user) {
+                TagMatch::Full => return true,
+                TagMatch::Prefix => {
+                    self.tail.clear();
+                    self.tail.push_str(&body[idx..]);
+                    return false;
+                }
+                TagMatch::None => {}
+            }
+        }
+        false
+    }
 }
 
 struct NonEmptyStrBoolSeed;
@@ -1754,6 +1862,7 @@ fn push_scan_event(
     kind: &str,
     need_prompt: bool,
     prompt_at: &mut Option<usize>,
+    overlap: &mut TagOverlap,
     events: &mut Vec<ScanEvent>,
 ) -> bool {
     if record.xai {
@@ -1793,45 +1902,55 @@ fn push_scan_event(
                 .prompt_index
                 .filter(|n| n.unsigned_abs() <= SAFE.unsigned_abs());
             if update.content.is_image() {
+                overlap.reset();
                 events.push(ScanEvent::User {
                     prompt_index,
                     prompt_text: None,
                 });
             } else {
                 let body = update.content.block_text();
-                if has_clean_tag_risk(body, true) {
+                if body.trim().is_empty() {
+                    return true;
+                }
+                overlap.select_user(prompt_index);
+                if overlap.check(body, true) {
                     return false;
                 }
-                if is_visible(body) {
-                    let prompt_text = if need_prompt && prompt_at.is_none() {
-                        let found = title(body);
-                        if found.is_some() {
-                            *prompt_at = Some(events.len());
-                        }
-                        found
-                    } else {
-                        None
-                    };
-                    events.push(ScanEvent::User {
-                        prompt_index,
-                        prompt_text,
-                    });
-                }
+                let prompt_text = if need_prompt && prompt_at.is_none() {
+                    let found = title(body);
+                    if found.is_some() {
+                        *prompt_at = Some(events.len());
+                    }
+                    found
+                } else {
+                    None
+                };
+                events.push(ScanEvent::User {
+                    prompt_index,
+                    prompt_text,
+                });
             }
         }
         "agent_message_chunk" | "agent_thought_chunk" => {
             let body = update.content.block_text();
-            if has_clean_tag_risk(body, false) {
+            if body.trim().is_empty() {
+                return true;
+            }
+            let prompt_id = trimmed_nonempty(record.prompt_id.as_deref());
+            let stream = if kind == "agent_message_chunk" {
+                ActiveStream::AgentText
+            } else {
+                ActiveStream::AgentThought
+            };
+            overlap.select_assistant(stream, prompt_id.as_deref());
+            if overlap.check(body, false) {
                 return false;
             }
-            if is_visible(body) {
-                events.push(ScanEvent::Assistant {
-                    prompt_id: trimmed_nonempty(record.prompt_id.as_deref()),
-                });
-            }
+            events.push(ScanEvent::Assistant { prompt_id });
         }
         "plan" => {
             if update.has_plan_entries {
+                overlap.reset();
                 events.push(ScanEvent::Assistant {
                     prompt_id: trimmed_nonempty(record.prompt_id.as_deref()),
                 });
@@ -1839,6 +1958,7 @@ fn push_scan_event(
         }
         "tool_call" => {
             if trimmed_nonempty(update.tool_call_id.as_deref()).is_some() {
+                overlap.reset();
                 events.push(ScanEvent::Assistant {
                     prompt_id: trimmed_nonempty(record.prompt_id.as_deref()),
                 });
@@ -1939,6 +2059,7 @@ pub fn scan(
     let mut in_run = false;
     let mut current = None;
     let mut prompt_at: Option<usize> = None;
+    let mut overlap = TagOverlap::default();
 
     loop {
         line.clear();
@@ -1981,6 +2102,7 @@ pub fn scan(
             if prompt_at.is_some_and(|idx| idx >= new_len) {
                 prompt_at = None;
             }
+            overlap.reset();
             in_run = false;
             current = None;
             continue;
@@ -2012,6 +2134,7 @@ pub fn scan(
             kind,
             need_prompt,
             &mut prompt_at,
+            &mut overlap,
             &mut events,
         ) {
             return Ok(None);
@@ -2150,5 +2273,91 @@ mod tests {
             "rawInput": {"command": "npm test"}
         });
         assert_eq!(tool_name(&update), "Run: npm test");
+    }
+
+    #[test]
+    fn scan_streams_across_angle_bracket_chunks_and_bails_only_on_real_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_chunk = |kind: &str, text: &str, t: i64| {
+            json!({
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": kind,
+                        "content": {"type": "text", "text": text}
+                    },
+                    "_meta": {"agentTimestampMs": t, "promptId": "p1"}
+                }
+            })
+        };
+
+        // Benign chunks ending in `<`, `<s`, `<c` followed by non-stripped tags stay on streaming path.
+        let benign = dir.path().join("benign.jsonl");
+        let benign_lines = [
+            make_chunk("user_message_chunk", "Check Vec<", 1),
+            make_chunk("user_message_chunk", "String> and <", 2),
+            make_chunk("user_message_chunk", "div>", 3),
+            make_chunk("agent_message_chunk", "Use <", 4),
+            make_chunk("agent_message_chunk", "span> and <s", 5),
+            make_chunk("agent_message_chunk", "cript> and <c", 6),
+            make_chunk("agent_message_chunk", "ode>ok</code>", 7),
+        ];
+        std::fs::write(
+            &benign,
+            benign_lines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+        let meta = scan(&benign, "s1", None, true)
+            .unwrap()
+            .expect("benign angle brackets must stay on streaming fast path");
+        let full = read(&benign, "s1", 0, None, &mut |_| Ok(())).unwrap();
+        assert_eq!(meta.message_count, full.messages.len());
+
+        // Split stripped tag across chunk boundary must bail out (return None) for exact fallback.
+        let split_tag = dir.path().join("split-tag.jsonl");
+        let split_lines = [
+            make_chunk("user_message_chunk", "Hi", 1),
+            make_chunk("agent_message_chunk", "before <sys", 2),
+            make_chunk(
+                "agent_message_chunk",
+                "tem-reminder>secret</system-reminder>",
+                3,
+            ),
+        ];
+        std::fs::write(
+            &split_tag,
+            split_lines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+        assert!(scan(&split_tag, "s2", None, false).unwrap().is_none());
+
+        // Split user T3 wrapper tag across chunk boundary must also bail out.
+        let split_user = dir.path().join("split-user.jsonl");
+        let split_user_lines = [
+            make_chunk("user_message_chunk", "<t3_code_", 1),
+            make_chunk(
+                "user_message_chunk",
+                "instructions>m</t3_code_instructions>real",
+                2,
+            ),
+        ];
+        std::fs::write(
+            &split_user,
+            split_user_lines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+        assert!(scan(&split_user, "s3", None, true).unwrap().is_none());
     }
 }
