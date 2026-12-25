@@ -84,11 +84,11 @@ a {
   --ease-out: cubic-bezier(0, 0, 0.2, 1);
   --ease-settle: cubic-bezier(0.22, 0.8, 0.36, 1);
   --sans:
-    "Montserrat Variable", -apple-system, "PingFang SC", "Hiragino Sans",
-    "Noto Sans SC", "Noto Sans JP", "Microsoft YaHei", sans-serif;
+    "Montserrat Variable", "Montserrat Fallback", -apple-system, "PingFang SC",
+    "Hiragino Sans", "Noto Sans SC", "Noto Sans JP", "Microsoft YaHei", sans-serif;
   --mono:
-    "IBM Plex Mono", "SF Mono", Menlo, Consolas, "PingFang SC",
-    "Hiragino Sans", "Noto Sans JP", monospace;
+    "IBM Plex Mono", "IBM Plex Mono Fallback", "SF Mono", Menlo, Consolas,
+    "PingFang SC", "Hiragino Sans", "Noto Sans JP", monospace;
   --sb-thumb: rgb(23 26 25 / 0.22);
   --sb-thumb-overlay: rgb(23 26 25 / 0.16);
   --sb-thumb-hover: rgb(23 26 25 / 0.38);

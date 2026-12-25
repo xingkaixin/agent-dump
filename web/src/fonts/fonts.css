@@ -88,3 +88,39 @@
   src: url("./mono-600-ext.woff2") format("woff2");
   unicode-range: U+A0-B6,U+B8-17F;
 }
+
+@font-face {
+  font-family: "Montserrat Fallback";
+  font-style: normal;
+  font-weight: 100 500;
+  src: local("Arial");
+  size-adjust: 112.5%;
+  ascent-override: 86.04%;
+  descent-override: 22.31%;
+  line-gap-override: 0%;
+  unicode-range: U+20-7E,U+A0-17F,U+2013-2014,U+2018-2019,U+201C-201D,U+2026,U+203A;
+}
+
+@font-face {
+  font-family: "Montserrat Fallback";
+  font-style: normal;
+  font-weight: 600 900;
+  src: local("Arial Bold");
+  size-adjust: 111%;
+  ascent-override: 87.21%;
+  descent-override: 22.61%;
+  line-gap-override: 0%;
+  unicode-range: U+20-7E,U+A0-17F,U+2013-2014,U+2018-2019,U+201C-201D,U+2026,U+203A;
+}
+
+@font-face {
+  font-family: "IBM Plex Mono Fallback";
+  font-style: normal;
+  font-weight: 100 900;
+  src: local("Menlo"), local("Consolas"), local("Courier New");
+  size-adjust: 99.66%;
+  ascent-override: 102.85%;
+  descent-override: 27.59%;
+  line-gap-override: 0%;
+  unicode-range: U+20-7E,U+A0-17F,U+2013-2014,U+2018-2019,U+201C-201D,U+2026,U+203A,U+2191,U+2193;
+}
