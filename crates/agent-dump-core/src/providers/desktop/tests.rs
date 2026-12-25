@@ -70,6 +70,7 @@ fn fixture(kind: Kind) -> (tempfile::TempDir, Desktop, Session, &'static str) {
             move || Ok(vec![("Synthetic source", database.clone())])
         }),
         database,
+        readers: crate::providers::sqlite::connection::Readers::default(),
     };
     let session = provider.find(id, &mut |_| Ok(())).unwrap().session.unwrap();
     (directory, provider, session, table)
@@ -574,6 +575,7 @@ fn cherry_provider(database: PathBuf) -> Desktop {
             move || Ok(vec![("Synthetic source", database.clone())])
         }),
         database,
+        readers: crate::providers::sqlite::connection::Readers::default(),
     }
 }
 
@@ -951,4 +953,321 @@ fn cherry_lightweight_discovery_matches_full_decode_parity() {
         .collect();
     assert_eq!(actual_failures, expected_failures);
     assert_eq!(actual_failures.len(), 5);
+}
+
+#[test]
+fn desktop_bulk_usage_matches_full_read_across_cherry_deepchat_and_minimax() {
+    use crate::session::usage::SessionUsage;
+
+    let now_ms = Timestamp::now().as_millisecond();
+
+    // 1. Cherry: multi-model agent session (with USD cost + reasoning + cache)
+    //    + topic session (with non-USD currency ignored).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cherry-usage.sqlite");
+        let conn = Connection::open(&db).unwrap();
+        create_cherry_schema(&conn, true);
+        let snap_a =
+            r#"{"model":{"id":"claude-sonnet-4","provider":"anthropic"}}"#;
+        let snap_b = r#"{"model":{"id":"gpt-5","provider":"openai"}}"#;
+        conn.execute_batch(&format!(
+            "INSERT INTO agent_workspace VALUES ('w', '/repo');
+            INSERT INTO agent_session VALUES ('multi', 'Multi Agent', 'w', {now_ms}, {now_ms}, NULL, {now_ms});
+            INSERT INTO agent_session_message VALUES
+              ('m1', 'multi', 'user', '{{\"parts\":[{{\"type\":\"text\",\"text\":\"Hello\"}}]}}', 'success', NULL, NULL, '{{}}', 1, 1, NULL),
+              ('m2', 'multi', 'assistant', '{{\"parts\":[{{\"type\":\"text\",\"text\":\"A1\"}}]}}', 'success', NULL, '{snap_a}', '{{\"inputTokens\":100,\"outputTokens\":40,\"inputTokenDetails\":{{\"cacheReadTokens\":30,\"cacheWriteTokens\":10}},\"outputTokenDetails\":{{\"reasoningTokens\":15}},\"costs\":[{{\"currency\":\"USD\",\"amount\":0.02}}]}}', 2, 2, NULL),
+              ('m3', 'multi', 'assistant', '{{\"parts\":[{{\"type\":\"text\",\"text\":\"A2\"}}]}}', 'success', NULL, '{snap_b}', '{{\"inputTokens\":50,\"outputTokens\":20,\"costs\":[{{\"currency\":\"USD\",\"amount\":0.01}}]}}', 3, 3, NULL);
+            INSERT INTO topic VALUES ('t1', 'Topic 1', 't1-a', {now_ms}, {now_ms}, NULL, {now_ms});
+            INSERT INTO message VALUES
+              ('t1-r', 't1', NULL, 'root', '{{\"parts\":[]}}', 'success', NULL, NULL, '{{}}', 1, 1, NULL),
+              ('t1-u', 't1', 't1-r', 'user', '{{\"parts\":[{{\"type\":\"text\",\"text\":\"Q\"}}]}}', 'success', NULL, NULL, '{{}}', 2, 2, NULL),
+              ('t1-a', 't1', 't1-u', 'assistant', '{{\"parts\":[{{\"type\":\"text\",\"text\":\"A\"}}]}}', 'success', 'openai::gpt-4.1', NULL, '{{\"inputTokens\":75,\"outputTokens\":25,\"costs\":[{{\"currency\":\"CNY\",\"amount\":1.5}}]}}', 3, 3, NULL);"
+        ))
+        .unwrap();
+        drop(conn);
+
+        let mut provider = cherry_provider(db);
+        let sessions = provider
+            .discover(Window::All, &mut |_| Ok(()))
+            .unwrap()
+            .sessions;
+        assert_eq!(sessions.len(), 2);
+        let refs: Vec<&Session> = sessions.iter().collect();
+        let bulk = provider
+            .read_usages_bulk(&refs, false, &mut |_| Ok(()))
+            .unwrap();
+        for (session, bulk_res) in sessions.iter().zip(bulk) {
+            let full = provider.read(session, false, &mut |_| Ok(())).unwrap();
+            let expected =
+                SessionUsage::from_session_data(&full, &session.model);
+            assert_eq!(bulk_res.unwrap(), expected, "cherry {}", session.id);
+        }
+    }
+
+    // 2. DeepChat: multi-model + usage_stats override + null message_id + metadata fallback.
+    {
+        let (_dir, mut provider, _, _) = fixture(Kind::DeepChat);
+        Connection::open(&provider.database)
+            .unwrap()
+            .execute_batch(
+                r#"CREATE TABLE deepchat_usage_stats (usage_id TEXT, session_id TEXT,
+                  message_id TEXT, model_id TEXT, provider_id TEXT,
+                  input_tokens INTEGER, output_tokens INTEGER, total_tokens INTEGER,
+                  cached_input_tokens INTEGER, cache_write_input_tokens INTEGER,
+                  created_at INTEGER);
+                INSERT INTO new_sessions VALUES ('dc-multi', 'DC Multi', 100, 100, '/p', NULL, NULL, NULL, 0);
+                INSERT INTO deepchat_sessions VALUES ('dc-multi', 'fallback-m', 'openai');
+                INSERT INTO deepchat_messages VALUES
+                  ('u1', 'dc-multi', 1, 'user', '"Prompt"', 'sent', '{}', 100, 100),
+                  ('a1', 'dc-multi', 2, 'assistant', '"Ans1"', 'sent', '{"model":"m-meta","inputTokens":9,"outputTokens":9}', 101, 101),
+                  ('a2', 'dc-multi', 3, 'assistant', '"Ans2"', 'sent', '{"model":"m-two","inputTokens":40,"outputTokens":10,"cachedInputTokens":5}', 102, 102);
+                INSERT INTO deepchat_usage_stats VALUES
+                  ('u-1', 'dc-multi', 'a1', 'm-one', 'openai', 100, 20, 120, 30, 10, 101),
+                  ('u-2', 'dc-multi', NULL, NULL, NULL, 7, 3, NULL, 0, 0, 102);"#,
+            )
+            .unwrap();
+        let sessions = provider
+            .discover(Window::All, &mut |_| Ok(()))
+            .unwrap()
+            .sessions;
+        let refs: Vec<&Session> = sessions.iter().collect();
+        let bulk = provider
+            .read_usages_bulk(&refs, false, &mut |_| Ok(()))
+            .unwrap();
+        for (session, bulk_res) in sessions.iter().zip(bulk) {
+            let full = provider.read(session, false, &mut |_| Ok(())).unwrap();
+            let expected =
+                SessionUsage::from_session_data(&full, &session.model);
+            assert_eq!(bulk_res.unwrap(), expected, "deepchat {}", session.id);
+        }
+    }
+
+    // 3. MiniMax: multi-model turns + ambiguous turn + unpriced + costed.
+    {
+        let (_dir, mut provider, _, _) = fixture(Kind::MiniMax);
+        Connection::open(&provider.database)
+            .unwrap()
+            .execute_batch(
+                r#"CREATE TABLE local_runtime_token_usage (id INTEGER,
+                  session_id TEXT, turn_id TEXT, model TEXT, ts INTEGER,
+                  input_tokens INTEGER, output_tokens INTEGER,
+                  reasoning_tokens INTEGER, cache_read_tokens INTEGER,
+                  cache_write_tokens INTEGER, cost_usd REAL);
+                INSERT INTO local_runtime_sessions VALUES
+                  ('mm-multi', 3, 'pi-agent', 'visible', 'conversation', 0, 'MM Multi', '/p', NULL, 100, 100, '{"effectiveModel":"mm-default"}');
+                INSERT INTO local_runtime_message_rows VALUES
+                  (10, 'mm-multi', 'u1', 'user', 't1', 'agent', 100, '{"msg_id":"u1","role":"user","msg_content":"Hi"}'),
+                  (11, 'mm-multi', 'a1', 'assistant', 't1', 'agent', 101, '{"msg_id":"a1","role":"assistant","msg_content":"R1"}'),
+                  (12, 'mm-multi', 'a2', 'assistant', 't2', 'agent', 102, '{"msg_id":"a2","role":"assistant","msg_content":"R2"}'),
+                  (13, 'mm-multi', 'a3', 'assistant', 't3', 'agent', 103, '{"msg_id":"a3","role":"assistant","msg_content":"R3"}');
+                INSERT INTO local_runtime_token_usage VALUES
+                  (1, 'mm-multi', 't1', 'model-a', 101, 100, 20, 5, 30, 10, 0.02),
+                  (2, 'mm-multi', 't2', 'model-b', 102, 200, 40, 0, 0, 0, 0.04),
+                  (3, 'mm-multi', 't3', 'model-x', 103, 10, 5, 0, 0, 0, 0.001),
+                  (4, 'mm-multi', 't3', 'model-y', 104, 10, 5, 0, 0, 0, 0.001);"#,
+            )
+            .unwrap();
+        let sessions = provider
+            .discover(Window::All, &mut |_| Ok(()))
+            .unwrap()
+            .sessions;
+        let refs: Vec<&Session> = sessions.iter().collect();
+        let bulk = provider
+            .read_usages_bulk(&refs, false, &mut |_| Ok(()))
+            .unwrap();
+        for (session, bulk_res) in sessions.iter().zip(bulk) {
+            let full = provider.read(session, false, &mut |_| Ok(())).unwrap();
+            let expected =
+                SessionUsage::from_session_data(&full, &session.model);
+            assert_eq!(bulk_res.unwrap(), expected, "minimax {}", session.id);
+        }
+    }
+}
+
+#[test]
+fn deepchat_and_minimax_updated_window_includes_recent_message_or_usage_activity()
+ {
+    let now_ms = Timestamp::now().as_millisecond();
+    let day_ms = 86_400_000_i64;
+    let old = now_ms - 30 * day_ms;
+    let recent = now_ms - 2 * day_ms;
+
+    // DeepChat: old session header with recent block / usage / message.
+    {
+        let (_dir, mut provider, _, _) = fixture(Kind::DeepChat);
+        Connection::open(&provider.database)
+            .unwrap()
+            .execute_batch(&format!(
+                "DELETE FROM new_sessions;
+                DELETE FROM deepchat_messages;
+                CREATE TABLE deepchat_assistant_blocks (message_id TEXT,
+                  block_index INTEGER, block_type TEXT, status TEXT,
+                  text_content TEXT, tool_call_id TEXT, tool_name TEXT,
+                  tool_params TEXT, tool_response TEXT, action_type TEXT,
+                  image_mime_type TEXT, extra_json TEXT, updated_at INTEGER);
+                CREATE TABLE deepchat_usage_stats (usage_id TEXT, session_id TEXT,
+                  message_id TEXT, model_id TEXT, provider_id TEXT,
+                  input_tokens INTEGER, output_tokens INTEGER, total_tokens INTEGER,
+                  cached_input_tokens INTEGER, cache_write_input_tokens INTEGER,
+                  created_at INTEGER);
+                INSERT INTO new_sessions VALUES
+                  ('s-old', 'Old', {old}, {old}, '/p', NULL, NULL, NULL, 0),
+                  ('s-blk', 'Recent Block', {old}, {old}, '/p', NULL, NULL, NULL, 0),
+                  ('s-use', 'Recent Usage', {old}, {old}, '/p', NULL, NULL, NULL, 0);
+                INSERT INTO deepchat_messages VALUES
+                  ('m-old', 's-old', 1, 'user', '\"a\"', 'sent', '{{}}', {old}, {old}),
+                  ('m-blk', 's-blk', 1, 'assistant', '[]', 'sent', '{{}}', {old}, {old}),
+                  ('m-use', 's-use', 1, 'assistant', '\"b\"', 'sent', '{{}}', {old}, {old});
+                INSERT INTO deepchat_assistant_blocks (message_id, block_index, block_type, status, text_content, updated_at)
+                  VALUES ('m-blk', 0, 'content', 'success', 'hi', {recent});
+                INSERT INTO deepchat_usage_stats VALUES
+                  ('u1', 's-use', 'm-use', 'gpt-5', 'openai', 10, 5, 15, 0, 0, {recent});"
+            ))
+            .unwrap();
+        let updated = provider
+            .discover(Window::Updated(7), &mut |_| Ok(()))
+            .unwrap()
+            .sessions;
+        let ids: Vec<&str> = updated.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["s-blk", "s-use"]);
+    }
+
+    // MiniMax: old session header with recent message or recent usage ts.
+    {
+        let (_dir, mut provider, _, _) = fixture(Kind::MiniMax);
+        Connection::open(&provider.database)
+            .unwrap()
+            .execute_batch(&format!(
+                "DELETE FROM local_runtime_sessions;
+                DELETE FROM local_runtime_message_rows;
+                CREATE TABLE local_runtime_token_usage (id INTEGER,
+                  session_id TEXT, turn_id TEXT, model TEXT, ts INTEGER,
+                  input_tokens INTEGER, output_tokens INTEGER,
+                  reasoning_tokens INTEGER, cache_read_tokens INTEGER,
+                  cache_write_tokens INTEGER, cost_usd REAL);
+                INSERT INTO local_runtime_sessions VALUES
+                  ('m-old', 3, 'pi-agent', 'visible', 'conversation', 0, 'Old', '/p', NULL, {old}, {old}, '{{}}'),
+                  ('m-msg', 3, 'pi-agent', 'visible', 'conversation', 0, 'Msg', '/p', NULL, {old}, {old}, '{{}}'),
+                  ('m-use', 3, 'pi-agent', 'visible', 'conversation', 0, 'Use', '/p', NULL, {old}, {old}, '{{}}');
+                INSERT INTO local_runtime_message_rows VALUES
+                  (1, 'm-old', 'o1', 'user', 't', 'agent', {old}, '{{\"msg_id\":\"o1\",\"role\":\"user\",\"msg_content\":\"a\"}}'),
+                  (2, 'm-msg', 'g1', 'user', 't', 'agent', {recent}, '{{\"msg_id\":\"g1\",\"role\":\"user\",\"msg_content\":\"b\"}}'),
+                  (3, 'm-use', 'u1', 'user', 't', 'agent', {old}, '{{\"msg_id\":\"u1\",\"role\":\"user\",\"msg_content\":\"c\"}}');
+                INSERT INTO local_runtime_token_usage VALUES
+                  (1, 'm-use', 't', 'm', {recent}, 10, 5, 0, 0, 0, 0.01);"
+            ))
+            .unwrap();
+        let updated = provider
+            .discover(Window::Updated(7), &mut |_| Ok(()))
+            .unwrap()
+            .sessions;
+        let ids: Vec<&str> = updated.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["m-msg", "m-use"]);
+    }
+}
+
+#[test]
+fn desktop_per_session_fingerprints_invalidate_only_edited_session_in_both_caches()
+ {
+    use crate::query::index::SearchIndex;
+    use crate::session::cache::StatCache;
+    use crate::session::usage::SessionUsage;
+    use crate::session::usage_cache::{
+        UsageCache, UsageCacheEntry, fingerprint,
+    };
+
+    let now_ms = Timestamp::now().as_millisecond();
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("cherry-fp.sqlite");
+    let conn = Connection::open(&db).unwrap();
+    create_cherry_schema(&conn, true);
+    conn.execute_batch(&format!(
+        "INSERT INTO agent_session VALUES
+          ('s1', 'One', NULL, {now_ms}, {now_ms}, NULL, {now_ms}),
+          ('s2', 'Two', NULL, {now_ms}, {now_ms}, NULL, {now_ms});
+        INSERT INTO agent_session_message VALUES
+          ('s1-u', 's1', 'user', '{{\"parts\":[{{\"type\":\"text\",\"text\":\"alpha\"}}]}}', 'success', NULL, NULL, '{{}}', 1, 1, NULL),
+          ('s1-a', 's1', 'assistant', '{{\"parts\":[{{\"type\":\"text\",\"text\":\"reply\"}}]}}', 'success', 'openai::gpt-5', NULL, '{{\"inputTokens\":10,\"outputTokens\":5,\"costs\":[{{\"currency\":\"USD\",\"amount\":0.01}}]}}', 2, 2, NULL),
+          ('s2-u', 's2', 'user', '{{\"parts\":[{{\"type\":\"text\",\"text\":\"beta\"}}]}}', 'success', NULL, NULL, '{{}}', 1, 1, NULL),
+          ('s2-a', 's2', 'assistant', '{{\"parts\":[{{\"type\":\"text\",\"text\":\"untouched\"}}]}}', 'success', 'openai::gpt-5', NULL, '{{\"inputTokens\":20,\"outputTokens\":8,\"costs\":[{{\"currency\":\"USD\",\"amount\":0.02}}]}}', 2, 2, NULL);"
+    ))
+    .unwrap();
+
+    let mut provider = cherry_provider(db);
+    let initial = provider
+        .discover(Window::All, &mut |_| Ok(()))
+        .unwrap()
+        .sessions;
+    assert_eq!(initial.len(), 2);
+
+    let info = crate::providers::contract::ProviderInfo {
+        name: "cherrystudio",
+        display_name: "Cherry Studio",
+        scheme: "cherry",
+        identifier_label: "Session ID",
+        uri_prefixes: &["cherry://"],
+    };
+    let mut index = SearchIndex::at(&dir.path().join("search.db")).unwrap();
+    let mut usage_cache = UsageCache::at(&dir.path().join("usage.db")).unwrap();
+    let mut warnings = Vec::new();
+    assert_eq!(
+        index
+            .update(&info, &provider, &initial, false, &mut warnings)
+            .unwrap()
+            .0,
+        2
+    );
+
+    let mut stat_cache = StatCache::new();
+    let mut entries = Vec::new();
+    let mut before_fp = std::collections::HashMap::new();
+    for s in &initial {
+        let fp = fingerprint(&provider, s, &mut stat_cache);
+        let data = provider.read(s, false, &mut |_| Ok(())).unwrap();
+        entries.push(UsageCacheEntry {
+            provider: "cherrystudio".into(),
+            session_id: s.id.clone(),
+            fingerprint: fp.clone(),
+            usage: SessionUsage::from_session_data(&data, &s.model),
+        });
+        before_fp.insert(s.id.clone(), fp);
+    }
+    usage_cache.put_batch(&entries);
+
+    // Edit ONLY s1's cost & message body; s2 stays untouched.
+    conn.execute(
+        "UPDATE agent_session_message \
+         SET data = '{\"parts\":[{\"type\":\"text\",\"text\":\"reply edited\"}]}', \
+             stats = '{\"inputTokens\":10,\"outputTokens\":5,\"costs\":[{\"currency\":\"USD\",\"amount\":0.99}]}' \
+         WHERE id = 's1-a'",
+        [],
+    )
+    .unwrap();
+
+    let after = provider
+        .discover(Window::All, &mut |_| Ok(()))
+        .unwrap()
+        .sessions;
+    let mut stat_cache2 = StatCache::new();
+    for s in &after {
+        let fp = fingerprint(&provider, s, &mut stat_cache2);
+        let hit = usage_cache
+            .with_reader(|r| r.get("cherrystudio", &s.id, &fp))
+            .flatten();
+        if s.id == "session-s1" {
+            assert_ne!(before_fp[&s.id], fp);
+            assert!(hit.is_none());
+        } else {
+            assert_eq!(before_fp[&s.id], fp);
+            assert!(hit.is_some());
+        }
+    }
+    assert_eq!(
+        index
+            .update(&info, &provider, &after, false, &mut warnings)
+            .unwrap()
+            .0,
+        1
+    );
 }
