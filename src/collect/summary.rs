@@ -185,7 +185,7 @@ pub fn request(
             "parse_attempt": parse_attempt + 1,
             "parse_attempt_limit": 2,
             "transport_attempt": transport_attempt + 1,
-            "transport_attempt_limit": 2
+            "transport_attempt_limit": crate::collect::llm::TRANSPORT_ATTEMPT_LIMIT
         });
         fields["prompt_chars"] = current.chars().count().into();
         logger.log("llm_request", fields.clone());
@@ -193,7 +193,12 @@ pub fn request(
         let response = match client.request(&current, Some(mode)) {
             Ok(response) => response,
             Err(error) => {
-                let retry = error.retryable && transport_attempt < 1;
+                let retry = error.retryable
+                    && transport_attempt + 1
+                        < crate::collect::llm::TRANSPORT_ATTEMPT_LIMIT;
+                let delay = retry.then(|| {
+                    client.retry_delay(transport_attempt, error.retry_after)
+                });
                 fields["error"] = error.to_string().into();
                 fields["retryable"] = error.retryable.into();
                 fields["will_retry"] = retry.into();
@@ -203,7 +208,10 @@ pub fn request(
                     Value::Null
                 };
                 logger.log("llm_request_error", fields);
-                if retry {
+                if let Some(delay) = delay {
+                    if !delay.is_zero() {
+                        std::thread::sleep(delay);
+                    }
                     transport_attempt += 1;
                     continue;
                 }
@@ -262,5 +270,107 @@ pub fn request(
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_dump_core::config::{AiConfig, LoggingConfig};
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    #[test]
+    fn request_recovers_from_429_retry_after_and_dropped_body_with_log() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = std::thread::spawn(move || {
+            for attempt in 1..=3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = stream.read(&mut buf);
+                match attempt {
+                    1 => {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0.05\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                        );
+                    }
+                    2 => {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"choices\":",
+                        );
+                    }
+                    _ => {
+                        let content = r#"{"requests":["ok"],"decisions":[],"outcomes":[]}"#;
+                        let body = json!({
+                            "choices": [{"message": {"content": content}}]
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                }
+            }
+        });
+
+        let base = std::env::temp_dir()
+            .join(format!("agent-dump-summary-test-{}", uuid::Uuid::new_v4()));
+        let log_path = base.join("collect.jsonl");
+        let ai = AiConfig {
+            provider: "openai".into(),
+            base_url: format!("http://{addr}/v1"),
+            model: "fixture".into(),
+            api_key: "secret".into(),
+            reasoning: "default".into(),
+            extra_body: Value::Object(serde_json::Map::new()),
+        };
+        let client = Client::new(&ai, 5, 1);
+        let logger = Logger::new(
+            LoggingConfig {
+                enabled: true,
+                path: log_path.clone(),
+            },
+            false,
+        );
+        let result = request(
+            &client,
+            "prompt",
+            Mode::Pm,
+            &Context {
+                label: "codex://s1 chunk 1/1".into(),
+                phase: "chunk_summary",
+                uri: Some("codex://s1"),
+                chunk: Some(1),
+                chunks: Some(1),
+            },
+            &logger,
+        )
+        .unwrap();
+        drop(logger);
+        server.join().unwrap();
+
+        assert_eq!(result["requests"], json!(["ok"]));
+        let lines: Vec<Value> = std::fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let errors: Vec<&Value> = lines
+            .iter()
+            .filter(|v| v["event"] == "llm_request_error")
+            .collect();
+        assert_eq!(errors.len(), 2);
+        assert!(errors.iter().all(|e| e["will_retry"] == true));
+        assert!(errors.iter().all(|e| {
+            e["transport_attempt_limit"]
+                == json!(crate::collect::llm::TRANSPORT_ATTEMPT_LIMIT)
+        }));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

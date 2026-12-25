@@ -6,12 +6,18 @@ use agent_dump_core::output::render;
 use serde_json::{Value, json};
 use std::fmt;
 use std::io::Read;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+pub const TRANSPORT_ATTEMPT_LIMIT: usize = 5;
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
+const BACKOFF_BASE_MS: [u64; 4] = [150, 350, 800, 1800];
 
 #[derive(Debug)]
 pub struct RequestError {
     message: String,
     pub retryable: bool,
+    pub retry_after: Option<Duration>,
     rejected: Option<&'static str>,
 }
 impl fmt::Display for RequestError {
@@ -25,8 +31,86 @@ const fn error(message: String, retryable: bool) -> RequestError {
     RequestError {
         message,
         retryable,
+        retry_after: None,
         rejected: None,
     }
+}
+
+const fn is_retryable_status(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500..=599)
+}
+
+fn parse_retry_after(value: &str) -> Option<Duration> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(seconds) = trimmed.parse::<u64>() {
+        return Some(Duration::from_secs(
+            seconds.min(MAX_RETRY_AFTER.as_secs()),
+        ));
+    }
+    if let Ok(seconds) = trimmed.parse::<f64>()
+        && seconds.is_finite()
+        && seconds >= 0.0
+    {
+        return Some(Duration::from_secs_f64(
+            seconds.min(MAX_RETRY_AFTER.as_secs_f64()),
+        ));
+    }
+    let target = jiff::fmt::rfc2822::DateTimeParser::new()
+        .parse_timestamp(trimmed)
+        .ok()?;
+    let delta = target.duration_since(jiff::Timestamp::now());
+    if delta.is_negative() {
+        Some(Duration::ZERO)
+    } else {
+        Duration::try_from(delta)
+            .ok()
+            .map(|duration| duration.min(MAX_RETRY_AFTER))
+    }
+}
+
+fn next_jitter_ms(max_ms: u64) -> u64 {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    if max_ms == 0 {
+        return 0;
+    }
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let time_mix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| {
+            u64::try_from(duration.as_nanos() & u128::from(u64::MAX))
+                .unwrap_or(0)
+        });
+    let mut x = seq.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ time_mix;
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    x % (max_ms + 1)
+}
+
+fn compute_retry_delay(
+    retry_index: usize,
+    retry_after: Option<Duration>,
+    timeout: Duration,
+    jitter_fn: impl FnOnce(u64) -> u64,
+) -> Duration {
+    let cap = MAX_RETRY_AFTER.min(timeout.max(Duration::from_secs(1)));
+    if let Some(delay) = retry_after {
+        if delay.is_zero() {
+            return Duration::ZERO;
+        }
+        // Spread concurrent workers waking after a shared Retry-After window.
+        let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+        let max_jitter = (delay_ms / 4).clamp(50, 500);
+        return delay
+            .saturating_add(Duration::from_millis(jitter_fn(max_jitter)))
+            .min(cap);
+    }
+    let base_ms = BACKOFF_BASE_MS[retry_index.min(BACKOFF_BASE_MS.len() - 1)];
+    let jitter_ms = jitter_fn(base_ms / 4);
+    Duration::from_millis(base_ms.saturating_add(jitter_ms)).min(cap)
 }
 
 pub fn schema(mode: Mode) -> Value {
@@ -54,23 +138,51 @@ pub fn schema(mode: Mode) -> Value {
 
 pub struct Client<'a> {
     pub config: &'a AiConfig,
+    timeout: Duration,
     agent: ureq::Agent,
 }
 
 impl<'a> Client<'a> {
     pub fn new(config: &'a AiConfig, timeout: u64, concurrency: usize) -> Self {
+        let global = Duration::from_secs(timeout.max(1));
+        let idle = concurrency.max(1);
         Self {
             config,
+            timeout: global,
             agent: ureq::Agent::new_with_config(
                 ureq::Agent::config_builder()
-                    .timeout_global(Some(Duration::from_secs(timeout)))
+                    .timeout_global(Some(global))
+                    .timeout_connect(Some(global.min(Duration::from_secs(15))))
+                    .timeout_send_request(Some(
+                        global.min(Duration::from_secs(15)),
+                    ))
+                    .timeout_send_body(Some(
+                        global.min(Duration::from_secs(30)),
+                    ))
+                    .timeout_recv_response(Some(global))
+                    .timeout_recv_body(Some(
+                        global.min(Duration::from_secs(30)),
+                    ))
                     .max_redirects(0)
                     .http_status_as_error(false)
-                    .max_idle_connections(concurrency)
-                    .max_idle_connections_per_host(concurrency)
+                    .max_idle_connections(idle)
+                    .max_idle_connections_per_host(idle)
                     .build(),
             ),
         }
+    }
+
+    pub fn retry_delay(
+        &self,
+        retry_index: usize,
+        retry_after: Option<Duration>,
+    ) -> Duration {
+        compute_retry_delay(
+            retry_index,
+            retry_after,
+            self.timeout,
+            next_jitter_ms,
+        )
     }
 
     pub fn request(
@@ -285,6 +397,16 @@ fn post(client: &Client<'_>, payload: &Value) -> Result<Value, RequestError> {
             continue;
         }
         let successful = status < 400 && !matches!(status, 300..=399);
+        let retryable_status = is_retryable_status(status);
+        let retry_after = retryable_status
+            .then(|| {
+                response
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_retry_after)
+            })
+            .flatten();
         let limit = if successful { 256 * 1024 } else { 4 * 1024 };
         let too_large = || {
             error(
@@ -323,12 +445,14 @@ fn post(client: &Client<'_>, payload: &Value) -> Result<Value, RequestError> {
                     true,
                 )
             } else {
-                error(
+                let mut failure = error(
                     format!(
                         "{provider} API HTTP {status}: response body unavailable"
                     ),
-                    status == 429 || (500..600).contains(&status),
-                )
+                    retryable_status,
+                );
+                failure.retry_after = retry_after;
+                failure
             });
         }
         if bytes.len() as u64 > limit {
@@ -337,8 +461,9 @@ fn post(client: &Client<'_>, payload: &Value) -> Result<Value, RequestError> {
         if !successful {
             let mut failure = error(
                 format!("{provider} API HTTP {status}"),
-                status == 429 || (500..600).contains(&status),
+                retryable_status,
             );
+            failure.retry_after = retry_after;
             if (400..500).contains(&status)
                 && let Ok(data) = serde_json::from_slice::<Value>(&bytes)
             {
@@ -378,9 +503,21 @@ pub fn summary(
     zh: bool,
 ) -> crate::Result<String> {
     let config = client.config;
-    let response = match respond(client, prompt, None) {
-        Err(error) if error.retryable => respond(client, prompt, None)?,
-        result => result?,
+    let mut attempt = 0;
+    let response = loop {
+        match respond(client, prompt, None) {
+            Ok(response) => break response,
+            Err(error)
+                if error.retryable && attempt + 1 < TRANSPORT_ATTEMPT_LIMIT =>
+            {
+                let delay = client.retry_delay(attempt, error.retry_after);
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+                attempt += 1;
+            }
+            Err(error) => return Err(error.into()),
+        }
     };
     let (provider, reason) = if config.provider == "openai" {
         (
@@ -404,4 +541,183 @@ pub fn summary(
         .into());
     }
     Ok(content(config, &response)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    fn test_config(base_url: String) -> AiConfig {
+        AiConfig {
+            provider: "openai".into(),
+            base_url,
+            model: "fixture-model".into(),
+            api_key: "fixture-secret".into(),
+            reasoning: "default".into(),
+            extra_body: Value::Object(serde_json::Map::new()),
+        }
+    }
+
+    fn drain_http_request(stream: &mut std::net::TcpStream) {
+        let mut buf = [0u8; 4096];
+        let mut data = Vec::new();
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        while let Ok(n) = stream.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            data.extend_from_slice(&buf[..n]);
+            if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&data[..pos]);
+                let content_len = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if data.len() >= pos + 4 + content_len {
+                    break;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parse_retry_after_handles_seconds_floats_dates_and_caps() {
+        assert_eq!(parse_retry_after("0"), Some(Duration::ZERO));
+        assert_eq!(parse_retry_after("2"), Some(Duration::from_secs(2)));
+        assert_eq!(parse_retry_after("9999"), Some(MAX_RETRY_AFTER));
+        assert_eq!(parse_retry_after("0.25"), Some(Duration::from_millis(250)));
+        assert_eq!(parse_retry_after("1e30"), Some(MAX_RETRY_AFTER));
+        assert_eq!(parse_retry_after("-1"), None);
+        assert_eq!(parse_retry_after("invalid"), None);
+        assert_eq!(
+            parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT"),
+            Some(Duration::ZERO)
+        );
+    }
+
+    #[test]
+    fn retry_delay_respects_retry_after_and_exponential_backoff_bounds() {
+        let timeout = Duration::from_secs(90);
+        assert_eq!(
+            compute_retry_delay(
+                0,
+                Some(Duration::from_millis(250)),
+                timeout,
+                |_| 20
+            ),
+            Duration::from_millis(270)
+        );
+        assert_eq!(
+            compute_retry_delay(0, Some(Duration::ZERO), timeout, |_| 50),
+            Duration::ZERO
+        );
+        assert_eq!(
+            compute_retry_delay(
+                0,
+                Some(Duration::from_secs(60)),
+                Duration::from_secs(5),
+                |_| 0
+            ),
+            Duration::from_secs(5)
+        );
+        let d0 = compute_retry_delay(0, None, timeout, |_| 0);
+        let d1 = compute_retry_delay(1, None, timeout, |_| 0);
+        let d2 = compute_retry_delay(2, None, timeout, |_| 0);
+        let d3 = compute_retry_delay(3, None, timeout, |_| 0);
+        assert!(d0 < d1 && d1 < d2 && d2 < d3);
+        assert_eq!(d0, Duration::from_millis(150));
+        assert_eq!(d3, Duration::from_millis(1800));
+    }
+
+    #[test]
+    fn summary_recovers_from_429_retry_after_503_and_dropped_tcp() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let server_calls = Arc::clone(&calls);
+
+        let server = std::thread::spawn(move || {
+            for attempt in 1..=4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                drain_http_request(&mut stream);
+                server_calls.fetch_add(1, Ordering::SeqCst);
+                match attempt {
+                    1 => {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0.1\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                        );
+                    }
+                    2 => {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                        );
+                    }
+                    3 => {
+                        // Drop TCP mid-body after claiming a 100-byte response.
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"choices\":",
+                        );
+                    }
+                    _ => {
+                        let body = r##"{"choices":[{"message":{"content":"# Recovered"}}]}"##;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                }
+            }
+        });
+
+        let config = test_config(format!("http://{addr}/v1"));
+        let client = Client::new(&config, 5, 1);
+        let started = std::time::Instant::now();
+        let result = summary(&client, "hello", false).unwrap();
+        let elapsed = started.elapsed();
+        server.join().unwrap();
+
+        assert_eq!(result, "# Recovered");
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert!(elapsed >= Duration::from_millis(200));
+    }
+
+    #[test]
+    fn summary_recovers_from_stalled_socket_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut stalled, _) = listener.accept().unwrap();
+            drain_http_request(&mut stalled);
+            let _ = stalled.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 200\r\nConnection: close\r\n\r\n{\"partial\":",
+            );
+            let (mut ok, _) = listener.accept().unwrap();
+            drain_http_request(&mut ok);
+            let body = r##"{"choices":[{"message":{"content":"# Unstuck"}}]}"##;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = ok.write_all(resp.as_bytes());
+            drop(stalled);
+        });
+
+        let config = test_config(format!("http://{addr}/v1"));
+        let client = Client::new(&config, 1, 1);
+        let result = summary(&client, "hello", false).unwrap();
+        server.join().unwrap();
+
+        assert_eq!(result, "# Unstuck");
+    }
 }
