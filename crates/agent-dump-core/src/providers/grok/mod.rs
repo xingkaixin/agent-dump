@@ -11,6 +11,8 @@ use crate::session::{Session, SessionData, parse_timestamp};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const SUMMARY: &str = "summary.json";
 const UPDATES: &str = "updates.jsonl";
@@ -50,41 +52,88 @@ fn valid_summary_id(summary_path: &Path) -> Option<String> {
     Some(id)
 }
 
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let first = needle[0];
+    let Some(limit) = haystack.len().checked_sub(needle.len()) else {
+        return false;
+    };
+    let mut pos = 0;
+    while pos <= limit {
+        let Some(offset) =
+            haystack[pos..=limit].iter().position(|&b| b == first)
+        else {
+            return false;
+        };
+        let start = pos + offset;
+        if &haystack[start..start + needle.len()] == needle {
+            return true;
+        }
+        pos = start + 1;
+    }
+    false
+}
+
 fn scan_updates_for_parent(
     updates_path: &Path,
     child_id: &str,
+    cutoff: Option<Timestamp>,
+    stop: &AtomicBool,
 ) -> Option<String> {
     use std::io::BufRead;
 
+    if stop.load(Ordering::Relaxed) {
+        return None;
+    }
+    let updates_meta = std::fs::metadata(updates_path).ok()?;
+    if !updates_meta.is_file() {
+        return None;
+    }
+    if let Some(cutoff) = cutoff
+        && updates_meta
+            .modified()
+            .ok()
+            .and_then(|time| Timestamp::try_from(time).ok())
+            .is_some_and(|modified| modified < cutoff)
+    {
+        return None;
+    }
     let summary_path = updates_path.with_file_name(SUMMARY);
     if !std::fs::metadata(&summary_path)
         .ok()
         .is_some_and(|meta| meta.is_file())
-        || !std::fs::metadata(updates_path)
-            .ok()
-            .is_some_and(|meta| meta.is_file())
     {
         return None;
     }
     let file = crate::storage::source_io::open(updates_path).ok()?;
     let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
     let mut line = Vec::new();
-    let mut spawn_lines = Vec::new();
+    let mut spawn_lines: Vec<Vec<u8>> = Vec::new();
     let mut has_rewind = false;
+    let child_bytes = child_id.as_bytes();
+    let mut lines_read = 0usize;
     loop {
+        if lines_read.trailing_zeros() >= 8 && stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        lines_read += 1;
         line.clear();
         if reader.read_until(b'\n', &mut line).ok()? == 0 {
             break;
         }
-        let text = String::from_utf8_lossy(&line);
-        if text.contains("rewind_marker") {
+        if !has_rewind && contains_bytes(&line, b"rewind_marker") {
             has_rewind = true;
         }
-        if text.contains("subagent_spawned") {
-            spawn_lines.push(text.into_owned());
+        if contains_bytes(&line, b"subagent_spawned")
+            && (contains_bytes(&line, child_bytes)
+                || contains_bytes(&line, b"\\u"))
+        {
+            spawn_lines.push(line.clone());
         }
     }
-    if spawn_lines.is_empty() {
+    if spawn_lines.is_empty() || stop.load(Ordering::Relaxed) {
         return None;
     }
     let summary_id = valid_summary_id(&summary_path)?;
@@ -117,7 +166,7 @@ fn scan_updates_for_parent(
         return None;
     }
     for raw in &spawn_lines {
-        if let Ok(value) = crate::compat::json::from_slice(raw.as_bytes())
+        if let Ok(value) = crate::compat::json::from_slice(raw)
             && value.is_object()
             && let Some(parent) = match_spawn(&value)
         {
@@ -127,24 +176,88 @@ fn scan_updates_for_parent(
     None
 }
 
+fn scan_candidates_parallel(
+    candidates: &[PathBuf],
+    child_id: &str,
+    cutoff: Option<Timestamp>,
+) -> Option<String> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let stop = AtomicBool::new(false);
+    if candidates.len() <= 2 {
+        return candidates.iter().find_map(|path| {
+            scan_updates_for_parent(path, child_id, cutoff, &stop)
+        });
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(4, std::num::NonZero::get)
+        .min(candidates.len());
+    let next = AtomicUsize::new(0);
+    let found: Mutex<Option<String>> = Mutex::new(None);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let (next, stop, found) = (&next, &stop, &found);
+            scope.spawn(move || {
+                loop {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(path) = candidates.get(idx) else {
+                        break;
+                    };
+                    if let Some(parent) =
+                        scan_updates_for_parent(path, child_id, cutoff, stop)
+                    {
+                        {
+                            let mut guard = found.lock().unwrap();
+                            if guard.is_none() {
+                                *guard = Some(parent);
+                            }
+                        }
+                        stop.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    found.into_inner().unwrap()
+}
+
 fn find_spawn_parent(
     session_dir: &Path,
     base: Option<&Path>,
     child_id: &str,
+    child_created_at: Timestamp,
 ) -> Option<String> {
+    let summary_mtime = session_dir
+        .join(SUMMARY)
+        .metadata()
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|time| Timestamp::try_from(time).ok());
+    let anchor =
+        summary_mtime.map_or(child_created_at, |m| m.min(child_created_at));
+    let cutoff = anchor.checked_sub(jiff::SignedDuration::from_secs(60)).ok();
+
     let mut checked = HashSet::new();
     checked.insert(session_dir.join(UPDATES));
     if let Some(project_dir) = session_dir.parent()
         && let Ok(entries) = std::fs::read_dir(project_dir)
     {
+        let mut candidates = Vec::new();
         for entry in entries.flatten() {
             let updates = entry.path().join(UPDATES);
-            if !checked.insert(updates.clone()) {
-                continue;
+            if checked.insert(updates.clone()) {
+                candidates.push(updates);
             }
-            if let Some(parent) = scan_updates_for_parent(&updates, child_id) {
-                return Some(parent);
-            }
+        }
+        if let Some(parent) =
+            scan_candidates_parallel(&candidates, child_id, cutoff)
+        {
+            return Some(parent);
         }
     }
     let fallback_base;
@@ -159,17 +272,20 @@ fn find_spawn_parent(
         fallback_base.as_deref()
     };
     if let Some(base) = search_base.filter(|dir| dir.is_dir()) {
+        let mut candidates = Vec::new();
         for entry in walkdir::WalkDir::new(base).into_iter().flatten() {
             if !entry.file_type().is_file() || entry.file_name() != UPDATES {
                 continue;
             }
             let updates = entry.into_path();
-            if !checked.insert(updates.clone()) {
-                continue;
+            if checked.insert(updates.clone()) {
+                candidates.push(updates);
             }
-            if let Some(parent) = scan_updates_for_parent(&updates, child_id) {
-                return Some(parent);
-            }
+        }
+        if let Some(parent) =
+            scan_candidates_parallel(&candidates, child_id, cutoff)
+        {
+            return Some(parent);
         }
     }
     None
@@ -288,6 +404,7 @@ impl Grok {
                 &session.source_path,
                 self.roots.base.as_deref(),
                 &session.id,
+                session.created_at,
             );
         }
         None
@@ -367,7 +484,8 @@ impl Provider for Grok {
         _diagnostics: &mut crate::providers::contract::DiagnosticSink<'_>,
     ) -> crate::Result<crate::providers::contract::Lookup> {
         let files = self.files()?;
-        file_sessions::find(
+        file_sessions::find_cached(
+            "grok",
             self.roots.base.clone().as_deref(),
             files,
             id,
@@ -377,6 +495,7 @@ impl Provider for Grok {
                     .is_some_and(|name| name == id)
             },
             Self::session,
+            |_, session| Ok(session),
         )
     }
 
@@ -862,5 +981,68 @@ mod tests {
                 "child {cid} must not link"
             );
         }
+    }
+
+    #[test]
+    fn find_spawn_parent_parallel_scans_prunes_stale_and_handles_escapes() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("sessions/project-p");
+        for i in 0..16usize {
+            let dir = write_grok_session(
+                &project,
+                &format!("noise-{i}"),
+                &json!({}),
+                &[update_record(
+                    1,
+                    "p",
+                    "user_message_chunk",
+                    json!({"content": {"type": "text", "text": "hello"}}),
+                )],
+            );
+            let old = std::time::SystemTime::now()
+                - std::time::Duration::from_secs(86_400 * 30);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(dir.join(UPDATES))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        // Parent encodes child_session_id with a JSON \u escape.
+        let parent_dir = project.join("parent-esc");
+        std::fs::create_dir_all(&parent_dir).unwrap();
+        std::fs::write(
+            parent_dir.join(SUMMARY),
+            json!({
+                "info": {"id": "parent-esc", "cwd": "/tmp/project"},
+                "created_at": "2026-01-15T12:00:00Z"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            parent_dir.join(UPDATES),
+            r#"{"method":"_x.ai/session/update","params":{"update":{"sessionUpdate":"subagent_spawned","parent_session_id":"parent-esc","child_session_id":"child-\u0078"}}}"#,
+        )
+        .unwrap();
+        let child_dir = write_grok_session(
+            &project,
+            "child-x",
+            &json!({"session_kind": "subagent"}),
+            &[update_record(
+                2,
+                "c",
+                "user_message_chunk",
+                json!({"content": {"type": "text", "text": "sub"}}),
+            )],
+        );
+        let created = "2026-01-15T12:00:00Z".parse::<Timestamp>().unwrap();
+        let found = find_spawn_parent(
+            &child_dir,
+            Some(&root.path().join("sessions")),
+            "child-x",
+            created,
+        );
+        assert_eq!(found.as_deref(), Some("parent-esc"));
     }
 }
