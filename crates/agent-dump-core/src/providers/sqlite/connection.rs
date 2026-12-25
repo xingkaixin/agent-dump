@@ -9,6 +9,155 @@ pub fn change_sources(path: &Path) -> Vec<std::path::PathBuf> {
     vec![path.to_owned(), wal.into()]
 }
 
+#[inline]
+pub fn hash_bytes(bytes: &[u8]) -> u64 {
+    const P1: u64 = 0x0000_0100_0000_01b3;
+    let len = bytes.len() as u64;
+    let mut h0: u64 = 0xcbf2_9ce4_8422_2325 ^ len;
+    if bytes.len() >= 32 {
+        let mut h1: u64 = 0x9e37_79b9_7f4a_7c15 ^ len;
+        let mut h2: u64 = 0xbf58_476d_1ce4_e5b9 ^ len;
+        let mut h3: u64 = 0x94d0_49bb_1331_11eb ^ len;
+        let blocks = bytes.chunks_exact(32);
+        let tail = blocks.remainder();
+        for block in blocks {
+            let w0 = u64::from_le_bytes(block[0..8].try_into().unwrap());
+            let w1 = u64::from_le_bytes(block[8..16].try_into().unwrap());
+            let w2 = u64::from_le_bytes(block[16..24].try_into().unwrap());
+            let w3 = u64::from_le_bytes(block[24..32].try_into().unwrap());
+            h0 = (h0 ^ w0).wrapping_mul(P1);
+            h1 = (h1 ^ w1).wrapping_mul(P1);
+            h2 = (h2 ^ w2).wrapping_mul(P1);
+            h3 = (h3 ^ w3).wrapping_mul(P1);
+            h0 ^= h0 >> 33;
+            h1 ^= h1 >> 33;
+            h2 ^= h2 >> 33;
+            h3 ^= h3 >> 33;
+        }
+        h0 = (h0 ^ h1.rotate_left(13)).wrapping_mul(P1)
+            ^ (h2.rotate_left(29) ^ h3.rotate_left(47));
+        let chunks = tail.chunks_exact(8);
+        let rem = chunks.remainder();
+        for chunk in chunks {
+            let word = u64::from_le_bytes(chunk.try_into().unwrap());
+            h0 = (h0 ^ word).wrapping_mul(P1);
+            h0 ^= h0 >> 33;
+        }
+        for &b in rem {
+            h0 = (h0 ^ u64::from(b)).wrapping_mul(P1);
+        }
+    } else {
+        let chunks = bytes.chunks_exact(8);
+        let rem = chunks.remainder();
+        for chunk in chunks {
+            let word = u64::from_le_bytes(chunk.try_into().unwrap());
+            h0 = (h0 ^ word).wrapping_mul(P1);
+            h0 ^= h0 >> 33;
+        }
+        for &b in rem {
+            h0 = (h0 ^ u64::from(b)).wrapping_mul(P1);
+        }
+    }
+    h0 ^= h0 >> 30;
+    h0 = h0.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h0 ^= h0 >> 27;
+    h0 = h0.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h0 ^ (h0 >> 31)
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct ContentHash {
+    count: u64,
+    sum: u64,
+    xor: u64,
+}
+
+impl ContentHash {
+    #[inline]
+    pub const fn mix(&mut self, value: u64) {
+        self.count = self.count.wrapping_add(1);
+        self.sum = self.sum.wrapping_add(value);
+        self.xor ^= value.rotate_left(17);
+    }
+
+    #[inline]
+    pub const fn merge(&mut self, count: u64, sum: u64, xor: u64) {
+        self.count = self.count.wrapping_add(count);
+        self.sum = self.sum.wrapping_add(sum);
+        self.xor ^= xor;
+    }
+
+    #[inline]
+    pub const fn tuple(self) -> (u64, u64, u64) {
+        (self.count, self.sum, self.xor)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Hasher64(u64);
+
+impl Default for Hasher64 {
+    fn default() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl Hasher64 {
+    #[inline]
+    pub const fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0 ^ value).wrapping_mul(0x0000_0100_0000_01b3);
+        self.0 ^= self.0 >> 33;
+    }
+
+    #[inline]
+    pub const fn write_i64(&mut self, value: i64) {
+        self.write_u64(value.cast_unsigned());
+    }
+
+    #[inline]
+    pub fn write_bytes(&mut self, bytes: &[u8]) {
+        self.write_u64(hash_bytes(bytes));
+    }
+
+    #[inline]
+    pub fn write_str(&mut self, value: &str) {
+        self.write_bytes(value.as_bytes());
+    }
+
+    #[inline]
+    pub fn write_value_ref(&mut self, value: ValueRef<'_>) {
+        match value {
+            ValueRef::Null => self.write_u64(0),
+            ValueRef::Integer(n) => {
+                self.write_u64(1);
+                self.write_i64(n);
+            }
+            ValueRef::Real(n) => {
+                self.write_u64(2);
+                self.write_u64(n.to_bits());
+            }
+            ValueRef::Text(b) => {
+                self.write_u64(3);
+                self.write_bytes(b);
+            }
+            ValueRef::Blob(b) => {
+                self.write_u64(4);
+                self.write_bytes(b);
+            }
+        }
+    }
+
+    #[inline]
+    pub const fn finish(self) -> u64 {
+        let mut h = self.0;
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= h >> 27;
+        h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^ (h >> 31)
+    }
+}
+
 pub fn connect(path: &Path) -> crate::Result<Connection> {
     let path = path.canonicalize()?;
     let connection = Connection::open_with_flags(
@@ -93,6 +242,22 @@ pub fn has_column(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name = ?)",
     )?;
     Ok(stmt.query_row([table, name], |row| row.get(0))?)
+}
+
+pub fn table_columns(
+    connection: &Connection,
+    table: &str,
+) -> crate::Result<std::collections::HashSet<String>> {
+    let mut stmt =
+        connection.prepare("SELECT name FROM pragma_table_info(?)")?;
+    let mut rows = stmt.query([table])?;
+    let mut cols = std::collections::HashSet::new();
+    while let Some(row) = rows.next()? {
+        if let ValueRef::Text(b) = row.get_ref(0)? {
+            cols.insert(std::str::from_utf8(b)?.to_owned());
+        }
+    }
+    Ok(cols)
 }
 
 pub fn rows(

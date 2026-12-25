@@ -1,8 +1,13 @@
 use crate::compat::value::{
     add_integer, float, integer, integer_number, json_object, string, text,
 };
-use crate::providers::serde_stream::OptStrSeed;
+use crate::providers::contract::{MessageUsageSample, build_session_usage};
+use crate::providers::serde_stream::{KeySeed, OptStrSeed, ignore_other};
 use crate::providers::sqlite::Facts;
+use crate::providers::sqlite::connection::{
+    ContentHash, Hasher64, has_column, table_columns,
+};
+use crate::session::usage::{SessionUsage, UsageTotals};
 use crate::session::{
     ImagePart, Message, Part, Session, SessionData, Stats, TextPart, ToolPart,
 };
@@ -74,6 +79,926 @@ fn load_session_parts(
     Ok(parts)
 }
 
+struct JsonNumU64Seed;
+impl<'de> serde::de::DeserializeSeed<'de> for JsonNumU64Seed {
+    type Value = u64;
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<u64, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = u64;
+            fn expecting(
+                &self,
+                f: &mut std::fmt::Formatter<'_>,
+            ) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<u64, E> {
+                Ok(v)
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<u64, E> {
+                Ok(u64::try_from(v).unwrap_or(0))
+            }
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "Matches usage::number_to_u64 rounding for positive finite floats"
+            )]
+            fn visit_f64<E>(self, v: f64) -> Result<u64, E> {
+                Ok(if v.is_finite() && v > 0.0 {
+                    v.round() as u64
+                } else {
+                    0
+                })
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<u64, A::Error> {
+                let mut raw: Option<String> = None;
+                let mut entries = 0usize;
+                while let Some(key) = map.next_key_seed(KeySeed)? {
+                    entries += 1;
+                    if entries == 1 && key == "$serde_json::private::Number" {
+                        raw = Some(map.next_value_seed(KeySeed)?.into_owned());
+                    } else {
+                        raw = None;
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                if entries == 1
+                    && let Some(raw) = raw
+                {
+                    if let Ok(u) = raw.parse::<u64>() {
+                        return Ok(u);
+                    }
+                    if let Ok(i) = raw.parse::<i64>() {
+                        return Ok(u64::try_from(i).unwrap_or(0));
+                    }
+                    #[allow(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        reason = "Matches usage::number_to_u64 rounding for positive finite floats"
+                    )]
+                    if let Ok(f) = raw.parse::<f64>()
+                        && f.is_finite()
+                        && f > 0.0
+                    {
+                        return Ok(f.round() as u64);
+                    }
+                }
+                Ok(0)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<u64, E> {
+                Ok(0)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<u64, E> {
+                Ok(0)
+            }
+            fn visit_unit<E>(self) -> Result<u64, E> {
+                Ok(0)
+            }
+            fn visit_none<E>(self) -> Result<u64, E> {
+                Ok(0)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<u64, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(0)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct JsonFloatSeed;
+impl<'de> serde::de::DeserializeSeed<'de> for JsonFloatSeed {
+    type Value = f64;
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<f64, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = f64;
+            fn expecting(
+                &self,
+                f: &mut std::fmt::Formatter<'_>,
+            ) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "Matches compat::value::float conversion"
+            )]
+            fn visit_i64<E>(self, v: i64) -> Result<f64, E> {
+                Ok(v as f64)
+            }
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "Matches compat::value::float conversion"
+            )]
+            fn visit_u64<E>(self, v: u64) -> Result<f64, E> {
+                Ok(v as f64)
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<f64, E> {
+                Ok(if v.is_finite() { v } else { 0.0 })
+            }
+            fn visit_str<E>(self, s: &str) -> Result<f64, E> {
+                Ok(s.trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|n| n.is_finite())
+                    .unwrap_or(0.0))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<f64, A::Error> {
+                let mut raw: Option<String> = None;
+                let mut entries = 0usize;
+                while let Some(key) = map.next_key_seed(KeySeed)? {
+                    entries += 1;
+                    if entries == 1 && key == "$serde_json::private::Number" {
+                        raw = Some(map.next_value_seed(KeySeed)?.into_owned());
+                    } else {
+                        raw = None;
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                if entries == 1
+                    && let Some(raw) = raw
+                {
+                    return Ok(raw
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|n| n.is_finite())
+                        .unwrap_or(0.0));
+                }
+                Ok(0.0)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<f64, E> {
+                Ok(0.0)
+            }
+            fn visit_unit<E>(self) -> Result<f64, E> {
+                Ok(0.0)
+            }
+            fn visit_none<E>(self) -> Result<f64, E> {
+                Ok(0.0)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<f64, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(0.0)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Default)]
+struct ExtractedTokens {
+    input: u64,
+    output: u64,
+    reasoning: u64,
+    total: u64,
+    cache_read: u64,
+    cache_write: u64,
+    has_input_tokens_key: bool,
+}
+
+struct UsageTokensSeed;
+impl<'de> serde::de::DeserializeSeed<'de> for UsageTokensSeed {
+    type Value = ExtractedTokens;
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<ExtractedTokens, D::Error> {
+        struct CachePairSeed;
+        impl<'de> serde::de::DeserializeSeed<'de> for CachePairSeed {
+            type Value = (u64, u64);
+            fn deserialize<D: serde::Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<(u64, u64), D::Error> {
+                struct V;
+                impl<'de> serde::de::Visitor<'de> for V {
+                    type Value = (u64, u64);
+                    fn expecting(
+                        &self,
+                        f: &mut std::fmt::Formatter<'_>,
+                    ) -> std::fmt::Result {
+                        f.write_str("any JSON value")
+                    }
+                    fn visit_map<A: serde::de::MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> Result<(u64, u64), A::Error> {
+                        let mut read = 0_u64;
+                        let mut write = 0_u64;
+                        while let Some(k) = map.next_key_seed(KeySeed)? {
+                            match k.as_ref() {
+                                "read" => {
+                                    read =
+                                        map.next_value_seed(JsonNumU64Seed)?;
+                                }
+                                "write" => {
+                                    write =
+                                        map.next_value_seed(JsonNumU64Seed)?;
+                                }
+                                _ => {
+                                    map.next_value::<serde::de::IgnoredAny>()?;
+                                }
+                            }
+                        }
+                        Ok((read, write))
+                    }
+                    ignore_other!((0, 0), int, bool, str, seq);
+                }
+                deserializer.deserialize_any(V)
+            }
+        }
+
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = ExtractedTokens;
+            fn expecting(
+                &self,
+                f: &mut std::fmt::Formatter<'_>,
+            ) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<ExtractedTokens, A::Error> {
+                let mut out = ExtractedTokens::default();
+                let mut cache_obj: Option<(u64, u64)> = None;
+                let mut flat_cr_1: Option<u64> = None;
+                let mut flat_cr_2: Option<u64> = None;
+                let mut flat_cr_3: Option<u64> = None;
+                let mut flat_cr_4: Option<u64> = None;
+                let mut flat_cw_1: Option<u64> = None;
+                let mut flat_cw_2: Option<u64> = None;
+                let mut flat_cw_3: Option<u64> = None;
+                let mut flat_cw_4: Option<u64> = None;
+                let mut output_tokens_key: Option<u64> = None;
+                let mut output_key: Option<u64> = None;
+                let mut input_tokens_key: Option<u64> = None;
+                let mut input_key: Option<u64> = None;
+
+                while let Some(k) = map.next_key_seed(KeySeed)? {
+                    match k.as_ref() {
+                        "input_tokens" => {
+                            out.has_input_tokens_key = true;
+                            input_tokens_key =
+                                Some(map.next_value_seed(JsonNumU64Seed)?);
+                        }
+                        "input" => {
+                            input_key =
+                                Some(map.next_value_seed(JsonNumU64Seed)?);
+                        }
+                        "output_tokens" => {
+                            output_tokens_key =
+                                Some(map.next_value_seed(JsonNumU64Seed)?);
+                        }
+                        "output" => {
+                            output_key =
+                                Some(map.next_value_seed(JsonNumU64Seed)?);
+                        }
+                        "reasoning" => {
+                            out.reasoning =
+                                map.next_value_seed(JsonNumU64Seed)?;
+                        }
+                        "total" => {
+                            out.total = map.next_value_seed(JsonNumU64Seed)?;
+                        }
+                        "cache" => {
+                            cache_obj =
+                                Some(map.next_value_seed(CachePairSeed)?);
+                        }
+                        "cache_read_input_tokens" => {
+                            flat_cr_1 =
+                                Some(map.next_value_seed(JsonNumU64Seed)?);
+                        }
+                        "cached_input_tokens" => {
+                            flat_cr_2 =
+                                Some(map.next_value_seed(JsonNumU64Seed)?);
+                        }
+                        "cache_read_tokens" => {
+                            flat_cr_3 =
+                                Some(map.next_value_seed(JsonNumU64Seed)?);
+                        }
+                        "cacheRead" => {
+                            flat_cr_4 =
+                                Some(map.next_value_seed(JsonNumU64Seed)?);
+                        }
+                        "cache_creation_input_tokens" => {
+                            flat_cw_1 =
+                                Some(map.next_value_seed(JsonNumU64Seed)?);
+                        }
+                        "cache_write_input_tokens" => {
+                            flat_cw_2 =
+                                Some(map.next_value_seed(JsonNumU64Seed)?);
+                        }
+                        "cache_write_tokens" => {
+                            flat_cw_3 =
+                                Some(map.next_value_seed(JsonNumU64Seed)?);
+                        }
+                        "cacheWrite" => {
+                            flat_cw_4 =
+                                Some(map.next_value_seed(JsonNumU64Seed)?);
+                        }
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                out.cache_read = cache_obj
+                    .map(|(r, _)| r)
+                    .or(flat_cr_1)
+                    .or(flat_cr_2)
+                    .or(flat_cr_3)
+                    .or(flat_cr_4)
+                    .unwrap_or(0);
+                out.cache_write = cache_obj
+                    .map(|(_, w)| w)
+                    .or(flat_cw_1)
+                    .or(flat_cw_2)
+                    .or(flat_cw_3)
+                    .or(flat_cw_4)
+                    .unwrap_or(0);
+                out.input = if let Some(raw) = input_tokens_key {
+                    raw.saturating_add(out.cache_read)
+                        .saturating_add(out.cache_write)
+                } else {
+                    input_key.unwrap_or(0)
+                };
+                out.output = output_tokens_key.or(output_key).unwrap_or(0);
+                Ok(out)
+            }
+            ignore_other!(ExtractedTokens::default(), int, bool, str, seq);
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct V2ModelIdSeed;
+impl<'de> serde::de::DeserializeSeed<'de> for V2ModelIdSeed {
+    type Value = Option<String>;
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Option<String>, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Option<String>;
+            fn expecting(
+                &self,
+                f: &mut std::fmt::Formatter<'_>,
+            ) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Option<String>, A::Error> {
+                let mut id = None;
+                while let Some(key) = map.next_key_seed(KeySeed)? {
+                    if key.as_ref() == "id" {
+                        id = map
+                            .next_value_seed(OptStrSeed)?
+                            .map(std::borrow::Cow::into_owned);
+                    } else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(id)
+            }
+            ignore_other!(None, int, bool, str, seq);
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ContentShape {
+    Missing,
+    Null,
+    Array,
+    Other,
+}
+
+struct ContentShapeSeed;
+impl<'de> serde::de::DeserializeSeed<'de> for ContentShapeSeed {
+    type Value = ContentShape;
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<ContentShape, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = ContentShape;
+            fn expecting(
+                &self,
+                f: &mut std::fmt::Formatter<'_>,
+            ) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_unit<E>(self) -> Result<ContentShape, E> {
+                Ok(ContentShape::Null)
+            }
+            fn visit_none<E>(self) -> Result<ContentShape, E> {
+                Ok(ContentShape::Null)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<ContentShape, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(ContentShape::Array)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<ContentShape, E> {
+                Ok(ContentShape::Other)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<ContentShape, E> {
+                Ok(ContentShape::Other)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<ContentShape, E> {
+                Ok(ContentShape::Other)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<ContentShape, E> {
+                Ok(ContentShape::Other)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<ContentShape, E> {
+                Ok(ContentShape::Other)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<ContentShape, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>(
+                    )?
+                    .is_some()
+                {}
+                Ok(ContentShape::Other)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+enum V2MessageUsageOutcome {
+    Sample(Option<MessageUsageSample>),
+    InvalidContent,
+    Fallback,
+}
+
+fn extract_v2_message_usage(
+    kind: &str,
+    bytes: &[u8],
+    has_session_part_table: bool,
+) -> Result<V2MessageUsageOutcome, String> {
+    struct Visitor<'a> {
+        kind: &'a str,
+    }
+    struct Parsed {
+        model: Option<String>,
+        tokens: ExtractedTokens,
+        cost: f64,
+        content_shape: ContentShape,
+        need_fallback: bool,
+    }
+    impl<'de> serde::de::Visitor<'de> for Visitor<'_> {
+        type Value = Parsed;
+        fn expecting(
+            &self,
+            f: &mut std::fmt::Formatter<'_>,
+        ) -> std::fmt::Result {
+            f.write_str("an OpenCode V2 message JSON object")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Parsed, A::Error> {
+            let mut out = Parsed {
+                model: None,
+                tokens: ExtractedTokens::default(),
+                cost: 0.0,
+                content_shape: ContentShape::Missing,
+                need_fallback: false,
+            };
+            while let Some(key) = map.next_key_seed(KeySeed)? {
+                match key.as_ref() {
+                    "model" => {
+                        out.model = map.next_value_seed(V2ModelIdSeed)?;
+                    }
+                    "tokens" => {
+                        out.tokens = map.next_value_seed(UsageTokensSeed)?;
+                    }
+                    "cost" => {
+                        out.cost = map.next_value_seed(JsonFloatSeed)?;
+                    }
+                    "content" if self.kind == "assistant" => {
+                        out.content_shape =
+                            map.next_value_seed(ContentShapeSeed)?;
+                    }
+                    "metadata" if self.kind == "system" => {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                        out.need_fallback = true;
+                    }
+                    _ => {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    let text_str = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+    let trimmed = text_str.trim_start_matches([' ', '\t', '\n', '\r']);
+    if !trimmed.starts_with('{') {
+        return Err("message data must be an object".into());
+    }
+    let mut de = serde_json::Deserializer::from_str(trimmed);
+    let parsed =
+        match serde::Deserializer::deserialize_map(&mut de, Visitor { kind }) {
+            Ok(p) if de.end().is_ok() => p,
+            _ => {
+                let val = crate::compat::json::from_slice(bytes)
+                    .map_err(|e| e.to_string())?;
+                if !val.is_object() {
+                    return Err("message data must be an object".into());
+                }
+                return Ok(V2MessageUsageOutcome::Fallback);
+            }
+        };
+    if parsed.need_fallback {
+        return Ok(V2MessageUsageOutcome::Fallback);
+    }
+    if kind == "idle" {
+        return Ok(V2MessageUsageOutcome::Sample(None));
+    }
+    if kind == "assistant" {
+        let invalid = match parsed.content_shape {
+            ContentShape::Other => true,
+            ContentShape::Missing | ContentShape::Null => {
+                !has_session_part_table
+            }
+            ContentShape::Array => false,
+        };
+        if invalid {
+            return Ok(V2MessageUsageOutcome::InvalidContent);
+        }
+    }
+    let output = parsed.tokens.output.saturating_add(parsed.tokens.reasoning);
+    let total = if parsed.tokens.total > 0 {
+        parsed.tokens.total
+    } else {
+        parsed.tokens.input.saturating_add(output)
+    };
+    let has_usage = parsed.tokens.input > 0
+        || output > 0
+        || parsed.tokens.cache_read > 0
+        || parsed.tokens.cache_write > 0
+        || parsed.cost > 0.0;
+    if !has_usage && parsed.tokens.total > 0 {
+        return Ok(V2MessageUsageOutcome::Fallback);
+    }
+    if !has_usage {
+        return Ok(V2MessageUsageOutcome::Sample(None));
+    }
+    Ok(V2MessageUsageOutcome::Sample(Some(MessageUsageSample {
+        model: parsed.model,
+        input_tokens: parsed.tokens.input,
+        output_tokens: output,
+        cache_read_tokens: parsed.tokens.cache_read,
+        cache_write_tokens: parsed.tokens.cache_write,
+        total_tokens: total,
+        cost_usd: (parsed.cost.is_finite() && parsed.cost >= 0.0)
+            .then_some(parsed.cost),
+    })))
+}
+
+struct V2SessionUsageHeader {
+    totals: UsageTotals,
+}
+
+enum V2SessionBulkState {
+    Samples(Vec<MessageUsageSample>),
+    Fallback,
+    Error(String),
+}
+
+fn load_v2_usage_headers(
+    connection: &Connection,
+    unique_ids: &[&str],
+) -> crate::Result<HashMap<String, V2SessionUsageHeader>> {
+    let cols_set = table_columns(connection, "session_v2")?;
+    let has_cost = cols_set.contains("cost");
+    let has_tok_in = cols_set.contains("tokens_input");
+    let has_tok_out = cols_set.contains("tokens_output");
+    let has_tok_reas = cols_set.contains("tokens_reasoning");
+    let has_tok_cr = cols_set.contains("tokens_cache_read");
+    let has_tok_cw = cols_set.contains("tokens_cache_write");
+
+    let mut headers: HashMap<String, V2SessionUsageHeader> = HashMap::new();
+    let cols = format!(
+        "id, {}, {}, {}, {}, {}, {}",
+        if has_cost { "cost" } else { "NULL" },
+        if has_tok_in { "tokens_input" } else { "NULL" },
+        if has_tok_out { "tokens_output" } else { "NULL" },
+        if has_tok_reas {
+            "tokens_reasoning"
+        } else {
+            "NULL"
+        },
+        if has_tok_cr {
+            "tokens_cache_read"
+        } else {
+            "NULL"
+        },
+        if has_tok_cw {
+            "tokens_cache_write"
+        } else {
+            "NULL"
+        },
+    );
+    for chunk in unique_ids.chunks(500) {
+        let ph = vec!["?"; chunk.len()].join(", ");
+        let params: Vec<&dyn ToSql> =
+            chunk.iter().map(|id| id as &dyn ToSql).collect();
+        let mut stmt = connection.prepare(&format!(
+            "SELECT {cols} FROM session_v2 WHERE id IN ({ph})"
+        ))?;
+        let mut qrows = stmt.query(params.as_slice())?;
+        while let Some(r) = qrows.next()? {
+            let sid = match r.get_ref(0)? {
+                ValueRef::Text(b) => std::str::from_utf8(b)?.to_owned(),
+                other => string(&value_from_ref(other)?),
+            };
+            let cost_val = value_from_ref(r.get_ref(1)?)?;
+            let in_val = value_from_ref(r.get_ref(2)?)?;
+            let out_val = value_from_ref(r.get_ref(3)?)?;
+            let reas_val = value_from_ref(r.get_ref(4)?)?;
+            let cr_val = value_from_ref(r.get_ref(5)?)?;
+            let cw_val = value_from_ref(r.get_ref(6)?)?;
+
+            let mut input_num = integer_number(&in_val);
+            add_integer(&mut input_num, &cr_val);
+            add_integer(&mut input_num, &cw_val);
+            let mut output_num = integer_number(&out_val);
+            add_integer(&mut output_num, &reas_val);
+            let mut total_num = input_num.clone();
+            add_integer(&mut total_num, &output_num.clone().into());
+
+            let input_tokens = input_num.as_u64().unwrap_or(0);
+            let output_tokens = output_num.as_u64().unwrap_or(0);
+            let explicit_total = total_num.as_u64().unwrap_or(0);
+            let total_tokens = if explicit_total > 0 {
+                explicit_total
+            } else {
+                input_tokens.saturating_add(output_tokens)
+            };
+            let cache_read_tokens =
+                u64::try_from(integer(&cr_val)).unwrap_or(0);
+            let cache_write_tokens =
+                u64::try_from(integer(&cw_val)).unwrap_or(0);
+            let recorded_cost_usd =
+                cost_val.as_f64().filter(|c| c.is_finite() && *c >= 0.0);
+
+            headers.insert(
+                sid,
+                V2SessionUsageHeader {
+                    totals: UsageTotals {
+                        messages: 0,
+                        input_tokens,
+                        output_tokens,
+                        cache_read_tokens,
+                        cache_write_tokens,
+                        total_tokens,
+                        recorded_cost_usd,
+                    },
+                },
+            );
+        }
+    }
+    Ok(headers)
+}
+
+fn load_v2_usage_states(
+    connection: &Connection,
+    existing_ids: &[&str],
+    has_session_part: bool,
+) -> crate::Result<HashMap<String, V2SessionBulkState>> {
+    let mut states: HashMap<String, V2SessionBulkState> = HashMap::new();
+    for chunk in existing_ids.chunks(500) {
+        let ph = vec!["?"; chunk.len()].join(", ");
+        let params: Vec<&dyn ToSql> =
+            chunk.iter().map(|id| id as &dyn ToSql).collect();
+        let mut stmt = connection.prepare(&format!(
+            "SELECT id, session_id, type, data FROM session_message \
+             WHERE session_id IN ({ph}) ORDER BY session_id, seq ASC"
+        ))?;
+        let mut qrows = stmt.query(params.as_slice())?;
+        while let Some(r) = qrows.next()? {
+            let sid = match r.get_ref(1)? {
+                ValueRef::Text(b) => {
+                    std::borrow::Cow::Borrowed(std::str::from_utf8(b)?)
+                }
+                other => {
+                    std::borrow::Cow::Owned(string(&value_from_ref(other)?))
+                }
+            };
+            if matches!(
+                states.get(sid.as_ref()),
+                Some(
+                    V2SessionBulkState::Fallback | V2SessionBulkState::Error(_)
+                )
+            ) {
+                continue;
+            }
+            let kind = match r.get_ref(2)? {
+                ValueRef::Text(b) => std::str::from_utf8(b).unwrap_or(""),
+                _ => "",
+            };
+            let outcome = match r.get_ref(3)? {
+                ValueRef::Text(bytes) | ValueRef::Blob(bytes) => {
+                    extract_v2_message_usage(kind, bytes, has_session_part)
+                }
+                other => {
+                    let val = value_from_ref(other)?;
+                    Err(format!(
+                        "the JSON object must be str, bytes or bytearray, not {}",
+                        crate::compat::value::type_name(&val)
+                    ))
+                }
+            };
+            match outcome {
+                Ok(V2MessageUsageOutcome::Sample(Some(sample))) => {
+                    match states.get_mut(sid.as_ref()) {
+                        Some(V2SessionBulkState::Samples(list)) => {
+                            list.push(sample);
+                        }
+                        None => {
+                            states.insert(
+                                sid.into_owned(),
+                                V2SessionBulkState::Samples(vec![sample]),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(V2MessageUsageOutcome::Sample(None)) => {}
+                Ok(V2MessageUsageOutcome::InvalidContent) => {
+                    let mid = string(&value_from_ref(r.get_ref(0)?)?);
+                    states.insert(
+                        sid.into_owned(),
+                        V2SessionBulkState::Error(format!(
+                            "Invalid OpenCode V2 message {mid}: content must be an array"
+                        )),
+                    );
+                }
+                Ok(V2MessageUsageOutcome::Fallback) => {
+                    states
+                        .insert(sid.into_owned(), V2SessionBulkState::Fallback);
+                }
+                Err(err) => {
+                    let mid = string(&value_from_ref(r.get_ref(0)?)?);
+                    states.insert(
+                        sid.into_owned(),
+                        V2SessionBulkState::Error(format!(
+                            "Invalid OpenCode V2 message {mid}: {err}"
+                        )),
+                    );
+                }
+            }
+        }
+    }
+    Ok(states)
+}
+
+pub fn read_usages_bulk(
+    connection: &Connection,
+    sessions: &[&Session],
+) -> crate::Result<Vec<crate::Result<SessionUsage>>> {
+    if sessions.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !crate::providers::sqlite::connection::has_table(
+        connection,
+        "session_message",
+    )? {
+        return Ok(sessions
+            .iter()
+            .map(|_| Err("no such table: session_message".into()))
+            .collect());
+    }
+    let has_session_part = crate::providers::sqlite::connection::has_table(
+        connection,
+        "session_part",
+    )?;
+    let mut unique_ids: Vec<&str> =
+        sessions.iter().map(|s| s.id.as_str()).collect();
+    unique_ids.sort_unstable();
+    unique_ids.dedup();
+
+    let mut by_id: HashMap<String, crate::Result<SessionUsage>> =
+        HashMap::with_capacity(unique_ids.len());
+    let mut session_meta: HashMap<&str, &Session> =
+        HashMap::with_capacity(unique_ids.len());
+    for session in sessions {
+        session_meta.entry(session.id.as_str()).or_insert(session);
+    }
+
+    for chunk in unique_ids.chunks(500) {
+        let headers = load_v2_usage_headers(connection, chunk)?;
+        let existing_ids: Vec<&str> =
+            headers.keys().map(String::as_str).collect();
+        let mut states =
+            load_v2_usage_states(connection, &existing_ids, has_session_part)?;
+        for &sid in chunk {
+            let Some(&session) = session_meta.get(sid) else {
+                continue;
+            };
+            let Some(header) = headers.get(sid) else {
+                by_id.insert(
+                    sid.to_owned(),
+                    Err(format!(
+                        "OpenCode V2 session source is missing: {sid}"
+                    )
+                    .into()),
+                );
+                continue;
+            };
+            let state = states.remove(sid);
+            let need_fallback = session.message_count.is_none()
+                || matches!(state, Some(V2SessionBulkState::Fallback));
+            if need_fallback {
+                let row = crate::providers::sqlite::connection::rows(
+                    connection,
+                    "SELECT * FROM session_v2 WHERE id = ?",
+                    &[&sid],
+                )?
+                .into_iter()
+                .next();
+                let res = match row {
+                    Some(row) => read(connection, session, &row).map(|data| {
+                        SessionUsage::from_session_data(&data, &session.model)
+                    }),
+                    None => Err(format!(
+                        "OpenCode V2 session source is missing: {sid}"
+                    )
+                    .into()),
+                };
+                by_id.insert(sid.to_owned(), res);
+                continue;
+            }
+            if let Some(V2SessionBulkState::Error(err)) = state {
+                by_id.insert(
+                    sid.to_owned(),
+                    Err(crate::providers::error::ProviderError::invalid(err)
+                        .into()),
+                );
+                continue;
+            }
+            let mut totals = header.totals.clone();
+            totals.messages = session.message_count.unwrap_or(0);
+            let samples = match state {
+                Some(V2SessionBulkState::Samples(list)) => list,
+                _ => Vec::new(),
+            };
+            by_id.insert(
+                sid.to_owned(),
+                Ok(build_session_usage(totals, &samples, &session.model)),
+            );
+        }
+    }
+
+    let mut out = Vec::with_capacity(sessions.len());
+    for session in sessions {
+        let res = match by_id.get(&session.id) {
+            Some(Ok(usage)) => Ok(usage.clone()),
+            Some(Err(err)) => Err(err.to_string().into()),
+            None => Err(format!(
+                "OpenCode V2 session source is missing: {}",
+                session.id
+            )
+            .into()),
+        };
+        out.push(res);
+    }
+    Ok(out)
+}
+
 pub fn read(
     connection: &Connection,
     session: &Session,
@@ -98,6 +1023,7 @@ pub fn read(
         Some(&Facts {
             count: messages.len(),
             title: crate::providers::sqlite::user_title(&messages),
+            ..Facts::default()
         }),
     );
     let mut input = integer_number(&row["tokens_input"]);
@@ -855,22 +1781,72 @@ fn load_part_visibility(
     connection: &Connection,
     sessions: &str,
     parameters: &[&dyn ToSql],
-) -> crate::Result<HashMap<String, bool>> {
+) -> crate::Result<(HashMap<String, bool>, HashMap<String, ContentHash>)> {
     if !crate::providers::sqlite::connection::has_table(
         connection,
         "session_part",
     )? {
-        return Ok(HashMap::new());
+        return Ok((HashMap::new(), HashMap::new()));
     }
+    let has_updated = has_column(connection, "session_part", "time_updated")?;
+    let updated_col = if has_updated { "time_updated" } else { "NULL" };
+    // Non-text/non-reasoning parts (such as tool calls) are always visible,
+    // so skip transferring their large JSON data blobs across SQLite/FFI and
+    // track only their header octet_length and timestamp for fingerprinting.
     let sql = format!(
-        "SELECT message_id, type, data \
+        "SELECT session_id, message_id, type, {updated_col}, \
+         octet_length(data), \
+         CASE WHEN type IN ('text', 'reasoning') OR type IS NULL OR type = '' \
+         THEN data ELSE NULL END \
          FROM session_part WHERE session_id IN ({sessions})"
     );
     let mut statement = connection.prepare(&sql)?;
     let mut rows = statement.query(parameters)?;
     let mut visibility: HashMap<String, bool> = HashMap::new();
+    let mut part_hashes: HashMap<String, ContentHash> = HashMap::new();
+    let mut last_sid = String::new();
+    let mut last_hash = ContentHash::default();
+    let mut has_last = false;
     while let Some(r) = rows.next()? {
-        let message_id = match r.get_ref(0)? {
+        let session_ref = r.get_ref(0)?;
+        let message_ref = r.get_ref(1)?;
+        let kind_ref = r.get_ref(2)?;
+        let updated_ref = r.get_ref(3)?;
+        let len_ref = r.get_ref(4)?;
+        let data_ref = r.get_ref(5)?;
+
+        let session_id = match session_ref {
+            ValueRef::Text(b) => {
+                std::borrow::Cow::Borrowed(std::str::from_utf8(b)?)
+            }
+            other => std::borrow::Cow::Owned(string(&value_from_ref(other)?)),
+        };
+        let mut ph = Hasher64::default();
+        ph.write_value_ref(message_ref);
+        ph.write_value_ref(kind_ref);
+        ph.write_value_ref(updated_ref);
+        ph.write_value_ref(len_ref);
+        ph.write_value_ref(data_ref);
+        let row_h = ph.finish();
+        if has_last && last_sid == session_id.as_ref() {
+            last_hash.mix(row_h);
+        } else {
+            if has_last {
+                part_hashes
+                    .entry(std::mem::take(&mut last_sid))
+                    .and_modify(|h| {
+                        let (c, s, x) = last_hash.tuple();
+                        h.merge(c, s, x);
+                    })
+                    .or_insert(last_hash);
+            }
+            last_sid = session_id.into_owned();
+            last_hash = ContentHash::default();
+            last_hash.mix(row_h);
+            has_last = true;
+        }
+
+        let message_id = match message_ref {
             ValueRef::Text(b) => {
                 std::borrow::Cow::Borrowed(std::str::from_utf8(b)?)
             }
@@ -879,17 +1855,20 @@ fn load_part_visibility(
         if visibility.get(message_id.as_ref()).copied() == Some(true) {
             continue;
         }
-        let default_kind = match r.get_ref(1)? {
+        let default_kind = match kind_ref {
             ValueRef::Text(b) => {
                 std::str::from_utf8(b).ok().filter(|s| !s.is_empty())
             }
             _ => None,
         };
-        let visible = match r.get_ref(2)? {
-            ValueRef::Text(bytes) | ValueRef::Blob(bytes) => {
-                fast_session_part_visible(default_kind, bytes)
-            }
-            _ => true,
+        let visible = match default_kind {
+            Some(kind) if !matches!(kind, "text" | "reasoning") => true,
+            _ => match data_ref {
+                ValueRef::Text(bytes) | ValueRef::Blob(bytes) => {
+                    fast_session_part_visible(default_kind, bytes)
+                }
+                _ => true,
+            },
         };
         match visibility.get_mut(message_id.as_ref()) {
             Some(entry) => *entry |= visible,
@@ -898,7 +1877,16 @@ fn load_part_visibility(
             }
         }
     }
-    Ok(visibility)
+    if has_last {
+        part_hashes
+            .entry(last_sid)
+            .and_modify(|h| {
+                let (c, s, x) = last_hash.tuple();
+                h.merge(c, s, x);
+            })
+            .or_insert(last_hash);
+    }
+    Ok((visibility, part_hashes))
 }
 
 fn fast_v2_fact(
@@ -937,9 +1925,13 @@ pub fn facts(
     parameters: &[&dyn ToSql],
     needs_title: Option<&HashSet<String>>,
 ) -> crate::Result<HashMap<String, Facts>> {
-    let part_visibility =
+    let (part_visibility, mut part_hashes) =
         load_part_visibility(connection, sessions, parameters)?;
     let mut facts: HashMap<String, (Facts, i64)> = HashMap::new();
+    let mut msg_hashes: HashMap<String, ContentHash> = HashMap::new();
+    let mut last_sid = String::new();
+    let mut last_hash = ContentHash::default();
+    let mut has_last = false;
     let sql = format!(
         "SELECT id, session_id, type, seq, time_created, data \
          FROM session_message WHERE session_id IN ({sessions})"
@@ -947,7 +1939,44 @@ pub fn facts(
     let mut statement = connection.prepare(&sql)?;
     let mut rows = statement.query(parameters)?;
     while let Some(r) = rows.next()? {
+        let id_ref = r.get_ref(0)?;
+        let session_ref = r.get_ref(1)?;
         let kind_ref = r.get_ref(2)?;
+        let seq_ref = r.get_ref(3)?;
+        let time_ref = r.get_ref(4)?;
+        let data_ref = r.get_ref(5)?;
+
+        let session_id_cow = match session_ref {
+            ValueRef::Text(b) => {
+                std::borrow::Cow::Borrowed(std::str::from_utf8(b)?)
+            }
+            other => std::borrow::Cow::Owned(string(&value_from_ref(other)?)),
+        };
+        let mut mh = Hasher64::default();
+        mh.write_value_ref(id_ref);
+        mh.write_value_ref(kind_ref);
+        mh.write_value_ref(seq_ref);
+        mh.write_value_ref(time_ref);
+        mh.write_value_ref(data_ref);
+        let row_h = mh.finish();
+        if has_last && last_sid == session_id_cow.as_ref() {
+            last_hash.mix(row_h);
+        } else {
+            if has_last {
+                msg_hashes
+                    .entry(std::mem::take(&mut last_sid))
+                    .and_modify(|h| {
+                        let (c, s, x) = last_hash.tuple();
+                        h.merge(c, s, x);
+                    })
+                    .or_insert(last_hash);
+            }
+            last_sid = session_id_cow.into_owned();
+            last_hash = ContentHash::default();
+            last_hash.mix(row_h);
+            has_last = true;
+        }
+
         let kind = match kind_ref {
             ValueRef::Text(b) => std::str::from_utf8(b).unwrap_or(""),
             _ => "",
@@ -955,11 +1984,11 @@ pub fn facts(
         if kind == "idle" {
             continue;
         }
-        let session_id = match r.get_ref(1)? {
+        let session_id = match session_ref {
             ValueRef::Text(b) => std::str::from_utf8(b)?,
             other => {
                 let s = string(&value_from_ref(other)?);
-                let seq = match r.get_ref(3)? {
+                let seq = match seq_ref {
                     ValueRef::Integer(v) => v,
                     other => integer(&value_from_ref(other)?),
                 };
@@ -969,13 +1998,13 @@ pub fn facts(
                 continue;
             }
         };
-        let seq = match r.get_ref(3)? {
+        let seq = match seq_ref {
             ValueRef::Integer(v) => v,
             other => integer(&value_from_ref(other)?),
         };
         let assistant_parts =
             if kind == "assistant" && !part_visibility.is_empty() {
-                let id = match r.get_ref(0)? {
+                let id = match id_ref {
                     ValueRef::Text(b) => {
                         std::borrow::Cow::Borrowed(std::str::from_utf8(b)?)
                     }
@@ -995,7 +2024,7 @@ pub fn facts(
         let fast = if assistant_parts == Some(true) {
             FastFact::Count { title: None }
         } else {
-            match r.get_ref(5)? {
+            match data_ref {
                 ValueRef::Text(bytes) | ValueRef::Blob(bytes) => fast_v2_fact(
                     kind,
                     bytes,
@@ -1023,11 +2052,11 @@ pub fn facts(
                 }
             }
             FastFact::Fallback => {
-                let id_val = value_from_ref(r.get_ref(0)?)?;
+                let id_val = value_from_ref(id_ref)?;
                 let kind_val = value_from_ref(kind_ref)?;
-                let seq_val = value_from_ref(r.get_ref(3)?)?;
-                let time_val = value_from_ref(r.get_ref(4)?)?;
-                let data = json_from_ref(r.get_ref(5)?);
+                let seq_val = value_from_ref(seq_ref)?;
+                let time_val = value_from_ref(time_ref)?;
+                let data = json_from_ref(data_ref);
                 let msg = match data.and_then(|data| {
                     message_from_parts(
                         string(&id_val),
@@ -1062,9 +2091,22 @@ pub fn facts(
             }
         }
     }
+    if has_last {
+        msg_hashes
+            .entry(last_sid)
+            .and_modify(|h| {
+                let (c, s, x) = last_hash.tuple();
+                h.merge(c, s, x);
+            })
+            .or_insert(last_hash);
+    }
     Ok(facts
         .into_iter()
-        .map(|(session, (facts, _))| (session, facts))
+        .map(|(session, (mut f, _))| {
+            f.msg_hash = msg_hashes.remove(&session).unwrap_or_default();
+            f.part_hash = part_hashes.remove(&session).unwrap_or_default();
+            (session, f)
+        })
         .collect())
 }
 
