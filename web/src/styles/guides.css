@@ -23,7 +23,7 @@
   display: inline-block;
   justify-self: start;
   font: 600 11px/1 var(--mono);
-  letter-spacing: 0.04em;
+  letter-spacing: 0.06em;
   padding: 6px 9px;
   border-radius: 6px;
   background: var(--signal-tint);
@@ -51,7 +51,7 @@
   word-break: keep-all;
   overflow-wrap: anywhere;
   margin-top: 18px;
-  font-weight: 300;
+  font-weight: 450;
   font-size: clamp(32px, 5vw, 66px);
   line-height: 1.14;
   letter-spacing: -0.02em;
@@ -59,7 +59,7 @@
 .gdesc {
   margin-top: 20px;
   color: var(--mfg);
-  font-size: 16.5px;
+  font-size: 16px;
   max-width: 32em;
 }
 .gnote {
@@ -139,7 +139,7 @@
   border-radius: 20px;
   border: 1px solid var(--line-control);
   background: var(--bg);
-  font-size: 13.5px;
+  font-size: 14px;
   font-weight: 600;
   transition:
     background-color 0.15s,
@@ -300,7 +300,7 @@
   letter-spacing: -0.005em;
 }
 .gcard p {
-  font-size: 14.5px;
+  font-size: 14px;
   color: var(--mfg);
 }
 .gfoot {
@@ -311,7 +311,7 @@
   margin-top: 18px;
   padding-top: 14px;
   border-top: 1px dashed var(--line);
-  font-size: 13.5px;
+  font-size: 14px;
   font-weight: 600;
   color: var(--signal-ink);
 }
@@ -387,7 +387,7 @@
 .gt {
   margin-top: 18px;
   max-width: 15em;
-  font-weight: 300;
+  font-weight: 450;
   font-size: clamp(36px, 5vw, 64px);
   line-height: 1.12;
   letter-spacing: -0.02em;
@@ -407,7 +407,7 @@
   align-items: center;
   gap: 8px 16px;
   margin-top: 22px;
-  font: 500 12.5px/1.4 var(--mono);
+  font: 500 12px/1.4 var(--mono);
   color: var(--mfg);
 }
 .meta a {
@@ -507,8 +507,14 @@
 .prose {
   max-width: 700px;
   font-size: 16px;
-  line-height: 1.85;
+  line-height: 1.66;
   color: var(--fg2);
+}
+:is(:lang(zh), :lang(ja)) .prose {
+  line-height: 1.8;
+}
+.prose > :is(p, ul, ol, h2, h3, h4, blockquote) {
+  max-width: 600px;
 }
 .prose > * + * {
   margin-top: 18px;
@@ -680,7 +686,7 @@
   padding: 8px 8px 8px 16px;
   background: var(--t-bar);
   border-bottom: 1px solid var(--t-line);
-  font: 500 11.5px/1 var(--mono);
+  font: 500 12px/1 var(--mono);
   color: var(--t-mfg);
 }
 .gcode-bar .cbtn {
@@ -692,7 +698,7 @@
   padding: 16px 18px;
   overflow-x: auto;
   background: var(--t-bg);
-  font: 13.5px/1.75 var(--mono);
+  font: 13px/1.7 var(--mono);
   color: var(--t-fg);
 }
 .prose pre[data-language="sh"] .line::before,
@@ -774,7 +780,7 @@
   border-radius: 8px;
   border: 1px solid var(--line-control);
   background: var(--card);
-  font: 500 12.5px/1 var(--mono);
+  font: 500 12px/1 var(--mono);
   color: var(--fg2);
   transition:
     background-color 0.15s,
@@ -855,7 +861,7 @@
   display: block;
   padding: 7px 12px;
   border-left: 2px solid var(--line);
-  font-size: 13.5px;
+  font-size: 14px;
   color: var(--mfg);
   text-decoration: none;
   transition:
@@ -876,7 +882,7 @@
   align-items: center;
   gap: 6px;
   margin-top: 16px;
-  font-size: 13.5px;
+  font-size: 14px;
   font-weight: 600;
   color: var(--signal-ink);
   text-decoration: none;
@@ -927,7 +933,7 @@
     min-width: 0;
   }
   .toc-current {
-    font: 500 12px/1 var(--mono);
+    font: 500 12px/1.35 var(--mono);
     color: var(--signal-ink);
     white-space: nowrap;
     overflow: hidden;
