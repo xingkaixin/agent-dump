@@ -1,9 +1,10 @@
 use crate::compat::value::{integer, text};
 use serde_json::Value;
 use std::fmt::Write as _;
+use std::io::{BufRead, Read};
 use std::sync::LazyLock;
 
-const SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+pub const SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 
 pub struct Log {
     pub header: Value,
@@ -105,7 +106,7 @@ pub fn is_packed(row: &Value) -> bool {
 
 /// The first sequence number of a record and how many events it stands for;
 /// a packed row holds a run of streamed `assistant/chunk` events.
-fn span(row: &Value) -> Option<(i64, i64)> {
+pub fn span(row: &Value) -> Option<(i64, i64)> {
     if !is_packed(row) {
         let valid = !text(&row["type"]).is_empty()
             && is_count(&row["seq"])
@@ -176,6 +177,110 @@ pub fn read(path: &std::path::Path) -> crate::Result<Option<Log>> {
         records.extend(frame.split('\n'));
     }
     Ok(decode(records.into_iter()))
+}
+
+/// Streams a DSH log line-by-line (or one zstd frame at a time), initializing
+/// caller state `S` from the validated header before decoding remaining lines.
+/// Returns `Ok(Some((header, state)))` only if the header and every line
+/// succeed.
+pub fn stream_lines<S>(
+    path: &std::path::Path,
+    init: impl FnOnce(&Value) -> Option<S>,
+    mut on_line: impl FnMut(&mut S, &str) -> bool,
+) -> crate::Result<Option<(Value, S)>> {
+    let compressed = path
+        .file_name()
+        .and_then(|name| generation(&name.to_string_lossy()))
+        .is_some_and(|(_, compressed)| compressed);
+    if !compressed {
+        let file = crate::storage::source_io::open(path)?;
+        let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+        let mut buf = Vec::new();
+        let read = crate::storage::source_io::at(
+            path,
+            reader.read_until(b'\n', &mut buf),
+        )?;
+        if read == 0 || buf.last() != Some(&b'\n') {
+            return Ok(None);
+        }
+        let first = String::from_utf8_lossy(&buf[..buf.len() - 1]);
+        let Ok(header) = serde_json::from_str::<Value>(&first) else {
+            return Ok(None);
+        };
+        if !valid_header(&header) {
+            return Ok(None);
+        }
+        let Some(mut state) = init(&header) else {
+            return Ok(None);
+        };
+        loop {
+            buf.clear();
+            let n = crate::storage::source_io::at(
+                path,
+                reader.read_until(b'\n', &mut buf),
+            )?;
+            if n == 0 || buf.last() != Some(&b'\n') {
+                break;
+            }
+            let line = String::from_utf8_lossy(&buf[..buf.len() - 1]);
+            if !on_line(&mut state, &line) {
+                return Ok(None);
+            }
+        }
+        return Ok(Some((header, state)));
+    }
+
+    let file = crate::storage::source_io::open(path)?;
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    let mut frame = Vec::new();
+    let mut header_state: Option<(Value, S)> = None;
+    let mut init = Some(init);
+    let mut frame_index = 0usize;
+    loop {
+        if crate::storage::source_io::at(path, reader.fill_buf())?.is_empty() {
+            break;
+        }
+        frame.clear();
+        let decoded = ruzstd::decoding::StreamingDecoder::new(&mut reader)
+            .map_err(std::io::Error::other)
+            .and_then(|mut decoder| decoder.read_to_end(&mut frame));
+        if decoded.is_err() {
+            if reader.fill_buf().is_ok_and(<[u8]>::is_empty) {
+                break;
+            }
+            return Ok(None);
+        }
+        let text = String::from_utf8_lossy(&frame);
+        let Some(body) = text.strip_suffix('\n') else {
+            return Ok(None);
+        };
+        if frame_index == 0 {
+            if body.contains('\n') {
+                return Ok(None);
+            }
+            let Ok(header) = serde_json::from_str::<Value>(body) else {
+                return Ok(None);
+            };
+            if !valid_header(&header) {
+                return Ok(None);
+            }
+            let Some(state) = init.take().unwrap()(&header) else {
+                return Ok(None);
+            };
+            header_state = Some((header, state));
+        } else {
+            let Some((_, state)) = header_state.as_mut() else {
+                return Ok(None);
+            };
+            for line in body.split('\n') {
+                if !on_line(state, line) {
+                    return Ok(None);
+                }
+            }
+        }
+        frame_index += 1;
+    }
+    Ok(header_state)
 }
 
 fn decode<'a>(mut lines: impl Iterator<Item = &'a str>) -> Option<Log> {

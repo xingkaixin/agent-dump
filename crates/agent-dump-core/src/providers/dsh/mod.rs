@@ -107,20 +107,14 @@ impl Dsh {
     }
 
     fn scan(sessions: &Path, path: &Path) -> crate::Result<Option<Session>> {
-        let Some(log) =
-            log::read(path)?.filter(|log| filed(sessions, path, &log.header))
+        let Some((header, meta)) = transcript::scan_meta(path, |header| {
+            filed(sessions, path, header)
+        })?
         else {
             return Ok(None);
         };
-        let Some(transcript) = transcript::project(&log, None) else {
-            return Ok(None);
-        };
-        if transcript.messages.is_empty() {
-            return Ok(None);
-        }
-        let header = &log.header;
         let directory = text(&header["cwd"]).to_owned();
-        let title = transcript
+        let title = meta
             .title
             .as_deref()
             .and_then(transcript::title)
@@ -128,14 +122,14 @@ impl Dsh {
             .unwrap_or_else(|| "Untitled Session".into());
         Ok(Some(Session {
             directory,
-            model: transcript.model.unwrap_or_default(),
-            message_count: Some(transcript.messages.len()),
+            model: meta.model.unwrap_or_default(),
+            message_count: Some(meta.message_count),
             ..Session::new(
                 text(&header["id"]).to_owned(),
                 title,
                 path.to_owned(),
                 timestamp(integer(&header["createdAt"]))?,
-                timestamp(transcript.updated)?,
+                timestamp(meta.updated)?,
             )
         }))
     }
@@ -169,16 +163,19 @@ impl Provider for Dsh {
     ) -> crate::Result<Discovery> {
         let files = self.files()?;
         let sessions = self.roots.base.clone().unwrap_or_default();
-        let mut seen = HashSet::new();
-        file_sessions::discover_uncached(
+        let mut discovery = file_sessions::discover(
+            "dsh",
             files,
             window,
             true,
             |path| Self::scan(&sessions, path),
-            |_, session, _| {
-                Ok(session.filter(|session| seen.insert(session.id.clone())))
-            },
-        )
+            |_, session, _| Ok(session),
+        )?;
+        let mut seen = HashSet::with_capacity(discovery.sessions.len());
+        discovery
+            .sessions
+            .retain(|session| seen.insert(session.id.clone()));
+        Ok(discovery)
     }
 
     fn find(
@@ -189,7 +186,9 @@ impl Provider for Dsh {
         let files = self.files()?;
         let sessions = self.roots.base.clone();
         let directory = log::encode(id);
-        file_sessions::find(
+        let sessions_ref = sessions.as_deref().unwrap_or_else(|| Path::new(""));
+        file_sessions::find_cached(
+            "dsh",
             sessions.as_deref(),
             files,
             id,
@@ -200,10 +199,8 @@ impl Provider for Dsh {
                         .is_some_and(|directory| name == directory)
                 })
             },
-            |path| {
-                let sessions = sessions.as_deref();
-                Self::scan(sessions.unwrap_or_else(|| Path::new("")), path)
-            },
+            |path| Self::scan(sessions_ref, path),
+            |_, session| Ok(session),
         )
     }
 
@@ -248,5 +245,202 @@ impl Provider for Dsh {
 
     fn select_source(&mut self) -> crate::Result<Option<&Path>> {
         self.roots.select()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::discovery_cache::DiscoveryCache;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn zstd_raw_frame(data: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x28, 0xB5, 0x2F, 0xFD, 0xA0];
+        let len = u32::try_from(data.len()).unwrap();
+        out.extend_from_slice(&len.to_le_bytes());
+        let block = 1_u32 | (len << 3);
+        out.extend_from_slice(&block.to_le_bytes()[..3]);
+        out.extend_from_slice(data);
+        out
+    }
+
+    #[test]
+    fn scan_meta_matches_full_project_for_plain_zstd_packed_and_seeded_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        let base_records = vec![
+            json!({
+                "type": "session",
+                "version": 2,
+                "id": "s-zstd",
+                "cwd": "/work/dsh",
+                "createdAt": 1_768_478_400_000_i64,
+                "delegationDepth": 0,
+                "isSeeded": true
+            }),
+            json!({
+                "type": "session/title",
+                "seq": 0,
+                "time": 1_768_478_401_000_i64,
+                "data": {"title": "Inherited title"}
+            }),
+            json!({
+                "type": "session/end-seed",
+                "seq": 1,
+                "time": 1_768_478_402_000_i64,
+                "data": {"inherited": true}
+            }),
+            json!({
+                "type": "request/context",
+                "seq": 2,
+                "time": 1_768_478_403_000_i64,
+                "data": {"provider": "deepseek", "model": "deepseek-chat"}
+            }),
+            json!({
+                "type": "user/message",
+                "seq": 3,
+                "time": 1_768_478_404_000_i64,
+                "surfaceOp": "append",
+                "data": {
+                    "id": "u1",
+                    "source": {"kind": "user"},
+                    "content": [{"type": "text", "text": "Hello DSH"}]
+                }
+            }),
+            json!({
+                "type": "assistant/message",
+                "seq": 4,
+                "time": 1_768_478_405_000_i64,
+                "surfaceOp": "append",
+                "data": {
+                    "turn": 1,
+                    "step": 1,
+                    "message": {
+                        "id": "a1",
+                        "source": {"provider": "deepseek", "model": "deepseek-r1"},
+                        "content": [{"type": "tool-call", "id": "call-1", "name": "read", "arguments": {}}]
+                    }
+                }
+            }),
+            json!({
+                "type": "tool/call",
+                "seq": 5,
+                "time": 1_768_478_406_000_i64,
+                "data": {"callId": "call-1", "name": "read", "arguments": {}}
+            }),
+            json!({
+                "type": "tool/result",
+                "seq": 6,
+                "time": 1_768_478_407_000_i64,
+                "surfaceOp": "append",
+                "data": {
+                    "message": {
+                        "source": {"kind": "tool", "callId": "call-1"},
+                        "content": [{"type": "tool-result", "toolCallId": "call-1", "content": [{"type": "text", "text": "ok"}]}]
+                    }
+                }
+            }),
+            json!({
+                "type": "text-chunks",
+                "seq0": 7,
+                "time0": 1_768_478_408_000_i64,
+                "data": {"turn": 2, "step": 1, "index": 0, "texts": ["Part ", "two"], "dt": [500]}
+            }),
+        ];
+        let project = log::project("/work/dsh").unwrap();
+        let encoded = log::encode("s-zstd").unwrap();
+        let sdir = sessions.join(&project).join(&encoded);
+        std::fs::create_dir_all(&sdir).unwrap();
+        let zstd_path = sdir.join("session.v2.jsonl.zstd");
+        let mut bytes = Vec::new();
+        for rec in &base_records {
+            let mut line = rec.to_string().into_bytes();
+            line.push(b'\n');
+            bytes.extend_from_slice(&zstd_raw_frame(&line));
+        }
+        // Append a torn zstd header to verify identical torn-frame recovery.
+        bytes.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD]);
+        std::fs::write(&zstd_path, bytes).unwrap();
+
+        let full_log = log::read(&zstd_path).unwrap().unwrap();
+        let full = transcript::project(&full_log, None).unwrap();
+        let (header, meta) = transcript::scan_meta(&zstd_path, |h| {
+            filed(&sessions, &zstd_path, h)
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(header, full_log.header);
+        assert_eq!(meta.message_count, full.messages.len());
+        assert_eq!(meta.title, full.title);
+        assert_eq!(meta.model, full.model);
+        assert_eq!(meta.updated, full.updated);
+    }
+
+    #[test]
+    fn discover_uses_cache_and_deduplicates_duplicate_session_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        let cache_path = dir.path().join("cache/discovery-cache.db");
+
+        let write_one = |cwd: &str| {
+            let project = log::project(cwd).unwrap();
+            let encoded = log::encode("dup-id").unwrap();
+            let path =
+                sessions.join(project).join(encoded).join("session.jsonl");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let content = format!(
+                "{}\n{}\n",
+                json!({
+                    "type": "session",
+                    "version": 0,
+                    "id": "dup-id",
+                    "cwd": cwd,
+                    "createdAt": 1_768_478_400_000_i64,
+                    "delegationDepth": 0
+                }),
+                json!({
+                    "type": "user/message",
+                    "seq": 0,
+                    "time": 1_768_478_401_000_i64,
+                    "surfaceOp": "append",
+                    "data": {
+                        "id": "u0",
+                        "source": {"kind": "user"},
+                        "content": [{"type": "text", "text": "Hi"}]
+                    }
+                }),
+            );
+            std::fs::write(&path, content).unwrap();
+            path
+        };
+
+        let p1 = write_one("/work/a");
+        let p2 = write_one("/work/b");
+        let scans = AtomicUsize::new(0);
+        for expected_scans in [2usize, 2usize] {
+            let mut discovery = file_sessions::discover_with_cache(
+                "dsh",
+                SourceFiles {
+                    paths: vec![p1.clone(), p2.clone()],
+                    failures: Vec::new(),
+                },
+                Window::All,
+                true,
+                DiscoveryCache::at(&cache_path),
+                |path| {
+                    scans.fetch_add(1, Ordering::Relaxed);
+                    Dsh::scan(&sessions, path)
+                },
+                |_, session, _| Ok(session),
+            )
+            .unwrap();
+            let mut seen = HashSet::with_capacity(discovery.sessions.len());
+            discovery
+                .sessions
+                .retain(|session| seen.insert(session.id.clone()));
+            assert_eq!(discovery.sessions.len(), 1);
+            assert_eq!(scans.load(Ordering::Relaxed), expected_scans);
+        }
     }
 }
