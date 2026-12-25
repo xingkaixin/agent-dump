@@ -33,10 +33,20 @@ struct IndexedRow {
     content_hash: Vec<u8>,
 }
 
+struct PendingSession<'a> {
+    group: usize,
+    session: &'a Session,
+    signature: String,
+    usage_fp: String,
+    size: u64,
+    known_content_hash: Option<[u8; 32]>,
+}
+
 struct PreparedText {
     raw: String,
     hash: [u8; 32],
     content_bytes: i64,
+    encoded: bool,
     cjk_title: String,
     cjk_content: String,
     trigram_title: String,
@@ -86,6 +96,10 @@ fn now() -> f64 {
 // Derived text a batch holds until its write transaction commits. Past this,
 // saving commits is not worth keeping more large transcripts alive.
 const BATCH_BYTES: usize = 64 << 20;
+const REBUILD_BATCH_BYTES: usize = 8 << 20;
+const UNKNOWN_EXPANDED_CAP: usize = BATCH_BYTES / 4;
+const BULK_DELETE_THRESHOLD: usize = 32;
+const BULK_DELETE_FORCE_THRESHOLD: usize = 128;
 const SCHEMA_VERSION: i64 = 7;
 const DAY_SECONDS: f64 = 86_400.0;
 const EXPIRY_SECONDS: f64 = 30.0 * DAY_SECONDS;
@@ -654,16 +668,260 @@ fn last_cleanup_at(connection: &Connection) -> crate::Result<Option<f64>> {
         .optional()?)
 }
 
+const fn should_bulk_rebuild(to_delete: usize, remaining: usize) -> bool {
+    remaining == 0
+        || (to_delete > BULK_DELETE_THRESHOLD
+            && (to_delete >= BULK_DELETE_FORCE_THRESHOLD
+                || to_delete.saturating_mul(8) >= remaining))
+}
+
+fn estimate_session_bytes(
+    source_path: &Path,
+    size: u64,
+    shared: usize,
+) -> usize {
+    if size == 0 {
+        return UNKNOWN_EXPANDED_CAP;
+    }
+    let compressed = crate::storage::zstd::compressed(source_path)
+        || source_path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("gz"));
+    let shared = shared.max(1) as u64;
+    let per_session = (size / shared).max(1);
+    if compressed {
+        usize::try_from(per_session)
+            .unwrap_or(UNKNOWN_EXPANDED_CAP)
+            .saturating_mul(5)
+            .clamp(4096, UNKNOWN_EXPANDED_CAP)
+    } else {
+        usize::try_from(per_session)
+            .unwrap_or(BATCH_BYTES)
+            .saturating_mul(2)
+            .max(4096)
+    }
+}
+
+fn clear_all_tables(connection: &Connection) -> crate::Result<()> {
+    connection.execute_batch(
+        "DELETE FROM index_state; \
+         DELETE FROM session_facets; \
+         DELETE FROM session_content; \
+         INSERT INTO sessions_fts(sessions_fts) VALUES('delete-all'); \
+         INSERT INTO sessions_fts_trigram(sessions_fts_trigram) \
+         VALUES('delete-all');",
+    )?;
+    Ok(())
+}
+
+fn rebuild_fts_from_content(connection: &Connection) -> crate::Result<()> {
+    connection.execute_batch(
+        "INSERT INTO sessions_fts(sessions_fts) VALUES('delete-all'); \
+         INSERT INTO sessions_fts_trigram(sessions_fts_trigram) \
+         VALUES('delete-all');",
+    )?;
+    let mut insert_fts = connection.prepare(
+        "INSERT INTO sessions_fts (rowid, agent_name, session_id, title, \
+         content) VALUES (?, ?, ?, ?, ?)",
+    )?;
+    let mut insert_trigram = connection.prepare(
+        "INSERT INTO sessions_fts_trigram (rowid, agent_name, session_id, \
+         title, content) VALUES (?, ?, ?, ?, ?)",
+    )?;
+    let mut surviving = connection.prepare(
+        "SELECT s.fts_rowid, s.agent, s.session_id, c.title, c.content \
+         FROM index_state s \
+         JOIN session_content c ON c.fts_rowid = s.fts_rowid \
+         ORDER BY s.fts_rowid",
+    )?;
+    let mut rows = surviving.query([])?;
+    let max_workers =
+        std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
+    let mut batch: Vec<(i64, String, String, String, String)> = Vec::new();
+    let mut done = false;
+    while !done {
+        batch.clear();
+        let mut batch_bytes = 0usize;
+        loop {
+            let Some(row) = rows.next()? else {
+                done = true;
+                break;
+            };
+            let title: String = row.get(3)?;
+            let content: String = row.get(4)?;
+            batch_bytes = batch_bytes
+                .saturating_add(title.len())
+                .saturating_add(content.len());
+            batch.push((row.get(0)?, row.get(1)?, row.get(2)?, title, content));
+            if batch_bytes >= REBUILD_BATCH_BYTES {
+                break;
+            }
+        }
+        if batch.is_empty() {
+            break;
+        }
+        let workers = max_workers.min(batch.len());
+        if workers <= 1 {
+            let mut cjk_scratch = CjkScratch::default();
+            let mut trigram_scratch = TrigramScratch::default();
+            for (rowid, agent, session_id, title, content) in &batch {
+                let cjk_title = cjk_scratch.encode(title);
+                let cjk_content = cjk_scratch.encode(content);
+                let trigram_title = trigram_scratch.encode(title);
+                let trigram_content = trigram_scratch.encode(content);
+                insert_fts.execute(params![
+                    rowid,
+                    agent,
+                    session_id,
+                    cjk_title,
+                    cjk_content
+                ])?;
+                insert_trigram.execute(params![
+                    rowid,
+                    agent,
+                    session_id,
+                    trigram_title,
+                    trigram_content
+                ])?;
+            }
+            continue;
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let batch_ref = &batch;
+        std::thread::scope(|scope| -> crate::Result<()> {
+            let (sender, receiver) = std::sync::mpsc::sync_channel(workers * 2);
+            for _ in 0..workers {
+                let sender = sender.clone();
+                let next = &next;
+                scope.spawn(move || {
+                    let mut cjk_scratch = CjkScratch::default();
+                    let mut trigram_scratch = TrigramScratch::default();
+                    loop {
+                        let idx = next
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some((rowid, agent, session_id, title, content)) =
+                            batch_ref.get(idx)
+                        else {
+                            break;
+                        };
+                        let cjk_title = cjk_scratch.encode(title);
+                        let cjk_content = cjk_scratch.encode(content);
+                        let trigram_title = trigram_scratch.encode(title);
+                        let trigram_content = trigram_scratch.encode(content);
+                        if sender
+                            .send((
+                                idx,
+                                (
+                                    *rowid,
+                                    agent.as_str(),
+                                    session_id.as_str(),
+                                    cjk_title,
+                                    cjk_content,
+                                    trigram_title,
+                                    trigram_content,
+                                ),
+                            ))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(sender);
+            // FTS5 flushes its pending segment whenever rowids arrive out of
+            // order; draining in batch index order keeps rowids monotonic.
+            let mut ready = std::collections::BTreeMap::new();
+            let mut expected = 0usize;
+            for (idx, encoded) in receiver {
+                ready.insert(idx, encoded);
+                while let Some((
+                    rowid,
+                    agent,
+                    session_id,
+                    cjk_title,
+                    cjk_content,
+                    trigram_title,
+                    trigram_content,
+                )) = ready.remove(&expected)
+                {
+                    expected += 1;
+                    insert_fts.execute(params![
+                        rowid,
+                        agent,
+                        session_id,
+                        cjk_title,
+                        cjk_content
+                    ])?;
+                    insert_trigram.execute(params![
+                        rowid,
+                        agent,
+                        session_id,
+                        trigram_title,
+                        trigram_content
+                    ])?;
+                }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 fn run_expiry_cleanup(
     connection: &Connection,
     current: f64,
 ) -> crate::Result<()> {
-    let expired: Vec<i64> = connection
-        .prepare("SELECT fts_rowid FROM index_state WHERE last_seen_at < ?")?
-        .query_map([current - EXPIRY_SECONDS], |r| r.get(0))?
-        .collect::<Result<_, _>>()?;
-    for rowid in expired {
-        delete(connection, rowid)?;
+    let cutoff = current - EXPIRY_SECONDS;
+    let expired_count = usize::try_from(
+        connection
+            .query_row(
+                "SELECT COUNT(*) FROM index_state WHERE last_seen_at < ?",
+                [cutoff],
+                |r| r.get::<_, i64>(0),
+            )?
+            .max(0),
+    )
+    .unwrap_or(usize::MAX);
+    if expired_count > 0 {
+        let total = usize::try_from(
+            connection
+                .query_row("SELECT COUNT(*) FROM index_state", [], |r| {
+                    r.get::<_, i64>(0)
+                })?
+                .max(0),
+        )
+        .unwrap_or(usize::MAX);
+        let remaining = total.saturating_sub(expired_count);
+        if remaining == 0 {
+            clear_all_tables(connection)?;
+        } else if should_bulk_rebuild(expired_count, remaining) {
+            connection.execute(
+                "DELETE FROM session_facets WHERE fts_rowid IN \
+                 (SELECT fts_rowid FROM index_state WHERE last_seen_at < ?)",
+                [cutoff],
+            )?;
+            connection.execute(
+                "DELETE FROM session_content WHERE fts_rowid IN \
+                 (SELECT fts_rowid FROM index_state WHERE last_seen_at < ?)",
+                [cutoff],
+            )?;
+            connection.execute(
+                "DELETE FROM index_state WHERE last_seen_at < ?",
+                [cutoff],
+            )?;
+            rebuild_fts_from_content(connection)?;
+        } else {
+            let expired: Vec<i64> = connection
+                .prepare(
+                    "SELECT fts_rowid FROM index_state WHERE last_seen_at < ?",
+                )?
+                .query_map([cutoff], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            for rowid in expired {
+                delete(connection, rowid)?;
+            }
+        }
     }
     connection.execute(
         "INSERT OR REPLACE INTO index_meta (key, value) VALUES \
@@ -903,21 +1161,94 @@ impl SearchIndex {
         if providers.is_empty() {
             return Ok(());
         }
+        let mut unique: Vec<&str> = providers.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        let placeholders = vec!["?"; unique.len()].join(", ");
         let transaction = self.connection.transaction_with_behavior(
             rusqlite::TransactionBehavior::Immediate,
         )?;
-        let mut select = transaction
-            .prepare("SELECT fts_rowid FROM index_state WHERE agent = ?")?;
-        let mut rows = Vec::new();
-        for &provider in providers {
-            let mut ids = select.query([provider])?;
-            while let Some(r) = ids.next()? {
-                rows.push(r.get::<_, i64>(0)?);
-            }
+        let to_delete = usize::try_from(
+            transaction
+                .query_row(
+                    &format!(
+                        "SELECT COUNT(*) FROM index_state WHERE agent IN \
+                         ({placeholders})"
+                    ),
+                    rusqlite::params_from_iter(unique.iter().copied()),
+                    |r| r.get::<_, i64>(0),
+                )?
+                .max(0),
+        )
+        .unwrap_or(usize::MAX);
+        if to_delete == 0 {
+            transaction.commit()?;
+            return Ok(());
         }
-        drop(select);
-        for rowid in rows {
-            delete(&transaction, rowid)?;
+        let has_remaining = transaction
+            .query_row(
+                &format!(
+                    "SELECT 1 FROM index_state WHERE agent NOT IN \
+                     ({placeholders}) LIMIT 1"
+                ),
+                rusqlite::params_from_iter(unique.iter().copied()),
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !has_remaining {
+            clear_all_tables(&transaction)?;
+            transaction.commit()?;
+            return Ok(());
+        }
+        let total = usize::try_from(
+            transaction
+                .query_row("SELECT COUNT(*) FROM index_state", [], |r| {
+                    r.get::<_, i64>(0)
+                })?
+                .max(0),
+        )
+        .unwrap_or(usize::MAX);
+        let remaining = total.saturating_sub(to_delete);
+        if should_bulk_rebuild(to_delete, remaining) {
+            transaction.execute(
+                &format!(
+                    "DELETE FROM session_facets WHERE fts_rowid IN \
+                     (SELECT fts_rowid FROM index_state WHERE agent IN \
+                     ({placeholders}))"
+                ),
+                rusqlite::params_from_iter(unique.iter().copied()),
+            )?;
+            transaction.execute(
+                &format!(
+                    "DELETE FROM session_content WHERE fts_rowid IN \
+                     (SELECT fts_rowid FROM index_state WHERE agent IN \
+                     ({placeholders}))"
+                ),
+                rusqlite::params_from_iter(unique.iter().copied()),
+            )?;
+            transaction.execute(
+                &format!(
+                    "DELETE FROM index_state WHERE agent IN ({placeholders})"
+                ),
+                rusqlite::params_from_iter(unique.iter().copied()),
+            )?;
+            rebuild_fts_from_content(&transaction)?;
+        } else {
+            let mut select = transaction.prepare(&format!(
+                "SELECT fts_rowid FROM index_state WHERE agent IN \
+                 ({placeholders})"
+            ))?;
+            let rows: Vec<i64> = select
+                .query_map(
+                    rusqlite::params_from_iter(unique.iter().copied()),
+                    |r| r.get(0),
+                )?
+                .collect::<Result<_, _>>()?;
+            drop(select);
+            for rowid in rows {
+                delete(&transaction, rowid)?;
+            }
         }
         transaction.commit()?;
         Ok(())
@@ -970,12 +1301,11 @@ impl SearchIndex {
         let observed = now();
         let collect_usage = usage_cache.is_some();
         let mut stat_cache = HashMap::new();
-        let mut indexed_by_group: Vec<HashMap<String, (String, f64)>> =
+        let mut indexed_by_group: Vec<HashSet<String>> =
             Vec::with_capacity(groups.len());
-        let mut pending: Vec<(usize, &Session, String, String, u64)> =
-            Vec::new();
+        let mut pending: Vec<PendingSession<'_>> = Vec::new();
         let mut load_stmt = self.connection.prepare(
-            "SELECT session_id, updated_signature, last_seen_at \
+            "SELECT session_id, updated_signature, last_seen_at, content_hash \
              FROM index_state WHERE agent = ?",
         )?;
         let mut stale_stmt = self.connection.prepare(
@@ -984,11 +1314,16 @@ impl SearchIndex {
              json_each(?))",
         )?;
         for (g, group) in groups.iter().enumerate() {
-            let indexed: HashMap<String, (String, f64)> = load_stmt
-                .query_map([group.info.name], |r| {
-                    Ok((r.get(0)?, (r.get(1)?, r.get(2)?)))
-                })?
-                .collect::<Result<_, _>>()?;
+            let indexed: HashMap<String, (String, f64, Option<[u8; 32]>)> =
+                load_stmt
+                    .query_map([group.info.name], |r| {
+                        let hash: Vec<u8> = r.get(3)?;
+                        Ok((
+                            r.get(0)?,
+                            (r.get(1)?, r.get(2)?, hash.try_into().ok()),
+                        ))
+                    })?
+                    .collect::<Result<_, _>>()?;
             // Rows expire after 30 unseen days. Skipping the UPDATE when no
             // row is stale avoids acquiring a SQLite write lock on warm searches.
             let stale_seen: Vec<&str> = group
@@ -997,7 +1332,7 @@ impl SearchIndex {
                 .filter_map(|session| {
                     indexed
                         .get(&session.id)
-                        .is_some_and(|&(_, last_seen)| {
+                        .is_some_and(|&(_, last_seen, _)| {
                             last_seen < observed - DAY_SECONDS
                         })
                         .then_some(session.id.as_str())
@@ -1024,9 +1359,8 @@ impl SearchIndex {
                 {
                     signature.push_str(version);
                 }
-                if indexed
-                    .get(&session.id)
-                    .is_none_or(|(old_sig, _)| *old_sig != signature)
+                let existing = indexed.get(&session.id);
+                if existing.is_none_or(|(old_sig, _, _)| *old_sig != signature)
                 {
                     let size = stat_cache
                         .get(&session.source_path)
@@ -1037,7 +1371,15 @@ impl SearchIndex {
                     } else {
                         String::new()
                     };
-                    pending.push((g, session, signature, usage_fp, size));
+                    pending.push(PendingSession {
+                        group: g,
+                        session,
+                        signature,
+                        usage_fp,
+                        size,
+                        known_content_hash: existing
+                            .and_then(|(_, _, hash)| *hash),
+                    });
                 }
             }
             let group_pending = pending.len() - start_len;
@@ -1055,7 +1397,7 @@ impl SearchIndex {
                     )
                 )?;
             }
-            indexed_by_group.push(indexed);
+            indexed_by_group.push(indexed.into_keys().collect());
         }
         drop(load_stmt);
         drop(stale_stmt);
@@ -1063,41 +1405,32 @@ impl SearchIndex {
             return Ok(vec![(0, Vec::new()); groups.len()]);
         }
         let mut seen_keys = HashSet::with_capacity(pending.len());
-        let has_duplicates = pending.iter().any(|&(g, session, _, _, _)| {
-            !seen_keys.insert((g, session.id.as_str()))
+        let has_duplicates = pending.iter().any(|item| {
+            !seen_keys.insert((item.group, item.session.id.as_str()))
         });
         let mut path_counts: HashMap<&Path, usize> = HashMap::new();
-        for &(_, session, _, _, _) in &pending {
+        for item in &pending {
             *path_counts
-                .entry(session.source_path.as_path())
+                .entry(item.session.source_path.as_path())
                 .or_insert(0) += 1;
         }
         let estimated_bytes: Vec<usize> = pending
             .iter()
-            .map(|&(_, session, _, _, size)| {
-                let unknown_expanded = size == 0
-                    || crate::storage::zstd::compressed(&session.source_path)
-                    || session
-                        .source_path
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("gz"));
-                if unknown_expanded {
-                    return BATCH_BYTES;
-                }
+            .map(|item| {
                 let shared = path_counts
-                    .get(session.source_path.as_path())
+                    .get(item.session.source_path.as_path())
                     .copied()
-                    .unwrap_or(1)
-                    .max(1) as u64;
-                usize::try_from(size / shared)
-                    .unwrap_or(BATCH_BYTES)
-                    .saturating_mul(2)
-                    .max(4096)
+                    .unwrap_or(1);
+                estimate_session_bytes(
+                    &item.session.source_path,
+                    item.size,
+                    shared,
+                )
             })
             .collect();
         let mut dispatch: Vec<usize> = (0..pending.len()).collect();
         if !has_duplicates {
-            dispatch.sort_by(|&a, &b| pending[b].4.cmp(&pending[a].4));
+            dispatch.sort_by(|&a, &b| pending[b].size.cmp(&pending[a].size));
         }
         let mut added = vec![0usize; groups.len()];
         let mut failed_by_idx: Vec<(usize, usize, String)> = Vec::new();
@@ -1140,7 +1473,9 @@ impl SearchIndex {
                         else {
                             break;
                         };
-                        let (g, session, _, _, _) = pending[idx];
+                        let item = &pending[idx];
+                        let g = item.group;
+                        let session = item.session;
                         let mut diagnostics = Vec::new();
                         let prepared = groups[g]
                             .provider
@@ -1159,13 +1494,30 @@ impl SearchIndex {
                                         .saturating_add(raw.len()),
                                 )
                                 .unwrap_or(i64::MAX);
-                                let cjk_title =
-                                    cjk_scratch.encode(&session.title);
-                                let cjk_content = cjk_scratch.encode(&raw);
-                                let trigram_title =
-                                    trigram_scratch.encode(&session.title);
-                                let trigram_content =
-                                    trigram_scratch.encode(&raw);
+                                let skip_encode = !has_duplicates
+                                    && item
+                                        .known_content_hash
+                                        .is_some_and(|prev| prev == hash);
+                                let (
+                                    cjk_title,
+                                    cjk_content,
+                                    trigram_title,
+                                    trigram_content,
+                                ) = if skip_encode {
+                                    (
+                                        String::new(),
+                                        String::new(),
+                                        String::new(),
+                                        String::new(),
+                                    )
+                                } else {
+                                    (
+                                        cjk_scratch.encode(&session.title),
+                                        cjk_scratch.encode(&raw),
+                                        trigram_scratch.encode(&session.title),
+                                        trigram_scratch.encode(&raw),
+                                    )
+                                };
                                 let facets = SessionFacets::extract(
                                     groups[g].info.name,
                                     session,
@@ -1181,6 +1533,7 @@ impl SearchIndex {
                                     raw,
                                     hash,
                                     content_bytes,
+                                    encoded: !skip_encode,
                                     cjk_title,
                                     cjk_content,
                                     trigram_title,
@@ -1251,6 +1604,8 @@ impl SearchIndex {
                 "INSERT INTO sessions_fts_trigram (rowid, agent_name, \
                  session_id, title, content) VALUES (?, ?, ?, ?, ?)",
             )?;
+            let mut fallback_cjk: Option<CjkScratch> = None;
+            let mut fallback_trigram: Option<TrigramScratch> = None;
             for (idx, reserved, prepared, diagnostics) in receiver {
                 let _release = BudgetPermit {
                     budget: &budget,
@@ -1265,8 +1620,11 @@ impl SearchIndex {
                     in_tx = true;
                 }
                 let step = (|| -> crate::Result<()> {
-                    let (g, session, ref signature, ref usage_fp, _) =
-                        pending[idx];
+                    let item = &pending[idx];
+                    let g = item.group;
+                    let session = item.session;
+                    let signature = &item.signature;
+                    let usage_fp = &item.usage_fp;
                     let info = groups[g].info;
                     let latest = select_latest
                         .query_row(params![info.name, session.id], |r| {
@@ -1281,7 +1639,7 @@ impl SearchIndex {
                     if latest.as_ref().is_some_and(|row| {
                         row.signature == *signature || row.observed > observed
                     }) || (latest.is_none()
-                        && indexed_by_group[g].contains_key(&session.id))
+                        && indexed_by_group[g].contains(&session.id))
                     {
                         return Ok(());
                     }
@@ -1346,6 +1704,30 @@ impl SearchIndex {
                         models_json
                     ])?;
                     if changed {
+                        let (
+                            cjk_title,
+                            cjk_content,
+                            trigram_title,
+                            trigram_content,
+                        ) = if prepared.encoded {
+                            (
+                                prepared.cjk_title,
+                                prepared.cjk_content,
+                                prepared.trigram_title,
+                                prepared.trigram_content,
+                            )
+                        } else {
+                            let cjk = fallback_cjk
+                                .get_or_insert_with(CjkScratch::default);
+                            let tri = fallback_trigram
+                                .get_or_insert_with(TrigramScratch::default);
+                            (
+                                cjk.encode(&session.title),
+                                cjk.encode(&prepared.raw),
+                                tri.encode(&session.title),
+                                tri.encode(&prepared.raw),
+                            )
+                        };
                         insert_content.execute(params![
                             rowid,
                             session.title,
@@ -1355,15 +1737,15 @@ impl SearchIndex {
                             rowid,
                             info.name,
                             session.id,
-                            prepared.cjk_title,
-                            prepared.cjk_content
+                            cjk_title,
+                            cjk_content
                         ])?;
                         insert_trigram.execute(params![
                             rowid,
                             info.name,
                             session.id,
-                            prepared.trigram_title,
-                            prepared.trigram_content
+                            trigram_title,
+                            trigram_content
                         ])?;
                     }
                     if let Some(usage) = prepared.usage {
@@ -1465,60 +1847,25 @@ impl SearchIndex {
         } else {
             format!(" AND {}", predicates.join(" AND "))
         };
-        let row_matches = |row: &rusqlite::Row<'_>| -> crate::Result<bool> {
-            if let Some(needles) = &query.files {
-                let raw = row.get_ref(2)?.as_str()?;
-                let paths: Vec<String> = serde_json::from_str(raw)?;
-                if !crate::query::matches_any_substring(&paths, needles) {
-                    return Ok(false);
-                }
-            }
-            if let Some(needles) = &query.models {
-                let raw = row.get_ref(3)?.as_str()?;
-                let models: Vec<String> = serde_json::from_str(raw)?;
-                if !crate::query::matches_any_substring(&models, needles) {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        };
-        let mut matched = HashSet::new();
-        if keys.len() > 64 {
-            let mut agents: Vec<&str> =
-                keys.iter().map(|(provider, _)| provider.as_str()).collect();
-            agents.sort_unstable();
-            agents.dedup();
-            let placeholders = vec!["?"; agents.len()].join(", ");
-            let sql = format!(
-                "SELECT s.agent, s.session_id, f.files_json, f.models_json \
-                 FROM index_state s JOIN session_facets f ON f.fts_rowid = \
-                 s.fts_rowid WHERE s.agent IN ({placeholders}){facet_clause}"
-            );
-            let mut statement = self.connection.prepare(&sql)?;
-            let mut rows =
-                statement.query(rusqlite::params_from_iter(agents))?;
-            while let Some(row) = rows.next()? {
-                let key = (row.get::<_, String>(0)?, row.get::<_, String>(1)?);
-                if keys.contains(&key) && row_matches(row)? {
-                    matched.insert(key);
-                }
-            }
-            return Ok(matched);
-        }
-        let filters =
-            vec!["(s.agent = ? AND s.session_id = ?)"; keys.len()].join(" OR ");
         let sql = format!(
             "SELECT s.agent, s.session_id, f.files_json, f.models_json \
              FROM index_state s JOIN session_facets f ON f.fts_rowid = \
-             s.fts_rowid WHERE ({filters}){facet_clause}"
+             s.fts_rowid WHERE s.agent = ? AND s.session_id IN \
+             (SELECT value FROM json_each(?)){facet_clause}"
         );
         let mut statement = self.connection.prepare(&sql)?;
-        let mut rows = statement.query(rusqlite::params_from_iter(
-            keys.iter().flat_map(|(provider, id)| [provider, id]),
-        ))?;
-        while let Some(row) = rows.next()? {
-            if row_matches(row)? {
-                matched.insert((row.get(0)?, row.get(1)?));
+        let mut matched = HashSet::new();
+        for (agent, ids) in group_keys_by_agent(keys) {
+            let ids_json = serde_json::to_string(&ids)?;
+            let mut rows = statement.query(params![agent, ids_json])?;
+            while let Some(row) = rows.next()? {
+                if row_matches_json_facets(
+                    query,
+                    row.get_ref(2)?.as_str()?,
+                    row.get_ref(3)?.as_str()?,
+                )? {
+                    matched.insert((row.get(0)?, row.get(1)?));
+                }
             }
         }
         Ok(matched)
@@ -1529,12 +1876,44 @@ impl SearchIndex {
         query: &TextQuery,
         keys: &HashSet<(String, String)>,
     ) -> crate::Result<Vec<SearchResult>> {
+        self.search_impl(query, None, keys)
+    }
+
+    pub fn search_with_facets(
+        &self,
+        text: &TextQuery,
+        query: &Query,
+        keys: &HashSet<(String, String)>,
+    ) -> crate::Result<Vec<SearchResult>> {
+        let facets = query.has_facets().then_some(query);
+        self.search_impl(text, facets, keys)
+    }
+
+    fn search_impl(
+        &self,
+        query: &TextQuery,
+        facets: Option<&Query>,
+        keys: &HashSet<(String, String)>,
+    ) -> crate::Result<Vec<SearchResult>> {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
         let snapshot = self.connection.unchecked_transaction()?;
-        let (candidates, matched_docs) = match search_plan(query) {
-            SearchPlan::Fallback => return self.literal_search(query, keys),
+        let (mut candidates, matched_docs) = match search_plan(query) {
+            SearchPlan::Fallback => {
+                let results = if let Some(facet_query) = facets {
+                    let filtered = self.filter_facets(facet_query, keys)?;
+                    if filtered.is_empty() {
+                        Vec::new()
+                    } else {
+                        self.literal_search(query, &filtered)?
+                    }
+                } else {
+                    self.literal_search(query, keys)?
+                };
+                snapshot.commit()?;
+                return Ok(results);
+            }
             SearchPlan::Cjk(expression) => {
                 self.single_fts_candidates("sessions_fts", &expression, keys)?
             }
@@ -1550,6 +1929,39 @@ impl SearchIndex {
         if candidates.is_empty() {
             snapshot.commit()?;
             return Ok(Vec::new());
+        }
+        if let Some(facet_query) = facets {
+            let mut facet_stmt = snapshot.prepare(
+                "SELECT has_error, has_subagent, files_json, models_json \
+                 FROM session_facets WHERE fts_rowid = ?",
+            )?;
+            let mut filtered = Vec::with_capacity(candidates.len());
+            for candidate in candidates {
+                let mut rows = facet_stmt.query([candidate.rowid])?;
+                let matched = if let Some(row) = rows.next()? {
+                    let has_error: i64 = row.get(0)?;
+                    let has_subagent: i64 = row.get(1)?;
+                    (!facet_query.requires_error() || has_error != 0)
+                        && (!facet_query.requires_subagent()
+                            || has_subagent != 0)
+                        && row_matches_json_facets(
+                            facet_query,
+                            row.get_ref(2)?.as_str()?,
+                            row.get_ref(3)?.as_str()?,
+                        )?
+                } else {
+                    false
+                };
+                if matched {
+                    filtered.push(candidate);
+                }
+            }
+            drop(facet_stmt);
+            candidates = filtered;
+            if candidates.is_empty() {
+                snapshot.commit()?;
+                return Ok(Vec::new());
+            }
         }
         let total_docs = usize::try_from(
             snapshot
@@ -1681,53 +2093,15 @@ impl SearchIndex {
         keys: &HashSet<(String, String)>,
     ) -> crate::Result<Vec<SearchResult>> {
         let mut results = Vec::new();
-        if keys.len() > 64 {
-            let mut agents: Vec<&str> =
-                keys.iter().map(|(provider, _)| provider.as_str()).collect();
-            agents.sort_unstable();
-            agents.dedup();
-            let placeholders = vec!["?"; agents.len()].join(", ");
-            let sql = format!(
-                "SELECT s.agent, s.session_id, c.title, c.content FROM \
-                 index_state s JOIN session_content c ON c.fts_rowid = \
-                 s.fts_rowid WHERE s.agent IN ({placeholders})"
-            );
-            let mut statement = self.connection.prepare(&sql)?;
-            let mut rows =
-                statement.query(rusqlite::params_from_iter(agents))?;
-            while let Some(row) = rows.next()? {
-                let provider: String = row.get(0)?;
-                let id: String = row.get(1)?;
-                if !keys.contains(&(provider.clone(), id.clone())) {
-                    continue;
-                }
-                let title = row.get_ref(2)?.as_str()?;
-                let content = row.get_ref(3)?.as_str()?;
-                if let Some(evidence) = query.find(&[title, content]) {
-                    results.push(SearchResult {
-                        provider,
-                        id,
-                        snippet: evidence.snippet,
-                        rank: if evidence.title_matches { 1.0 } else { 0.0 },
-                    });
-                }
-            }
-            return Ok(results);
-        }
-        let keys: Vec<_> = keys.iter().collect();
-        for batch in keys.chunks(400) {
-            let filters =
-                vec!["(s.agent = ? AND s.session_id = ?)"; batch.len()]
-                    .join(" OR ");
-            let sql = format!(
-                "SELECT s.agent, s.session_id, c.title, c.content FROM \
-                 index_state s JOIN session_content c ON c.fts_rowid = \
-                 s.fts_rowid WHERE {filters}"
-            );
-            let mut statement = self.connection.prepare(&sql)?;
-            let mut rows = statement.query(rusqlite::params_from_iter(
-                batch.iter().flat_map(|(provider, id)| [provider, id]),
-            ))?;
+        let mut statement = self.connection.prepare(
+            "SELECT s.agent, s.session_id, c.title, c.content FROM \
+             index_state s JOIN session_content c ON c.fts_rowid = \
+             s.fts_rowid WHERE s.agent = ? AND s.session_id IN \
+             (SELECT value FROM json_each(?))",
+        )?;
+        for (agent, ids) in group_keys_by_agent(keys) {
+            let ids_json = serde_json::to_string(&ids)?;
+            let mut rows = statement.query(params![agent, ids_json])?;
             while let Some(row) = rows.next()? {
                 let title = row.get_ref(2)?.as_str()?;
                 let content = row.get_ref(3)?.as_str()?;
@@ -1743,6 +2117,39 @@ impl SearchIndex {
         }
         Ok(results)
     }
+}
+
+fn group_keys_by_agent(
+    keys: &HashSet<(String, String)>,
+) -> HashMap<&str, Vec<&str>> {
+    let mut grouped: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (provider, id) in keys {
+        grouped
+            .entry(provider.as_str())
+            .or_default()
+            .push(id.as_str());
+    }
+    grouped
+}
+
+fn row_matches_json_facets(
+    query: &Query,
+    files_json: &str,
+    models_json: &str,
+) -> crate::Result<bool> {
+    if let Some(needles) = &query.files {
+        let paths: Vec<String> = serde_json::from_str(files_json)?;
+        if !crate::query::matches_any_substring(&paths, needles) {
+            return Ok(false);
+        }
+    }
+    if let Some(needles) = &query.models {
+        let models: Vec<String> = serde_json::from_str(models_json)?;
+        if !crate::query::matches_any_substring(&models, needles) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
