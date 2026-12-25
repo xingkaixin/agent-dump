@@ -171,6 +171,64 @@ def check(face: Face, font: TTFont, chars: set[int]) -> None:
             raise SystemExit(f"{face.stem}: reserved name left")
 
 
+@dataclass(frozen=True)
+class FallbackFace:
+    family: str
+    sources: tuple[str, ...]
+    weight: str
+    size_adjust: str
+    ascent_override: str
+    descent_override: str
+
+
+FALLBACKS: dict[str, tuple[FallbackFace, ...]] = {
+    "Montserrat Variable": (
+        FallbackFace(
+            "Montserrat Fallback",
+            ("Arial",),
+            "100 500",
+            "112.5%",
+            "86.04%",
+            "22.31%",
+        ),
+        FallbackFace(
+            "Montserrat Fallback",
+            ("Arial Bold",),
+            "600 900",
+            "111%",
+            "87.21%",
+            "22.61%",
+        ),
+    ),
+    "IBM Plex Mono": (
+        FallbackFace(
+            "IBM Plex Mono Fallback",
+            ("Menlo", "Consolas", "Courier New"),
+            "100 900",
+            "99.66%",
+            "102.85%",
+            "27.59%",
+        ),
+    ),
+}
+
+
+def fallback_rule(fallback: FallbackFace, chars: set[int]) -> str:
+    src = ", ".join(f'local("{name}")' for name in fallback.sources)
+    return f"""@font-face {{
+  font-family: "{fallback.family}";
+  font-style: normal;
+  font-weight: {fallback.weight};
+  src: {src};
+  size-adjust: {fallback.size_adjust};
+  ascent-override: {fallback.ascent_override};
+  descent-override: {fallback.descent_override};
+  line-gap-override: 0%;
+  unicode-range: {format_ranges(chars)};
+}}
+"""
+
+
 def css_rule(face: Face, font: TTFont, file: str, chars: set[int]) -> str:
     font_format = "woff2-variations" if "fvar" in font else "woff2"
     return f"""@font-face {{
@@ -205,6 +263,7 @@ def main() -> None:
         old.unlink()
     rules = []
     rows = []
+    family_chars: dict[str, set[int]] = {}
     for face in FACES:
         entry = usage["families"][face.family]
         used = {ord(char) for char in entry["chars"] + usage["scriptChars"]}
@@ -212,6 +271,7 @@ def main() -> None:
         served = previously_served(face)
         core = served & (ASCII | TYPOGRAPHY | symbols)
         extension = served & (LATIN_1_AND_EXTENDED_A | used) - core
+        family_chars.setdefault(face.family, set()).update(core | extension)
         for part, chars in (("core", core), ("ext", extension)):
             font = build(face, sources[face], chars)
             check(face, font, chars)
@@ -219,6 +279,11 @@ def main() -> None:
             font.save(OUT / file)
             rules.append(css_rule(face, font, file, chars))
             rows.append(f"{file:20} {len(chars):4} chars {(OUT / file).stat().st_size:7} B")
+
+    for family, fallbacks in FALLBACKS.items():
+        if chars := family_chars.get(family):
+            for fallback in fallbacks:
+                rules.append(fallback_rule(fallback, chars))
 
     for name, text in licenses.items():
         (OUT / f"OFL-{name}.txt").write_bytes(text)

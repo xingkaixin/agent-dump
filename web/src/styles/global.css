@@ -84,11 +84,11 @@ a {
   --ease-out: cubic-bezier(0, 0, 0.2, 1);
   --ease-settle: cubic-bezier(0.22, 0.8, 0.36, 1);
   --sans:
-    "Montserrat Variable", -apple-system, "PingFang SC", "Hiragino Sans",
-    "Noto Sans SC", "Noto Sans JP", "Microsoft YaHei", sans-serif;
+    "Montserrat Variable", "Montserrat Fallback", -apple-system, "PingFang SC",
+    "Hiragino Sans", "Noto Sans SC", "Noto Sans JP", "Microsoft YaHei", sans-serif;
   --mono:
-    "IBM Plex Mono", "SF Mono", Menlo, Consolas, "PingFang SC",
-    "Hiragino Sans", "Noto Sans JP", monospace;
+    "IBM Plex Mono", "IBM Plex Mono Fallback", "SF Mono", Menlo, Consolas,
+    "PingFang SC", "Hiragino Sans", "Noto Sans JP", monospace;
   --sb-thumb: rgb(23 26 25 / 0.22);
   --sb-thumb-overlay: rgb(23 26 25 / 0.16);
   --sb-thumb-hover: rgb(23 26 25 / 0.38);
@@ -168,10 +168,15 @@ body {
 }
 h1,
 h2,
-h3 {
+h3,
+h4,
+dt {
   text-wrap: balance;
 }
-p {
+p,
+li,
+dd,
+blockquote {
   text-wrap: pretty;
 }
 code,
@@ -288,10 +293,16 @@ mark {
   overflow-wrap: anywhere;
 }
 .h2 {
-  font-weight: 300;
+  font-weight: 450;
   font-size: clamp(30px, 3.8vw, 50px);
   line-height: 1.12;
-  letter-spacing: -0.015em;
+  letter-spacing: -0.025em;
+}
+:is(:lang(zh), :lang(ja)) :is(.h1, .h2, .aud-h, .gh1, .gt) {
+  letter-spacing: -0.01em;
+}
+:is(:lang(zh), :lang(ja)) :is(.h2, .aud-h, .gh1, .gt) {
+  font-weight: 500;
 }
 .sub {
   color: var(--mfg);
@@ -717,7 +728,7 @@ html.js .hdr-overlay:not(.scrolled)::before {
   }
   .brand {
     gap: 8px;
-    font-size: 13.5px;
+    font-size: 14px;
   }
   .tools {
     gap: 6px;
@@ -850,7 +861,7 @@ html.js .hdr-overlay:not(.scrolled)::before {
     background: transparent;
   }
   .mdock.is-folded .mdock-tab.is-active .mdock-lbl {
-    font-size: 12.1px;
+    font-size: 12px;
   }
 
   /* guide detail prev/next bar */
@@ -923,9 +934,9 @@ html.js .hdr-overlay:not(.scrolled)::before {
     min-width: 0;
   }
   .mdock-pn-dir {
-    font: 600 9.5px/1.2 var(--mono);
+    font: 600 10px/1.2 var(--mono);
     text-transform: uppercase;
-    letter-spacing: 0.04em;
+    letter-spacing: 0.06em;
     color: var(--mfg);
   }
   .mdock-pn-ttl {
@@ -1175,7 +1186,7 @@ html.js .hdr-overlay:not(.scrolled)::before {
   gap: 12px;
 }
 .ftr-col a {
-  font-size: 13.5px;
+  font-size: 14px;
   color: rgb(232 243 237 / 0.8);
   text-decoration: none;
   transition: color 0.16s var(--ease-out);
