@@ -136,23 +136,40 @@ impl Conversation {
                     self.patch(update);
                 }
             }
-            for id in list(patch, "removeIds") {
-                if let Some(id) = id.as_str()
+            let remove_ids = list(patch, "removeIds");
+            if remove_ids.len() == 1 {
+                if let Some(id) = remove_ids[0].as_str()
                     && self.messages.remove(id).is_some()
                 {
                     self.order.retain(|existing| existing != id);
                 }
+            } else if !remove_ids.is_empty() {
+                let mut removed = HashSet::new();
+                for id in remove_ids {
+                    if let Some(id) = id.as_str()
+                        && self.messages.remove(id).is_some()
+                    {
+                        removed.insert(id);
+                    }
+                }
+                if !removed.is_empty() {
+                    self.order.retain(|existing| {
+                        !removed.contains(existing.as_str())
+                    });
+                }
             }
             if let Some(ids) = patch.get("orderIds").and_then(Value::as_array) {
-                let mut ordered = Vec::new();
+                let mut seen = HashSet::with_capacity(ids.len());
+                let mut ordered = Vec::with_capacity(ids.len());
                 for id in ids.iter().filter_map(Value::as_str) {
-                    if self.messages.contains_key(id) && !ordered.contains(&id)
-                    {
+                    if self.messages.contains_key(id) && seen.insert(id) {
                         ordered.push(id);
                     }
                 }
-                self.order.retain(|id| !ordered.contains(&id.as_str()));
-                self.order.extend(ordered.into_iter().map(str::to_owned));
+                if !ordered.is_empty() {
+                    self.order.retain(|id| !seen.contains(id.as_str()));
+                    self.order.extend(ordered.into_iter().map(str::to_owned));
+                }
             }
         } else if record.get("id").is_some_and(Value::is_string) {
             self.insert(Value::Object(record));
@@ -368,16 +385,30 @@ fn assistant(
         }
     }
     let records: Vec<&Value> = array(&raw["toolCalls"]).iter().collect();
-    let mut recorded = HashSet::new();
+    let record_by_id: Option<HashMap<&str, usize>> =
+        (records.len() > 8).then(|| {
+            let mut map = HashMap::with_capacity(records.len());
+            for (index, record) in records.iter().enumerate() {
+                if let Some(id) = record["id"].as_str() {
+                    map.entry(id).or_insert(index);
+                }
+            }
+            map
+        });
+    let mut recorded = vec![false; records.len()];
     for part in content {
         if let Some(call) = part.get("functionCall") {
             let record = call["id"].as_str().and_then(|id| {
-                records
-                    .iter()
-                    .position(|record| record["id"].as_str() == Some(id))
+                if let Some(map) = &record_by_id {
+                    map.get(id).copied()
+                } else {
+                    records
+                        .iter()
+                        .position(|record| record["id"].as_str() == Some(id))
+                }
             });
             if let Some(index) = record {
-                recorded.insert(index);
+                recorded[index] = true;
             }
             let call = record.map_or(call, |index| records[index]);
             message_parts.push(tool(call, time, later));
@@ -386,7 +417,7 @@ fn assistant(
         }
     }
     for (index, record) in records.iter().enumerate() {
-        if !recorded.contains(&index) {
+        if !recorded[index] {
             message_parts.push(tool(record, time, later));
         }
     }
@@ -656,21 +687,36 @@ impl MetaConversation {
             for (id, content) in patch.updates {
                 self.patch_content(&id, content);
             }
-            for id in patch.remove_ids {
-                if self.messages.remove(&id).is_some() {
-                    self.order.retain(|existing| existing != &id);
+            if patch.remove_ids.len() == 1 {
+                let id = &patch.remove_ids[0];
+                if self.messages.remove(id).is_some() {
+                    self.order.retain(|existing| existing != id);
+                }
+            } else if !patch.remove_ids.is_empty() {
+                let mut removed = HashSet::new();
+                for id in patch.remove_ids {
+                    if self.messages.remove(&id).is_some() {
+                        removed.insert(id);
+                    }
+                }
+                if !removed.is_empty() {
+                    self.order.retain(|existing| !removed.contains(existing));
                 }
             }
             if let Some(ids) = patch.order_ids {
-                let mut ordered = Vec::new();
-                for id in ids {
-                    if self.messages.contains_key(&id) && !ordered.contains(&id)
+                let mut seen = HashSet::with_capacity(ids.len());
+                let mut ordered = Vec::with_capacity(ids.len());
+                for id in &ids {
+                    if self.messages.contains_key(id.as_str())
+                        && seen.insert(id.as_str())
                     {
-                        ordered.push(id);
+                        ordered.push(id.as_str());
                     }
                 }
-                self.order.retain(|id| !ordered.contains(id));
-                self.order.extend(ordered);
+                if !ordered.is_empty() {
+                    self.order.retain(|id| !seen.contains(id.as_str()));
+                    self.order.extend(ordered.into_iter().map(str::to_owned));
+                }
             }
         } else if let Some(id) = record.id {
             self.insert(id, record.message);
@@ -2266,5 +2312,47 @@ mod tests {
         assert_eq!(meta.id, "pretty-1");
         assert_eq!(meta.message_count, 100);
         assert_eq!(meta.model.as_deref(), Some("gemini-2.5-pro"));
+    }
+
+    #[test]
+    fn large_patch_order_ids_and_remove_ids_preserve_order_and_parity() {
+        let mut lines = vec![json!({
+            "sessionId": "patch-large",
+            "projectHash": "h",
+            "startTime": "2026-01-15T12:00:00.000Z"
+        })];
+        let n = 1000usize;
+        for i in 0..n {
+            lines.push(json!({
+                "id": format!("m{i}"),
+                "type": if i % 2 == 0 { "user" } else { "gemini" },
+                "timestamp": "2026-01-15T12:00:01.000Z",
+                "content": format!("msg {i}")
+            }));
+        }
+        let remove_ids: Vec<Value> = (0..n)
+            .filter(|i| i % 5 == 0)
+            .map(|i| json!(format!("m{i}")))
+            .collect();
+        let mut order_ids: Vec<Value> = (0..n)
+            .rev()
+            .filter(|i| i % 5 != 0)
+            .map(|i| json!(format!("m{i}")))
+            .collect();
+        // Include duplicates and unknown IDs to verify exact deduplication.
+        order_ids.push(json!("m1"));
+        order_ids.push(json!("nonexistent"));
+        lines.push(json!({
+            "$patch": {
+                "removeIds": remove_ids,
+                "orderIds": order_ids
+            }
+        }));
+        let raw = jsonl(&lines);
+        assert_parity(&raw);
+        let chat = parse(&raw, || Ok(fallback_time())).unwrap().unwrap();
+        assert_eq!(chat.messages.len(), n - n / 5);
+        assert_eq!(chat.messages.first().unwrap().id, format!("m{}", n - 1));
+        assert_eq!(chat.messages.last().unwrap().id, "m1");
     }
 }
