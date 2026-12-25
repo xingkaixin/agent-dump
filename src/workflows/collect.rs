@@ -237,7 +237,8 @@ pub fn run(
         zh,
         warnings,
     )?;
-    let Some(scan) = discover(operation, since, &collect, zh, out, warnings)?
+    let Some(scan) =
+        discover(operation, since, until, &collect, zh, out, warnings)?
     else {
         return Ok(false);
     };
@@ -602,6 +603,7 @@ fn load_config(
 fn discover(
     operation: &Operation,
     since: Date,
+    until: Date,
     collect: &CollectConfig,
     zh: bool,
     out: &mut impl Write,
@@ -627,6 +629,13 @@ fn discover(
         return Ok(None);
     }
     for group in &mut scan.groups {
+        group.sessions.retain(|session| {
+            crate::collect::sessions::within_upper_bound(
+                session.created_at,
+                session.updated_at,
+                until,
+            )
+        });
         let denied: Vec<_> = collect
             .denies
             .get(group.info.name)
