@@ -8,7 +8,7 @@ pub mod transcript;
 
 use crate::output::i18n::t;
 use crate::query::text::{Mode, whitespace};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, PathBuf};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -533,6 +533,27 @@ impl Query {
         !directory.trim().is_empty()
             && project_path(directory)
                 .is_ok_and(|p| p.starts_with(scope) || scope.starts_with(p))
+    }
+
+    pub(crate) fn includes_path_cached<'a>(
+        &self,
+        directory: &'a str,
+        cache: &mut HashMap<&'a str, bool>,
+    ) -> bool {
+        let Some(scope) = &self.path else {
+            return true;
+        };
+        let trimmed = directory.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if let Some(&matched) = cache.get(trimmed) {
+            return matched;
+        }
+        let matched = project_path(trimmed)
+            .is_ok_and(|p| p.starts_with(scope) || scope.starts_with(p));
+        cache.insert(trimmed, matched);
+        matched
     }
     pub fn summary(&self, zh: bool) -> String {
         if self.time_field == TimeField::Updated

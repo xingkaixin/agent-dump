@@ -918,3 +918,330 @@ fn indexed_facet_filters_match_in_memory_facets_across_dimensions() {
         );
     }
 }
+
+#[test]
+fn clear_many_full_and_partial_keep_tables_and_fts_consistent() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut index =
+        SearchIndex::at(&directory.path().join("index.db")).unwrap();
+    let claude_info = &crate::providers::registry::for_name("claudecode")
+        .unwrap()
+        .info;
+
+    let codex_sessions: Vec<_> = (0..50)
+        .map(|i| session(directory.path(), &format!("cx-{i:03}"), 1))
+        .collect();
+    let claude_sessions: Vec<_> = (0..20)
+        .map(|i| session(directory.path(), &format!("cc-{i:03}"), 1))
+        .collect();
+    let codex_reader =
+        Reader(|s: &Session| Ok(format!("codexonly 仅限甲 {}", s.id)));
+    let claude_reader =
+        Reader(|s: &Session| Ok(format!("claudeonly 仅限乙 {}", s.id)));
+
+    update(&mut index, &codex_reader, &codex_sessions);
+    index
+        .update(
+            claude_info,
+            &claude_reader,
+            &claude_sessions,
+            false,
+            &mut Vec::new(),
+        )
+        .unwrap();
+
+    // Partial clear exceeding BULK_DELETE_THRESHOLD triggers bulk rebuild.
+    index.clear_many(&["codex"]).unwrap();
+
+    for table in ["index_state", "session_content", "session_facets"] {
+        let count: i64 = index
+            .connection
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 20, "table {table}");
+    }
+    let all_scope: HashSet<(String, String)> = codex_sessions
+        .iter()
+        .map(|s| ("codex".into(), s.id.clone()))
+        .chain(
+            claude_sessions
+                .iter()
+                .map(|s| ("claudecode".into(), s.id.clone())),
+        )
+        .collect();
+    assert!(
+        index
+            .search(&TextQuery::new("codexonly", Mode::Terms), &all_scope)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        index
+            .search(&TextQuery::new("仅限甲", Mode::Terms), &all_scope)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        index
+            .search(&TextQuery::new("claudeonly", Mode::Terms), &all_scope)
+            .unwrap()
+            .len(),
+        20
+    );
+    assert_eq!(
+        index
+            .search(&TextQuery::new("仅限乙", Mode::Terms), &all_scope)
+            .unwrap()
+            .len(),
+        20
+    );
+
+    // Small partial clear (2 rows while 20 survive) exercises row-by-row path.
+    let small_codex = vec![
+        session(directory.path(), "cx-small-1", 1),
+        session(directory.path(), "cx-small-2", 1),
+    ];
+    update(&mut index, &codex_reader, &small_codex);
+    index.clear_many(&["codex"]).unwrap();
+    let after_small: i64 = index
+        .connection
+        .query_row("SELECT COUNT(*) FROM index_state", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(after_small, 20);
+    assert_eq!(
+        index
+            .search(&TextQuery::new("claudeonly", Mode::Terms), &all_scope)
+            .unwrap()
+            .len(),
+        20
+    );
+
+    // Full clear wipes all tables via FTS5 delete-all while preserving index_meta.
+    index.clear_many(&["claudecode"]).unwrap();
+    for table in ["index_state", "session_content", "session_facets"] {
+        let count: i64 = index
+            .connection
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 0, "table {table} after full clear");
+    }
+    assert!(last_cleanup_at(&index.connection).unwrap().is_some());
+    assert!(
+        index
+            .search(&TextQuery::new("claudeonly", Mode::Terms), &all_scope)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Re-inserting after delete-all indexes and searches normally.
+    update(&mut index, &codex_reader, &codex_sessions[..3]);
+    assert_eq!(
+        index
+            .search(&TextQuery::new("codexonly", Mode::Terms), &all_scope)
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+#[test]
+fn bulk_expiry_cleanup_rebuilds_surviving_fts_and_handles_full_expiry() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut index =
+        SearchIndex::at(&directory.path().join("index.db")).unwrap();
+
+    let sessions: Vec<_> = (0..60)
+        .map(|i| session(directory.path(), &format!("exp-{i:03}"), 1))
+        .collect();
+    let reader = Reader(|s: &Session| {
+        if s.id.as_str() < "exp-040" {
+            Ok(format!("stalebody 过期记录 {}", s.id))
+        } else {
+            Ok(format!("freshbody 有效记录 {}", s.id))
+        }
+    });
+    update(&mut index, &reader, &sessions);
+
+    let current = now();
+    let old_ts = 35.0f64.mul_add(-DAY_SECONDS, current);
+    index
+        .connection
+        .execute(
+            "UPDATE index_state SET last_seen_at = ? WHERE session_id < 'exp-040'",
+            [old_ts],
+        )
+        .unwrap();
+
+    run_expiry_cleanup(&index.connection, current).unwrap();
+
+    for table in ["index_state", "session_content", "session_facets"] {
+        let count: i64 = index
+            .connection
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 20, "table {table}");
+    }
+    let scope: HashSet<(String, String)> = sessions
+        .iter()
+        .map(|s| ("codex".into(), s.id.clone()))
+        .collect();
+    assert!(
+        index
+            .search(&TextQuery::new("stalebody", Mode::Terms), &scope)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        index
+            .search(&TextQuery::new("过期记录", Mode::Terms), &scope)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        index
+            .search(&TextQuery::new("freshbody", Mode::Terms), &scope)
+            .unwrap()
+            .len(),
+        20
+    );
+    assert_eq!(
+        index
+            .search(&TextQuery::new("有效记录", Mode::Terms), &scope)
+            .unwrap()
+            .len(),
+        20
+    );
+
+    // Expire all remaining rows -> triggers clear_all_tables path.
+    index
+        .connection
+        .execute("UPDATE index_state SET last_seen_at = ?", [old_ts])
+        .unwrap();
+    run_expiry_cleanup(&index.connection, current + 1.0).unwrap();
+    for table in ["index_state", "session_content", "session_facets"] {
+        let count: i64 = index
+            .connection
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 0, "table {table} after full expiry");
+    }
+    assert!(
+        index
+            .search(&TextQuery::new("freshbody", Mode::Terms), &scope)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn literal_search_over_64_keys_respects_exact_key_scope() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut index =
+        SearchIndex::at(&directory.path().join("index.db")).unwrap();
+
+    let sessions: Vec<_> = (0..120)
+        .map(|i| session(directory.path(), &format!("{i:05}"), 1))
+        .collect();
+    let reader = Reader(|s: &Session| Ok(format!("zz payload {}", s.id)));
+    update(&mut index, &reader, &sessions);
+
+    let scoped: HashSet<(String, String)> = (0..70)
+        .map(|i| ("codex".into(), format!("{i:05}")))
+        .collect();
+    let query = TextQuery::new("zz", Mode::Terms);
+    assert!(matches!(search_plan(&query), SearchPlan::Fallback));
+    let hits = index.search(&query, &scoped).unwrap();
+    let hit_keys: HashSet<_> =
+        hits.into_iter().map(|h| (h.provider, h.id)).collect();
+    assert_eq!(hit_keys, scoped);
+}
+
+#[test]
+fn search_with_facets_matches_separate_filter_and_preserves_bm25() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut index =
+        SearchIndex::at(&directory.path().join("index.db")).unwrap();
+
+    let sessions = vec![
+        session(directory.path(), "hit-err", 2),
+        session(directory.path(), "hit-ok", 1),
+        session(directory.path(), "miss-err", 1),
+    ];
+    let reader = DataReader(|s: &Session| {
+        let (body, err, file) = match s.id.as_str() {
+            "hit-err" => ("zephyrite zz 中文匹配", true, "src/auth.rs"),
+            "hit-ok" => ("zephyrite zz 中文匹配", false, "docs/readme.md"),
+            "miss-err" => ("unrelated body", true, "src/auth.rs"),
+            _ => unreachable!(),
+        };
+        let mut state = serde_json::Map::new();
+        if err {
+            state.insert("status".into(), serde_json::json!("error"));
+        }
+        state.insert("input".into(), serde_json::json!({ "file_path": file }));
+        let msg = Message::new(
+            "m1".into(),
+            "assistant",
+            1,
+            vec![
+                Part::text(body.into(), 1),
+                Part::tool("edit", "c1", serde_json::Value::Object(state), 1),
+            ],
+        );
+        Ok(s.payload(vec![msg], Stats::default()))
+    });
+    update(&mut index, &reader, &sessions);
+
+    let scope = keys(&["hit-err", "hit-ok", "miss-err"]);
+    let facet_query = Query::parse("has:error file:auth.rs", false).unwrap();
+
+    for term in ["zephyrite", "中文", "zephyrite 中文", "zz"] {
+        let text = TextQuery::new(term, Mode::Terms);
+        let combined = index
+            .search_with_facets(&text, &facet_query, &scope)
+            .unwrap();
+        let filtered_keys = index.filter_facets(&facet_query, &scope).unwrap();
+        let separate = index.search(&text, &filtered_keys).unwrap();
+        assert_eq!(combined.len(), 1, "term={term}");
+        assert_eq!(separate.len(), 1, "term={term}");
+        assert_eq!(combined[0].id, separate[0].id, "term={term}");
+        assert_eq!(
+            combined[0].rank.to_bits(),
+            separate[0].rank.to_bits(),
+            "rank diverged for term={term}"
+        );
+    }
+}
+
+#[test]
+fn estimate_session_bytes_enables_parallel_budget_for_zst_and_zero_size() {
+    let zst_2mb =
+        estimate_session_bytes(Path::new("/tmp/rollout.jsonl.zst"), 2 << 20, 1);
+    assert_eq!(zst_2mb, 10 << 20);
+    assert!(zst_2mb < BATCH_BYTES / 4);
+
+    let zst_huge =
+        estimate_session_bytes(Path::new("/tmp/huge.jsonl.zst"), 20 << 20, 1);
+    assert_eq!(zst_huge, BATCH_BYTES / 4);
+
+    let gz_tiny =
+        estimate_session_bytes(Path::new("/tmp/tiny.jsonl.gz"), 100, 1);
+    assert_eq!(gz_tiny, 4096);
+
+    let zero_size =
+        estimate_session_bytes(Path::new("/tmp/unknown.jsonl.zst"), 0, 1);
+    assert_eq!(zero_size, BATCH_BYTES / 4);
+    assert!(zero_size < BATCH_BYTES);
+
+    let plain =
+        estimate_session_bytes(Path::new("/tmp/plain.jsonl"), 1 << 20, 2);
+    assert_eq!(plain, 1 << 20);
+}
