@@ -4,6 +4,25 @@
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-26
+
+### Added
+
+- Add the **Pi Roam** provider (`pi-roam://<session_id>` for main sessions and `pi-roam://<session_id>.<conversation_id>` for subagent sessions) with read-only SQLite access to `server/store.sqlite` and `workers/<id>/store.sqlite`, `PI_ROAM_DATA_DIR` override and platform defaults, fork subagent deduplication, `pi__subagents__tools__*`/`codemode` parent linking, and message cleanup (#668).
+
+### Fixed
+
+- Fix `DiscoveryCache` symlink guard walking above provider roots so shared symlinked ancestors (such as `/tmp`) no longer disable discovery caching (#675).
+- Add `Retry-After` backoff and transport timeouts to `collect` LLM requests for resilience on unstable networks (#671).
+- Check parseable `COLORFGBG` before probing OSC 11 and tighten the OSC 11 probe timeout from 1000 ms to 80 ms so non-OSC11 PTYs do not stall on startup (#672).
+
+### Changed
+
+- Accelerate SQLite, Cursor, Desktop, and Pi Roam discovery and `stats`: add per-session fingerprints, isolated cache invalidation, and bulk SQL usage extraction across OpenCode/ZCode, Cursor, Cherry Studio, DeepChat, and MiniMax; stream Cursor `composerData`/bubble rows, OpenCode legacy facts, and Cherry summaries with zero-DOM visitors; pool SQLite connections via `Readers` and eliminate correlated subqueries and full-table sorts; and prune, parallelize, and cache Pi Roam worker discovery with per-session catalog digests (#673, #677).
+- Accelerate file-based providers, search/query, MCP, and paginated reads: eliminate quadratic tool/patch/child scans in Codex and Gemini CLI; push down `Window::Updated` pruning and zero-DOM metadata streaming in Kimi, Kimi-Code, DSH, and Grok (#675); bulk-clear or parallel-rebuild FTS5 indexes, use `json_each` covering-index lookups, push down `role:`/`limit:`/`path:` filters, and route keyword+facet queries through `search_with_facets` (#674); and add SWAR ASCII search, checkpointed giant-message pagination, a bounded offset-indexed CLI cursor disk cache, and persistent `SessionCache`/`SearchIndex`/discovery state with streamed JSON envelopes in `agent-dump mcp` (#676).
+- Speed up `collect`, HTML/raw export, and the `browse` TUI: prune post-`until` sessions, schedule largest files first, parallelize `--emit-bundle` writes, and pipeline reduction with a shared logger and worker pool (#671); stream HTML export directly through `BufWriter` with bounded single-pass `safe_line_limit`, `content-visibility`, and 128 KiB raw copies; lazily wrap TUI reader chunks and expanded tool groups, cache browse list entries, and export directly from loaded session data (#672).
+- Refine offline HTML export and website typography (fallback font metrics, `mono-500` preload, hierarchy, and measure) and polish landing-page overlay scrollbars, edge fades, dark surface `color-scheme`, and Capabilities Collect status sync with Playwright E2E coverage (#669, #670).
+
 ## [1.3.0] - 2026-12-21
 
 ### Added
@@ -1496,3 +1515,4 @@
 [1.2.13]: https://github.com/xingkaixin/agent-dump/releases/tag/v1.2.13
 [1.2.14]: https://github.com/xingkaixin/agent-dump/releases/tag/v1.2.14
 [1.3.0]: https://github.com/xingkaixin/agent-dump/releases/tag/v1.3.0
+[1.3.1]: https://github.com/xingkaixin/agent-dump/releases/tag/v1.3.1

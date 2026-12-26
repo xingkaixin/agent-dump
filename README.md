@@ -2,7 +2,7 @@
 
 # Agent Dump
 
-A local AI session tool for individual developers and AI Agents. Find, read, export, and reuse conversations from 19 supported coding tools without modifying their source data.
+A local AI session tool for individual developers and AI Agents. Find, read, export, and reuse conversations from 20 supported coding tools without modifying their source data.
 
 [Usage guides](https://agent-dump.xingkaixin.me/guides/): export Codex or Claude Code sessions, search past decisions, hand context to an agent, create work reports, and save conversations to Obsidian. · [中文说明](README_zh.md)
 
@@ -122,7 +122,7 @@ Supported npm native targets:
 curl -sSfL https://github.com/xingkaixin/agent-dump/releases/latest/download/install.sh | sh
 
 # Pin version or directory:
-curl -sSfL https://github.com/xingkaixin/agent-dump/releases/latest/download/install.sh | AGENT_DUMP_VERSION=1.3.0 AGENT_DUMP_INSTALL_DIR="$HOME/.local/bin" sh
+curl -sSfL https://github.com/xingkaixin/agent-dump/releases/latest/download/install.sh | AGENT_DUMP_VERSION=1.3.1 AGENT_DUMP_INSTALL_DIR="$HOME/.local/bin" sh
 ```
 
 **Homebrew** (macOS x64/arm64 and Linux x64):

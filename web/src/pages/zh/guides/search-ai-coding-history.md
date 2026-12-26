@@ -6,7 +6,7 @@ category: "search"
 order: 7
 updated: "2026-11-27"
 title: "跨工具搜索 Claude Code、Codex 与 AI 编码历史"
-description: "用本地 SQLite FTS5 全文搜索 Claude Code、Codex、Cursor、Gemini CLI 等 19 款工具的对话历史。按项目筛选、定位消息并导出带引用的上下文片段。"
+description: "用本地 SQLite FTS5 全文搜索 Claude Code、Codex、Cursor、Gemini CLI 等 20 款工具的对话历史。按项目筛选、定位消息并导出带引用的上下文片段。"
 faq:
   - question: "搜索 AI 编码历史需要配置 API Key 或上传数据吗？"
     answer: "不需要。Agent Dump 在自有缓存目录建立本地 SQLite FTS5 全文索引，所有检索都在本地离线完成，既不需要 API Key，也不会改动任何源会话文件。"
@@ -16,7 +16,7 @@ faq:
     answer: "可以。在项目根目录运行时加上 --query 'path:.' 即可限定当前工作目录，用 provider:claude,codex 限定工具，用 --days 或 --since / --until 限定日期区间。"
 ---
 
-记得以前和 AI 一起修过某个 bug 或做过某次架构取舍，但忘了当时用的是 Claude Code、Codex、Cursor 还是 Gemini CLI 时，可以用 Agent Dump 一次性跨 19 款工具全文检索本地记录。
+记得以前和 AI 一起修过某个 bug 或做过某次架构取舍，但忘了当时用的是 Claude Code、Codex、Cursor 还是 Gemini CLI 时，可以用 Agent Dump 一次性跨 20 款工具全文检索本地记录。
 
 ```sh
 npx @agent-dump/cli browse --days 30

@@ -13,7 +13,7 @@ faq:
   - question: "agent-dump 的 --format json 和 Claude Code 的 --output-format json 有什么区别？"
     answer: "Claude Code 的 --output-format json 是单次无头运行时输出到标准输出的结果对象（包含 session_id、total_cost_usd、usage tokens）；agent-dump 的 --format json 离线读取 ~/.claude/projects 下的本地 JSONL，导出归一化消息与 total_input_tokens / total_output_tokens 汇总。本地 JSONL 不记录美元费用，因此 stats.total_cost 为 0。"
   - question: "和 Claude Code 内置的 /export 或 --resume 有什么区别？"
-    answer: "内置 /export 只能逐个导出当前打开的会话，--resume 则是重新进入交互。Agent Dump 以只读方式读取所有历史会话和子代理，支持全文搜索、批量导出和带 Token 统计的归一化 JSON，并且支持跨 19 款工具统一操作。"
+    answer: "内置 /export 只能逐个导出当前打开的会话，--resume 则是重新进入交互。Agent Dump 以只读方式读取所有历史会话和子代理，支持全文搜索、批量导出和带 Token 统计的归一化 JSON，并且支持跨 20 款工具统一操作。"
   - question: "可以导出 claude.ai 网页版对话吗？"
     answer: "不可以。Agent Dump 只读取本机保存的 Claude Code CLI 会话，不连接 claude.ai 网页账号，也不解析网页端导出的 conversations.json 压缩包。"
 ---

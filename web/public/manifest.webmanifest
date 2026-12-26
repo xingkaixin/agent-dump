@@ -2,7 +2,7 @@
   "id": "/",
   "name": "Agent Dump",
   "short_name": "Agent Dump",
-  "description": "Search, read, export, and reuse local AI coding sessions from Codex, Claude Code, Cursor, and 16 more tools.",
+  "description": "Search, read, export, and reuse local AI coding sessions from Codex, Claude Code, Cursor, and 17 more tools.",
   "lang": "en",
   "start_url": "/",
   "scope": "/",

@@ -13,7 +13,7 @@ faq:
   - question: "How is --format json different from Claude Code's --output-format json?"
     answer: "Claude Code's --output-format json prints a single-run stdout result object with session_id, total_cost_usd, and usage tokens. Agent Dump's --format json reads saved ~/.claude/projects JSONL files offline and exports normalized messages plus total_input_tokens and total_output_tokens. Local JSONL does not store USD cost, so stats.total_cost is 0."
   - question: "How is Agent Dump different from Claude Code's built-in /export or --resume?"
-    answer: "Built-in /export only saves the active conversation one session at a time, and --resume reopens a session interactively. Agent Dump reads all historical sessions and subagents in read-only mode, supports full-text search, batch export, and normalized JSON with token stats across 19 tools."
+    answer: "Built-in /export only saves the active conversation one session at a time, and --resume reopens a session interactively. Agent Dump reads all historical sessions and subagents in read-only mode, supports full-text search, batch export, and normalized JSON with token stats across 20 tools."
   - question: "Does this export claude.ai web conversations?"
     answer: "No. Agent Dump reads local Claude Code CLI sessions stored on your machine. It does not connect to claude.ai web accounts or parse claude.ai conversations.json account export archives."
 ---
