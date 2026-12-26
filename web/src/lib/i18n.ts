@@ -53,6 +53,7 @@ export const providers = [
   { name: "Droid", example: "droid://5f3e2a1b-9c4d" },
   { name: "Grok", example: "grok://019b2c4f-7e1a" },
   { name: "Pi", example: "pi://019e7978-b2ec" },
+  { name: "Pi Roam", example: "pi-roam://019e7978-b2ec" },
   { name: "oh-my-pi", example: "omp://019a0000-7000" },
   { name: "Gemini CLI", example: "gemini-cli://3f9a2c41" },
   { name: "DSH", example: "dsh://d5f0a2c1" },
@@ -198,6 +199,15 @@ export const ui: Record<Locale, UiStrings> = {
     updatesHeading: "What's New",
     viewFullChangelog: "View full changelog on GitHub",
     updates: [
+      {
+        version: "v1.3.1",
+        date: "2026-12-26",
+        title: "Pi Roam Support & End-to-End Speedups Across Discovery, Search, MCP, and Collect",
+        description:
+          "Read, search, and export Pi Roam main and subagent sessions (pi-roam://) alongside 19 other local AI coding tools, with read-only SQLite access and fork deduplication. Every hot path runs faster: zero-DOM streaming scans and per-session caching accelerate Cursor, OpenCode, Cherry Studio, DeepChat, MiniMax, and Pi Roam discovery and stats; FTS5 search pushes down role, limit, and facet filters; MCP keeps warm caches across requests; and CLI cursor reads, HTML export, browse TUI, and collect --emit-bundle handle large histories with less overhead.",
+        command: "npx @agent-dump/cli@1.3.1 list -q 'provider:pi-roam'",
+        tags: ["Pi Roam", "Performance", "MCP & Search"],
+      },
       {
         version: "v1.3.0",
         date: "2026-12-21",
@@ -467,7 +477,7 @@ export const ui: Record<Locale, UiStrings> = {
     ogLocale: "zh_CN",
     dir: "ltr",
     title: "Codex、Claude Code、Cursor 会话导出与搜索 | Agent Dump",
-    description: "免费开源、本地只读 CLI：将 Codex、Claude Code、Cursor、Gemini CLI 等 19 款 AI 编码工具的对话导出为 Markdown 或 JSON，支持全文搜索与上下文交接。",
+    description: "免费开源、本地只读 CLI：将 Codex、Claude Code、Cursor、Gemini CLI 等 20 款 AI 编码工具的对话导出为 Markdown 或 JSON，支持全文搜索与上下文交接。",
     softwareDescription: "面向个人开发者与 AI Agent 的本地会话 CLI。查找编码历史、读取对话、导出带来源的上下文并生成汇总报告。",
     websiteDescription: "使用 Agent Dump 查找、读取、导出和复用本地 AI 编码会话。",
     keywords:
@@ -492,6 +502,15 @@ export const ui: Record<Locale, UiStrings> = {
     updatesHeading: "最新动态",
     viewFullChangelog: "在 GitHub 查看完整更新日志",
     updates: [
+      {
+        version: "v1.3.1",
+        date: "2026-12-26",
+        title: "新增 Pi Roam 支持，发现、搜索、MCP、导出与 Collect 全链路提速",
+        description:
+          "新增 Pi Roam 主会话与子代理会话支持（pi-roam://），只读读取本地 SQLite 并自动去重 Fork 子代理，现已覆盖 20 款本地 AI 编程工具。全链路性能显著提升：零 DOM 流式扫描与按会话缓存加速 Cursor、OpenCode、Cherry Studio、DeepChat、MiniMax 与 Pi Roam 的发现和 stats 统计；FTS5 搜索下推 role、limit 与结构化筛选；MCP 服务跨请求复用缓存；游标分页读取、离线 HTML 导出、browse 阅读器与 collect --emit-bundle 在大历史下更流畅，collect 网络重试也更稳健。",
+        command: "npx @agent-dump/cli@1.3.1 list -q 'provider:pi-roam'",
+        tags: ["Pi Roam", "性能", "MCP 与搜索"],
+      },
       {
         version: "v1.3.0",
         date: "2026-12-21",
@@ -761,7 +780,7 @@ export const ui: Record<Locale, UiStrings> = {
     ogLocale: "ja_JP",
     dir: "ltr",
     title: "Codex・Claude Codeの会話をエクスポート | Agent Dump",
-    description: "CodexやClaude Codeの対話をMarkdown・JSONにエクスポート。ローカルのAI履歴を検索し、文脈を再利用できる無料のオープンソースCLI。19種類のツールに対応し、元の記録は変更しません。",
+    description: "CodexやClaude Codeの対話をMarkdown・JSONにエクスポート。ローカルのAI履歴を検索し、文脈を再利用できる無料のオープンソースCLI。20種類のツールに対応し、元の記録は変更しません。",
     softwareDescription: "個人開発者と AI Agent のためのローカルセッション CLI。履歴の検索、対話の閲覧、出典付きの文脈のエクスポート、レポート作成に対応します。",
     websiteDescription: "Agent Dump でローカルの AI コーディング履歴を検索・閲覧・エクスポートして再利用。",
     keywords:
@@ -786,6 +805,15 @@ export const ui: Record<Locale, UiStrings> = {
     updatesHeading: "最新情報",
     viewFullChangelog: "GitHubで完全な変更履歴を表示",
     updates: [
+      {
+        version: "v1.3.1",
+        date: "2026-12-26",
+        title: "Pi Roam 対応と、検出・検索・MCP・エクスポート・Collect の全面高速化",
+        description:
+          "ローカル SQLite を読み取り専用で扱う Pi Roam のメインおよびサブエージェントセッション（pi-roam://）に対応し、対応ツールは 20 種類になりました。主要パスも全面的に高速化：ゼロ DOM ストリーミング走査とセッション単位キャッシュで Cursor・OpenCode・Cherry Studio・DeepChat・MiniMax・Pi Roam の検出と stats 集計を短縮し、FTS5 検索のフィルター下押し、MCP サーバーのキャッシュ永続化、CLI カーソル読み取りキャッシュ、HTML 出力・browse TUI・collect --emit-bundle の処理効率とネットワーク再試行を改善しました。",
+        command: "npx @agent-dump/cli@1.3.1 list -q 'provider:pi-roam'",
+        tags: ["Pi Roam", "パフォーマンス", "MCP・検索"],
+      },
       {
         version: "v1.3.0",
         date: "2026-12-21",

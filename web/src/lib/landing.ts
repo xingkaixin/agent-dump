@@ -133,8 +133,8 @@ export const landing: Record<Locale, LandingCopy> = {
       hits: "3 sessions · 7 hits · locators kept",
       untouched: "Read-only · source untouched",
       handoff: "weekly.md handoff",
-      meta: "19 local providers · FTS5 index",
-      moreProviders: "13 more tools",
+      meta: "20 local providers · FTS5 index",
+      moreProviders: "14 more tools",
       written: "Written to",
       outputModes: {
         markdown: "Markdown",
@@ -331,8 +331,8 @@ export const landing: Record<Locale, LandingCopy> = {
       hits: "3 sessions · 7 hits · 保留消息定位",
       untouched: "只读模式 · 源会话未改动",
       handoff: "weekly.md 交接",
-      meta: "19 个本地 Provider · FTS5 索引",
-      moreProviders: "其余 13 款工具",
+      meta: "20 个本地 Provider · FTS5 索引",
+      moreProviders: "其余 14 款工具",
       written: "已写入",
       outputModes: {
         markdown: "Markdown",
@@ -525,8 +525,8 @@ export const landing: Record<Locale, LandingCopy> = {
       hits: "3 sessions · 7 hits · 位置情報を保持",
       untouched: "読み取り専用 · 元データは変更なし",
       handoff: "weekly.md 引き継ぎ",
-      meta: "19 のローカル Provider · FTS5 インデックス",
-      moreProviders: "ほか 13 ツール",
+      meta: "20 のローカル Provider · FTS5 インデックス",
+      moreProviders: "ほか 14 ツール",
       written: "書き出し完了",
       outputModes: {
         markdown: "Markdown",

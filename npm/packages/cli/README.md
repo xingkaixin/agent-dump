@@ -175,6 +175,7 @@ agent-dump --config edit
 - `droid://<session_id>` - Droid sessions
 - `grok://<session_id>` - Grok sessions
 - `pi://<session_id>` - Pi sessions
+- `pi-roam://<session_id>` - Pi Roam sessions (subagents: `pi-roam://<session_id>.<conversation_id>`)
 - `omp://<session_id>` - oh-my-pi sessions
 - `gemini-cli://<session_id>` - Gemini CLI sessions
 - `dsh://<session_id>` - DSH sessions
@@ -287,7 +288,7 @@ it does not create the report. See the full README for schemas, filters, and sou
 
 ## Key features
 
-- **Multi-agent support**: Scan and export sessions from OpenCode, ZCode, Claude Code, Qoder, Qoder CN, Codex, Kimi, Kimi-Code, Cursor, Droid, Grok, Pi, oh-my-pi, Gemini CLI, DSH, DeepChat, Cherry Studio, MiniMax Code, and Antigravity CLI
+- **Multi-agent support**: Scan and export sessions from OpenCode, ZCode, Claude Code, Qoder, Qoder CN, Codex, Kimi, Kimi-Code, Cursor, Droid, Grok, Pi, Pi Roam, oh-my-pi, Gemini CLI, DSH, DeepChat, Cherry Studio, MiniMax Code, and Antigravity CLI
 - **Interactive selection**: Mark sessions in the reader for batch export, with numbered selection for pipelines
 - **Session reader**: `--browse` for terminal reading, cross-session and in-session search, tool details, and excerpt export
 - **Machine-readable queries**: `--json` for list, search, statistics, message context, bounded reads, metadata, and capabilities

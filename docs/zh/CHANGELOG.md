@@ -2,6 +2,25 @@
 
 ## [未发布]
 
+## [1.3.1] - 2026-12-26
+
+### 新增功能
+
+- 新增 **Pi Roam** Provider（主会话 URI `pi-roam://<session_id>`，子代理会话 URI `pi-roam://<session_id>.<conversation_id>`）：以只读方式读取 `server/store.sqlite` 与 `workers/<id>/store.sqlite`，支持 `PI_ROAM_DATA_DIR` 覆盖与各平台默认目录、Fork 子代理去重、`pi__subagents__tools__*` 与 `codemode` 父子关联及正文清洗 (#668)。
+
+### 问题修复
+
+- 修复 `DiscoveryCache` 符号链接检查越过 Provider 根目录向上遍历的问题，避免 `/tmp` 等带符号链接的共享父目录导致发现缓存失效 (#675)。
+- 为 `collect` 的 LLM 请求增加 `Retry-After` 退避与传输超时，提升弱网环境下的重试稳定性 (#671)。
+- 配色检测优先解析有效的 `COLORFGBG` 再探测 OSC 11，并将 OSC 11 探测超时从 1000 ms 收紧至 80 ms，避免不支持 OSC 11 的 PTY 启动卡顿 (#672)。
+
+### 变更
+
+- 全面加速 SQLite、Cursor、桌面端与 Pi Roam 的发现与 `stats` 统计：为 OpenCode/ZCode、Cursor、Cherry Studio、DeepChat 与 MiniMax 增加按会话粒度的指纹校验、独立缓存失效与批量 SQL 用量提取；以零 DOM visitor 流式解析 Cursor `composerData`/bubble、OpenCode 旧版记录与 Cherry 摘要；通过 `Readers` 复用 SQLite 连接池并消除相关子查询和全表排序；为 Pi Roam 引入打开前剪枝、并行 worker 探测与按会话目录摘要缓存 (#673, #677)。
+- 全面加速文件型 Provider、全文搜索、MCP 服务与游标分页读取：消除 Codex 与 Gemini CLI 的二次方工具/补丁/子会话查找；向 Kimi、Kimi-Code、DSH 与 Grok 下推 `Window::Updated` 剪枝与零 DOM 流式元数据扫描 (#675)；FTS5 批量清空/并行重建、用 `json_each` 覆盖索引消除超过 64 键后的全表扫描断崖、下推 `role:`/`limit:`/`path:` 过滤并经由 `search_with_facets` 合并关键词与结构化查询 (#674)；新增 SWAR ASCII 大小写无关搜索、超大消息分片检查点、有界偏移索引 CLI 游标磁盘缓存，以及 `agent-dump mcp` 跨请求持久化缓存与流式 JSON 输出 (#676)。
+- 加速 `collect`、离线 HTML/raw 导出与 `browse` TUI：剪枝晚于 `--until` 的会话、按大文件优先调度、并行写入 `--emit-bundle` 并复用日志句柄与工作池流水线归约 (#671)；HTML 导出改为经 `BufWriter` 直接流式输出并加入有界单趟 `safe_line_limit`、`content-visibility` 与 128 KiB raw 缓冲拷贝；`browse` 延迟折行大块正文与展开的工具组、缓存会话列表项并直接从已加载会话导出 (#672)。
+- 优化离线 HTML 导出与官网排版层级、行宽及字体回退指标（预加载 `mono-500`），改进官网悬浮滚动条、边缘渐隐、深色表面 `color-scheme` 与功能演示 Collect 状态同步，并补齐 Playwright E2E 测试 (#669, #670)。
+
 ## [1.3.0] - 2026-12-21
 
 ### 新增功能
@@ -1499,3 +1518,4 @@
 [1.2.13]: https://github.com/xingkaixin/agent-dump/releases/tag/v1.2.13
 [1.2.14]: https://github.com/xingkaixin/agent-dump/releases/tag/v1.2.14
 [1.3.0]: https://github.com/xingkaixin/agent-dump/releases/tag/v1.3.0
+[1.3.1]: https://github.com/xingkaixin/agent-dump/releases/tag/v1.3.1

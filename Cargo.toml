@@ -48,7 +48,7 @@ nix = { version = "0.32", default-features = false, features = ["fs", "poll", "u
 
 [package]
 name = "agent-dump"
-version = "1.3.0"
+version = "1.3.1"
 edition = "2024"
 rust-version = "1.90"
 publish = false

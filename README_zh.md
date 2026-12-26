@@ -2,7 +2,7 @@
 
 # Agent Dump
 
-面向个人开发者与 AI Agent 的本地 AI 会话工具。查找、读取、导出和复用 19 款已支持编码工具的历史对话，严格只读，不修改会话源数据。
+面向个人开发者与 AI Agent 的本地 AI 会话工具。查找、读取、导出和复用 20 款已支持编码工具的历史对话，严格只读，不修改会话源数据。
 
 [使用说明](https://agent-dump.xingkaixin.me/zh/guides/)：导出 Codex 或 Claude Code 会话、搜索历史决策、交接 Agent 上下文、生成工作报告，以及保存到 Obsidian。 · [English README](README.md)
 
@@ -122,7 +122,7 @@ npm 当前支持的平台：
 curl -sSfL https://github.com/xingkaixin/agent-dump/releases/latest/download/install.sh | sh
 
 # 指定版本或目录：
-curl -sSfL https://github.com/xingkaixin/agent-dump/releases/latest/download/install.sh | AGENT_DUMP_VERSION=1.3.0 AGENT_DUMP_INSTALL_DIR="$HOME/.local/bin" sh
+curl -sSfL https://github.com/xingkaixin/agent-dump/releases/latest/download/install.sh | AGENT_DUMP_VERSION=1.3.1 AGENT_DUMP_INSTALL_DIR="$HOME/.local/bin" sh
 ```
 
 **Homebrew**（macOS x64/arm64 和 Linux x64）：
