@@ -16,7 +16,7 @@ maturin==1.17.0 \
     --hash=sha256:ece3b46703e5885b350026e65da3f8a54198294d4a0905b29d1ba9a1c45b58c0 \
     --hash=sha256:fb047be59162017baf23dae2134abb5b956968b3c56bb0898ddb16d140b3568f
     # via -r packaging/build-constraints.in
-tomli==2.5.0 \
+tomli==2.5.0 ; python_full_version < '3.11' \
     --hash=sha256:069435bd5480429b98c5e5afb02ab21c219b6f0064680671c6dc0d46817346ea \
     --hash=sha256:0dc598040da8d42cf20f0be588ed7004f46db12a0ac6c32e03a59dccedaaadcd \
     --hash=sha256:1245a6638fc4bb0a60af38a7d45413db34a13842027c77597c712c998c62fdf0 \
