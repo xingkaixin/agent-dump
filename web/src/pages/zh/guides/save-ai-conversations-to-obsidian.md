@@ -3,8 +3,9 @@ layout: "../../../layouts/Guide.astro"
 locale: "zh"
 slug: "save-ai-conversations-to-obsidian"
 category: "export"
-order: 10
-updated: "2026-12-17"
+order: 11
+published: "2026-10-03"
+updated: "2026-12-29"
 title: "把 AI 对话保存到 Obsidian 知识库"
 description: "将 Codex、Claude Code 和 OpenCode 对话导出为带 YAML frontmatter 和可读文件名的 Obsidian Markdown 笔记，无需插件，本地只读。"
 faq:
@@ -13,7 +14,7 @@ faq:
   - question: "导出的文件会放在知识库里的哪个目录？"
     answer: "导出文件会在目标目录下按来源工具分目录存放，例如 AI Sessions/codex/ 和 AI Sessions/claudecode/。个人总结建议写在独立笔记中并双向链接到导出文件。"
   - question: "Cursor 对话也可以保存到 Obsidian 吗？"
-    answer: "Cursor 目前仅支持 --format json 和 --format print，不支持 --format markdown。可以执行 agent-dump 'cursor://YOUR_COMPOSER_ID' > '/path/to/Vault/AI Sessions/cursor-note.md' 直接重定向保存可读文本。"
+    answer: "Cursor 支持 --format json、--format html 和 --format print，不支持 --format markdown。可以执行 agent-dump 'cursor://YOUR_COMPOSER_ID' > '/path/to/Vault/AI Sessions/cursor-note.md' 直接重定向保存可读文本。"
 ---
 
 Agent Dump 可以将受支持的 AI 编码会话导出为普通 Markdown 文件，并支持通过 `--frontmatter` 写入 YAML 属性、通过 `--readable-names` 生成带日期前缀的可读文件名。把输出目录指向 Obsidian 知识库中的独立文件夹，就能直接打开、双链和检索，不需要额外插件。
@@ -62,7 +63,7 @@ agent-dump export 'codex://YOUR_SESSION_ID' --format markdown --frontmatter --re
 
 ## 了解归档边界
 
-Markdown 导出是可阅读的记录，不是原始 Agent 数据库、附件、执行环境或运行中任务的备份。不同 Provider 支持的格式不同，例如 Cursor 支持 `json` 和 `print`，不支持 `markdown`。可以通过 `agent-dump providers` 查看格式能力。
+Markdown 导出是可阅读的记录，不是原始 Agent 数据库、附件、执行环境或运行中任务的备份。不同 Provider 支持的格式不同，例如 Cursor 支持 `json`、`html` 和 `print`，不支持 `markdown`。可以通过 `agent-dump providers` 查看格式能力。
 
 开启知识库同步或分享笔记前，应先检查导出内容。导出过程在本地完成，但保存后的文件会去哪里，取决于知识库自身的同步配置。
 

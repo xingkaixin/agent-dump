@@ -4,9 +4,10 @@ locale: "zh"
 slug: "export-codex-session"
 category: "export"
 order: 1
-updated: "2026-11-27"
-title: "将 Codex 会话导出为 Markdown 和 JSON"
-description: "一条命令从本地 ~/.codex 导出或复制 OpenAI Codex 会话为 Markdown、JSON 或原始 JSONL。支持归档会话与子代理，只读不改源数据。"
+published: "2026-09-19"
+updated: "2026-12-29"
+title: "Codex 会话导出教程：Markdown、离线 HTML 与 JSON"
+description: "免费本地只读 CLI，一条命令从 ~/.codex 导出或复制 OpenAI Codex 会话为 Markdown、离线 HTML 浏览器页面、JSON 或原始 JSONL，无需 API Key。"
 faq:
   - question: "可以直接把 Codex 对话复制为 Markdown 吗？"
     answer: "可以。用 --format markdown 导出后打开 .md 文件复制，或者直接打印会话 URI 并通过管道送到剪贴板（例如 macOS 下运行 agent-dump 'codex://YOUR_SESSION_ID' | pbcopy）。"
@@ -87,11 +88,15 @@ agent-dump 'codex://YOUR_SESSION_ID' | pbcopy
 agent-dump 'codex://YOUR_SESSION_ID' | wl-copy
 ```
 
-## 4. 导出 JSON、原始 JSONL 或批量导出
+## 4. 导出离线 HTML、JSON、原始 JSONL 或批量导出
 
-需要程序处理时，可以同时导出结构化 JSON（包含 token 汇总与消息结构）和 Markdown：
+想在浏览器里以可折叠工具调用、明暗主题直接阅读会话，使用 `--format html --open` 导出无网络依赖的独立 HTML5 页面；需要程序处理时，可同时导出结构化 JSON 和 Markdown：
 
 ```sh
+# 导出独立离线 HTML 页面并直接在浏览器打开
+agent-dump export 'codex://YOUR_SESSION_ID' --format html --open --output ./exports
+
+# 同时导出结构化 JSON（含 Token 汇总）和 Markdown
 agent-dump export 'codex://YOUR_SESSION_ID' --format json,markdown --output ./exports
 ```
 
@@ -110,7 +115,7 @@ agent-dump browse --days 30 --query 'provider:codex'
 - 检查 `CODEX_HOME` 环境变量：Agent Dump 按 `CODEX_HOME` → `~/.codex` 顺序扫描 `sessions/` 和 `archived_sessions/`。自定义 `CODEX_HOME` 应指向 Codex 主目录，而不是单个 rollout 文件。
 - 确认已用真实 URI 替换示例中的 `YOUR_SESSION_ID`。
 
-要同步到笔记库，见[将 AI 对话保存到 Obsidian](/zh/guides/save-ai-conversations-to-obsidian/)；要跨工具检索或导出 Claude Code，见[搜索 AI 编码历史](/zh/guides/search-ai-coding-history/)与[导出 Claude Code 对话](/zh/guides/export-claude-code-conversations/)。
+要统计会话 Token 用量、同步到笔记库或跨工具检索，见[统计 AI 编码 Token 与费用](/zh/guides/ai-coding-token-cost-stats/)、[将 AI 对话保存到 Obsidian](/zh/guides/save-ai-conversations-to-obsidian/)、[搜索 AI 编码历史](/zh/guides/search-ai-coding-history/)与[导出 Claude Code 对话](/zh/guides/export-claude-code-conversations/)。
 
 ## 延伸阅读
 

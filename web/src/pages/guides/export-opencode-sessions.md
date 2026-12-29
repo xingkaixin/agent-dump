@@ -4,9 +4,10 @@ locale: "en"
 slug: "export-opencode-sessions"
 category: "export"
 order: 5
-updated: "2026-11-27"
-title: "Export OpenCode Sessions to Markdown & JSON (1.x & 2.x)"
-description: "Export local OpenCode 1.x and 2.x SQLite sessions from opencode.db to Markdown or JSON. Supports custom OPENCODE_DB channels, read-only, no API key required."
+published: "2026-11-27"
+updated: "2026-12-29"
+title: "Export OpenCode 1.x & 2.x Sessions (MD/HTML)"
+description: "Export local OpenCode 1.x and 2.x SQLite sessions from opencode.db to Markdown, offline HTML, or JSON. Supports OPENCODE_DB channels, read-only, no API key."
 faq:
   - question: "Does Agent Dump work with OpenCode 2.x?"
     answer: "Yes. Agent Dump reads both OpenCode 2.x session_v2/session_message tables and legacy SQLite tables. When both coexist for the same session ID, V2 wins; once OpenCode completes migration.v1-v2, only V2 is read so deleted sessions stay hidden."
@@ -48,13 +49,16 @@ agent-dump list --days 30 --query 'provider:opencode path:.'
 
 Both active and archived OpenCode sessions are listed with `opencode://<session-id>` URIs; sessions without visible messages are skipped.
 
-## Export to Markdown or JSON
+## Export to Markdown, offline HTML, or JSON
 
 Replace `YOUR_SESSION_ID` with a real ID from the list:
 
 ```sh
 # Export Markdown
 agent-dump export 'opencode://YOUR_SESSION_ID' --format markdown --output ./exports
+
+# Open a standalone offline HTML view in your browser
+agent-dump export 'opencode://YOUR_SESSION_ID' --format html --open --output ./exports
 
 # Export Markdown and structured JSON together
 agent-dump export 'opencode://YOUR_SESSION_ID' --format json,markdown --output ./exports
@@ -89,4 +93,4 @@ OPENCODE_DB=opencode-beta.db agent-dump list --days 30 --query 'provider:opencod
 
 Relative paths resolve under `$XDG_DATA_HOME/opencode` (or `~/.local/share/opencode`). An explicit missing `OPENCODE_DB` path reports an error instead of silently falling back to another database. Run `agent-dump providers` anytime to verify which database path is selected.
 
-Next, [search across OpenCode, Codex, and Claude Code](/guides/search-ai-coding-history/) or [save conversations to Obsidian](/guides/save-ai-conversations-to-obsidian/).
+Next, [audit OpenCode token & cost stats](/guides/ai-coding-token-cost-stats/), [search across OpenCode, Codex, and Claude Code](/guides/search-ai-coding-history/), or [save conversations to Obsidian](/guides/save-ai-conversations-to-obsidian/).

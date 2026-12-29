@@ -4,14 +4,15 @@ locale: "en"
 slug: "export-cursor-chat-history"
 category: "export"
 order: 3
-updated: "2026-11-27"
-title: "Export Cursor Chat & Composer History from state.vscdb"
-description: "Read, search, and export local Cursor composer chat history from globalStorage/state.vscdb to JSON or printable transcript. Read-only CLI, no API key needed."
+published: "2026-11-27"
+updated: "2026-12-29"
+title: "Export Cursor Chat History from state.vscdb"
+description: "Read, search, and export local Cursor composer chat history from globalStorage/state.vscdb to offline HTML, JSON, or printable transcript. Read-only CLI."
 faq:
   - question: "Where does Cursor store local chat history?"
     answer: "Cursor stores composer conversations in globalStorage/state.vscdb under ~/Library/Application Support/Cursor/User on macOS, %APPDATA%\\Cursor\\User on Windows, or ~/.config/Cursor/User on Linux. Workspace paths come from workspaceStorage/*/workspace.json."
-  - question: "Does Agent Dump support Markdown export for Cursor?"
-    answer: "Cursor supports --format json and --format print, not --format markdown or --format raw. Because bare URI printing writes a readable Markdown-style transcript to stdout, you can redirect agent-dump 'cursor://YOUR_COMPOSER_ID' > session.md or export JSON for scripts."
+  - question: "Which export formats does Agent Dump support for Cursor?"
+    answer: "Cursor supports --format json, --format html (with --open for an offline browser view), and --format print. It does not support --format markdown or --format raw; to save a Markdown-style transcript, redirect bare URI output: agent-dump 'cursor://YOUR_COMPOSER_ID' > session.md."
   - question: "Will reading state.vscdb corrupt my running Cursor workspace?"
     answer: "No. Agent Dump opens Cursor's SQLite database strictly in read-only mode and never writes into Cursor's user data directory. Export files are written only to the output path you specify."
 ---
@@ -77,11 +78,14 @@ Agent Dump writes normalized JSON to `./exports/cursor/<composer-id>.json` with 
 }
 ```
 
-## Print a readable transcript or browse in the terminal
+## Export offline HTML, print transcript, or browse in the terminal
 
-Cursor supports `json` and `print` formats (requesting `--format markdown` or `--format raw` returns a capability diagnostic). To save a readable transcript directly or copy it to your clipboard, print the bare URI:
+Cursor supports `json`, `html`, and `print` formats (requesting `--format markdown` or `--format raw` returns a capability diagnostic). Open a standalone offline HTML5 page in your browser, save a printable transcript, or browse interactively:
 
 ```sh
+# Open an offline HTML view in your browser
+agent-dump export 'cursor://YOUR_COMPOSER_ID' --format html --open --output ./exports
+
 # Save readable transcript to a file
 agent-dump 'cursor://YOUR_COMPOSER_ID' > ./exports/cursor-chat.md
 
@@ -99,4 +103,4 @@ Agent Dump resolves Cursor data from `CURSOR_DATA_PATH/globalStorage/state.vscdb
 
 If no sessions appear, run `agent-dump providers` to verify the detected database path, widen `--days 90`, or remove `path:.` (working directories come from `workspaceStorage/*/workspace.json` entries that reference the composer).
 
-Next, [search across Cursor, Codex, and Claude Code](/guides/search-ai-coding-history/) or [hand off context to another AI agent](/guides/handoff-context-to-ai-agent/).
+Next, [track Cursor & Codex token stats](/guides/ai-coding-token-cost-stats/), [search across Cursor, Codex, and Claude Code](/guides/search-ai-coding-history/), or [hand off context to another AI agent](/guides/handoff-context-to-ai-agent/).

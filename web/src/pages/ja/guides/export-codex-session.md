@@ -3,10 +3,11 @@ layout: "../../../layouts/Guide.astro"
 slug: "export-codex-session"
 category: "export"
 order: 1
-updated: "2026-12-17"
+published: "2026-11-24"
+updated: "2026-12-29"
 locale: "ja"
-title: "Codex セッションを Markdown・JSON にエクスポート"
-description: "ローカルの Codex セッションを CLI 1コマンドで Markdown や JSON にエクスポート。セッション URI の確認手順、メモへのコピー方法、見つからない時の対処まで解説します。"
+title: "Codex セッションを Markdown・HTML・JSON にエクスポート"
+description: "ローカルの Codex セッションを CLI 1コマンドで Markdown・オフライン HTML・JSON にエクスポート。URI 確認手順、クリップボードへのコピー、見つからない時の対処まで解説。"
 faq:
   - question: "Codex の会話をそのまま Markdown としてコピーできますか？"
     answer: "はい。agent-dump export 'codex://YOUR_SESSION_ID' --format markdown で .md ファイルを書き出すか、agent-dump 'codex://YOUR_SESSION_ID' | pbcopy のように標準出力からクリップボードへ直接コピーできます。"
@@ -64,9 +65,13 @@ agent-dump export "codex://YOUR_SESSION_ID" --format markdown --output ./exports
 
 表示された `.md` ファイルをエディタや Markdown メモアプリで開いて内容を確認します。`--output` を省略した場合、Markdown は `./sessions/codex/<session-id>.md` に保存されます。
 
-スクリプト処理向けに JSON 形式で出力したり、1 回のコマンドで両方の形式を書き出したりすることもできます：
+スクリプト処理向けに JSON 形式で出力したり、ブラウザでそのまま閲覧できる単一オフライン HTML5 ページを書き出したりすることもできます：
 
 ```sh
+# ツール呼び出し折りたたみ付きのオフライン HTML をブラウザで開く
+agent-dump export "codex://YOUR_SESSION_ID" --format html --open --output ./exports
+
+# JSON と Markdown を同時に出力
 agent-dump export "codex://YOUR_SESSION_ID" --format json,markdown --output ./exports
 ```
 
@@ -81,7 +86,7 @@ agent-dump export "codex://YOUR_SESSION_ID" --format json,markdown --output ./ex
 agent-dump 'codex://YOUR_SESSION_ID' | pbcopy
 ```
 
-ノート管理と組み合わせる場合は [Save AI conversations to Obsidian（英語）](/guides/save-ai-conversations-to-obsidian/)、長い会話から必要な箇所だけを引用付きで抜き出す場合は [Search AI Coding History（英語）](/guides/search-ai-coding-history/) を参照してください。
+ノート管理と組み合わせる場合は [Save AI conversations to Obsidian（英語）](/guides/save-ai-conversations-to-obsidian/)、長い会話から必要な箇所だけを引用付きで抜き出す場合は [履歴の全文検索とビューアー](/ja/guides/search-ai-coding-history/)、利用量の集計は [トークン・コスト集計](/ja/guides/ai-coding-token-cost-stats/) を参照してください。
 
 ## セッションが見つからない場合
 

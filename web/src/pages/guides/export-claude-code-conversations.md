@@ -4,9 +4,10 @@ locale: "en"
 slug: "export-claude-code-conversations"
 category: "export"
 order: 2
-updated: "2026-12-06"
-title: "Export Claude Code Sessions to Markdown & JSON"
-description: "Export local Claude Code CLI sessions from ~/.claude/projects to Markdown, JSON with token stats, or raw JSONL. Includes --output-format json comparison."
+published: "2026-10-03"
+updated: "2026-12-29"
+title: "Export Claude Code Sessions: MD, HTML & JSON"
+description: "Export local Claude Code CLI sessions from ~/.claude/projects to Markdown, offline HTML viewer, JSON with token stats, or raw JSONL. No API key required."
 faq:
   - question: "Where does Claude Code store local session transcripts?"
     answer: "Claude Code saves local session records as JSONL files under ~/.claude/projects/<project>/<session>.jsonl, with subagent transcripts under <session>/subagents/. If you use a custom directory, set CLAUDE_CONFIG_DIR before running Agent Dump."
@@ -132,9 +133,15 @@ Claude Code's headless `--output-format json` prints a single-run result summary
 
 To copy the untouched source file instead, pass `--format raw` (writes `.raw.jsonl`). Note that `--format json` exports an archived session file, which is different from Agent Dump's `--json` stdout flag for scripts. For reading part of a very long session, see [bounded session reading](/guides/handoff-context-to-ai-agent/).
 
-## Batch export or browse in the terminal
+## Batch export, offline HTML viewer, or browse in the terminal
 
-To preview conversations and export multiple Claude Code sessions at once:
+Export a standalone, zero-network HTML5 page with collapsible tool calls and turn navigation to inspect a long Claude Code conversation in your browser:
+
+```sh
+agent-dump export 'claude://YOUR_SESSION_ID' --format html --open --output ./exports
+```
+
+To preview conversations and export multiple Claude Code sessions at once in the terminal:
 
 ```sh
 agent-dump browse --days 30 --query 'provider:claude'
@@ -153,4 +160,4 @@ If a session is missing:
 - Remove `path:.` if the session was started from a parent or different working directory.
 - Sessions with no visible user or assistant messages are skipped automatically.
 
-Next, [search across all AI coding sessions](/guides/search-ai-coding-history/) or [save exported conversations to Obsidian](/guides/save-ai-conversations-to-obsidian/).
+Next, [track token usage across Claude Code & Codex](/guides/ai-coding-token-cost-stats/), [search across all AI coding sessions](/guides/search-ai-coding-history/), or [save exported conversations to Obsidian](/guides/save-ai-conversations-to-obsidian/).

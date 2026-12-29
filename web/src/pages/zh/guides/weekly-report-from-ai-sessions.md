@@ -3,7 +3,8 @@ layout: "../../../layouts/Guide.astro"
 locale: "zh"
 slug: "weekly-report-from-ai-sessions"
 category: "reports"
-order: 9
+order: 10
+published: "2026-10-03"
 updated: "2026-12-17"
 title: "从 AI 编码会话生成日报或周报"
 description: "将保存的 AI 编码对话整理成工作报告。先用 --dry-run 确认范围，再选择预切分输入包（--emit-bundle）、提示词交接或内置 AI 汇总。"

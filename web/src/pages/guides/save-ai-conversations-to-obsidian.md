@@ -3,8 +3,9 @@ layout: "../../layouts/Guide.astro"
 locale: "en"
 slug: "save-ai-conversations-to-obsidian"
 category: "export"
-order: 10
-updated: "2026-12-17"
+order: 11
+published: "2026-10-03"
+updated: "2026-12-29"
 title: "Save AI conversations to an Obsidian vault"
 description: "Export Codex, Claude Code, and OpenCode sessions as Obsidian Markdown notes with YAML frontmatter and readable filenames. Read-only CLI, no plugin required."
 faq:
@@ -13,7 +14,7 @@ faq:
   - question: "Where do exported files go inside my vault?"
     answer: "Files are grouped by provider under your chosen output directory, such as AI Sessions/codex/ and AI Sessions/claudecode/. Re-exporting the same session overwrites the matching file, so keep your own notes separate and link to the export."
   - question: "Does this work with Cursor chat history?"
-    answer: "Cursor supports --format json and --format print, not --format markdown. To save a Cursor conversation as a Markdown note in Obsidian, redirect bare URI output: agent-dump 'cursor://YOUR_COMPOSER_ID' > '/path/to/Vault/AI Sessions/cursor-note.md'."
+    answer: "Cursor supports --format json, --format html, and --format print, not --format markdown. To save a Cursor conversation as a Markdown note in Obsidian, redirect bare URI output: agent-dump 'cursor://YOUR_COMPOSER_ID' > '/path/to/Vault/AI Sessions/cursor-note.md'."
 ---
 
 Agent Dump exports supported AI coding sessions as plain Markdown files—optionally with YAML frontmatter and readable date-prefixed filenames—so you can open, link, and query them inside Obsidian without installing a plugin.
@@ -62,6 +63,6 @@ For a readable summary across several conversations, generate a [work report](/g
 
 ## Understand the archive limits
 
-Markdown export is a readable transcript, not a backup of the original agent database, attachments, execution environment, or running task. Format support varies by provider: Cursor supports `json` and `print`, not `markdown`. Run `agent-dump providers` to inspect available formats.
+Markdown export is a readable transcript, not a backup of the original agent database, attachments, execution environment, or running task. Format support varies by provider: Cursor supports `json`, `html`, and `print`, not `markdown`. Run `agent-dump providers` to inspect available formats.
 
 Review exported content before enabling vault sync or sharing notes. The export itself is local, but your vault's sync configuration controls where the saved files go afterward.

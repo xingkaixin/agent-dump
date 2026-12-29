@@ -4,16 +4,19 @@ locale: "en"
 slug: "search-ai-coding-history"
 category: "search"
 order: 7
-updated: "2026-12-06"
-title: "Search & Browse Claude Code, Codex & Cursor History"
-description: "Full-text search and browse local Claude Code, Codex, Cursor, and Gemini CLI sessions in a terminal viewer. Filter by project and export cited excerpts."
+published: "2026-10-03"
+updated: "2026-12-29"
+title: "Claude Code & Codex History Search & Viewer"
+description: "Full-text search and browse local Claude Code, Codex, Cursor, and Gemini CLI history in a terminal TUI or offline HTML viewer. Filter by file, model, or errors."
 faq:
   - question: "Does searching AI coding history require an API key or send data to the cloud?"
     answer: "No. Agent Dump builds a local SQLite FTS5 index under its own cache directory and runs full-text search completely offline. No API key is needed and original session files are never modified."
+  - question: "Can I view Claude Code or Codex session history in a browser?"
+    answer: "Yes. Besides the terminal TUI (agent-dump browse), run agent-dump export <URI> --format html --open to open a self-contained offline HTML5 transcript viewer with collapsible tool calls, turn navigation, and light/dark themes."
   - question: "What parts of a session does Agent Dump search?"
-    answer: "Full-text search covers normalized session titles, user and assistant messages, reasoning blocks, and tool state including tool errors. That makes it easy to trace failed commands or specific error messages across tools."
+    answer: "Full-text search covers normalized session titles, user and assistant messages, reasoning blocks, and tool state including tool errors. Combine with file:, model:, has:error, has:subagent, and --here to narrow results."
   - question: "Can I search only sessions from a specific project or date range?"
-    answer: "Yes. Pass path:. inside --query from your project root to match its working directory, filter tools with provider:claude,codex, and narrow dates with --days, --since, or --until."
+    answer: "Yes. Pass --here from your repository root (or path:. inside --query), filter tools with provider:claude,codex, and narrow dates with --days, --since, or --until."
 ---
 
 When you remember fixing a bug or making a design decision with an AI assistant—but cannot remember whether it happened in Claude Code, Codex, Cursor, or Gemini CLI—search all of your local transcripts at once with Agent Dump.
@@ -38,15 +41,22 @@ Every distinct word must occur in the session, across titles, visible dialogue, 
 agent-dump search 'auth timeout' --since 2026-11-01 --until 2026-11-27
 ```
 
-## Filter by project or AI coding tool
+## Filter by project, touched file, model, or tool errors
 
-Run from your repository root to limit hits to the current working directory and specific tools:
+Run from your repository root with `--here` to limit hits to the current working directory, and combine structured facets (`provider:`, `file:`, `model:`, `role:`, `has:error`, `has:subagent`, `limit:`) in `--query` (`-q`):
 
 ```sh
-agent-dump search 'database migration' --days 90 --query 'provider:claude,codex path:.'
+# Search only Claude Code and Codex sessions in this repo
+agent-dump search 'database migration' --here --days 90 -q 'provider:claude,codex'
+
+# Find sessions that touched a file and hit a tool error
+agent-dump list --here --days 30 -q 'file:auth.rs has:error'
+
+# Filter by model or subagent activity
+agent-dump list --days 30 -q 'model:claude-sonnet has:subagent'
 ```
 
-Put your search keywords in `search` (so results are ranked with evidence snippets) and put scope filters (`provider:`, `path:`, `role:`, `limit:`) in `--query`.
+Put your search keywords in `search` (so results are ranked with evidence snippets) and put scope filters in `--query`.
 
 ## Locate matching messages and trace decisions
 
@@ -64,15 +74,21 @@ agent-dump 'codex://YOUR_SESSION_ID' --message 'REVISION:POSITION' --before 2 --
 
 Because a locator is bound to a source revision, re-run `search --locate` if the session has new messages.
 
-## Browse and search interactively in the terminal
+## Browse in the terminal or open an offline HTML viewer
 
 Open the terminal reader pre-filtered to your project:
 
 ```sh
-agent-dump browse --days 90 --query 'provider:claude,codex path:.'
+agent-dump browse --here --days 90 -q 'provider:claude,codex'
 ```
 
-Press `Enter` to open a conversation, `/` to search inside it, `n` / `N` to jump between hits, `t` to expand tool calls and errors, and `q` to quit. For scripts and AI agents, use [bounded JSON reading](/guides/handoff-context-to-ai-agent/).
+Press `Enter` to open a conversation, `/` to search inside it, `n` / `N` to jump between hits, `t` to expand tool calls and errors, `C` to copy a cited excerpt, and `q` to quit. Prefer reading in a browser? Export any session to a standalone, zero-network HTML5 page and open it immediately:
+
+```sh
+agent-dump export 'claude://YOUR_SESSION_ID' --format html --open --output ./exports
+```
+
+For scripts and AI agents, use [bounded JSON reading](/guides/handoff-context-to-ai-agent/) or [audit token & cost stats](/guides/ai-coding-token-cost-stats/).
 
 ## Export a cited context excerpt
 
@@ -97,4 +113,4 @@ An exported Markdown excerpt looks like this:
 Upstream returns 504 now and then. Raise auth timeout from 30s to 60s?
 ```
 
-Provider format rules still apply (for example, Cursor supports `json` and `print`, not `markdown`). If a query returns nothing, shorten the keywords, widen `--days`, remove `path:.`, and run `agent-dump providers` to verify discovered sources.
+Provider format rules still apply (for example, Cursor supports `json`, `html`, and `print`, not `markdown`). If a query returns nothing, shorten the keywords, widen `--days`, remove `--here` or `path:.`, and run `agent-dump providers` to verify discovered sources.
