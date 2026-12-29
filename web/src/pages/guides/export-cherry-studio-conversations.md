@@ -4,9 +4,10 @@ locale: "en"
 slug: "export-cherry-studio-conversations"
 category: "export"
 order: 6
-updated: "2026-11-27"
-title: "Export Cherry Studio 2.x Chats & Agent Sessions to Markdown"
-description: "Export local Cherry Studio 2.x chats (topic-*) and agent sessions (session-*) from cherrystudio.sqlite to Markdown or JSON. Read-only CLI, no API key required."
+published: "2026-11-27"
+updated: "2026-12-29"
+title: "Export Cherry Studio 2.x Chats to MD & HTML"
+description: "Export local Cherry Studio 2.x chats (topic-*) and agent sessions (session-*) from cherrystudio.sqlite to Markdown, offline HTML, or JSON. Read-only CLI."
 faq:
   - question: "Where does Cherry Studio 2.x store its local database?"
     answer: "Cherry Studio 2.x stores conversations in Data/cherrystudio.sqlite under ~/Library/Application Support/CherryStudio on macOS, %APPDATA%\\CherryStudio on Windows, or ~/.config/CherryStudio on Linux, or paths configured in ~/.cherrystudio/boot-config.json."
@@ -48,13 +49,16 @@ Cherry Studio uses two URI forms:
 - `cherry://topic-<id>` — ordinary chats (exports the active root-to-leaf conversation path; no working directory).
 - `cherry://session-<id>` — agent sessions (read chronologically, with the agent workspace as working directory so `path:.` works for agent sessions).
 
-## Export to Markdown or JSON
+## Export to Markdown, offline HTML, or JSON
 
 Replace `YOUR_ID` with a real `topic-<id>` or `session-<id>` from the list:
 
 ```sh
 # Export Markdown
 agent-dump export 'cherry://topic-YOUR_ID' --format markdown --output ./exports
+
+# Open a standalone offline HTML view in your browser
+agent-dump export 'cherry://topic-YOUR_ID' --format html --open --output ./exports
 
 # Export both Markdown and structured JSON
 agent-dump export 'cherry://session-YOUR_ID' --format json,markdown --output ./exports
@@ -63,7 +67,7 @@ agent-dump export 'cherry://session-YOUR_ID' --format json,markdown --output ./e
 agent-dump browse --days 30 --query 'provider:cherry'
 ```
 
-Files are written to `./exports/cherry/<id>.md` and `.json`. Cherry Studio supports `markdown`, `json`, and `print` (not `raw`). Text, reasoning, tool calls/results, code, and translations are normalized; JSON also preserves file references and per-currency recorded costs.
+Files are written to `./exports/cherry/<id>.md`, `.html`, and `.json`. Cherry Studio supports `markdown`, `html`, `json`, and `print` (not `raw`). Text, reasoning, tool calls/results, code, and translations are normalized; JSON also preserves file references and per-currency recorded costs.
 
 ## Portable installs & troubleshooting
 
@@ -75,4 +79,4 @@ Agent Dump looks up Cherry Studio in this order:
 
 If you use a portable or dev installation, set `CHERRYSTUDIO_USER_DATA_DIR` and run `agent-dump providers` to confirm the active database. Deleted chats and messages are automatically excluded.
 
-Next, [save exported Markdown to Obsidian](/guides/save-ai-conversations-to-obsidian/) or [search across all local AI tools](/guides/search-ai-coding-history/).
+Next, [audit Cherry Studio token & cost stats](/guides/ai-coding-token-cost-stats/), [save exported Markdown to Obsidian](/guides/save-ai-conversations-to-obsidian/), or [search across all local AI tools](/guides/search-ai-coding-history/).

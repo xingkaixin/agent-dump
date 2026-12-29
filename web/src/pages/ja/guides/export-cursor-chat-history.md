@@ -4,14 +4,15 @@ locale: "ja"
 slug: "export-cursor-chat-history"
 category: "export"
 order: 3
-updated: "2026-12-06"
+published: "2026-12-06"
+updated: "2026-12-29"
 title: "Cursor のチャット・Composer 履歴を state.vscdb からエクスポート"
-description: "ローカルの Cursor globalStorage/state.vscdb を読み取り専用で開き、Composer 履歴を一覧・検索・JSON エクスポートまたはテキスト出力する方法を解説。"
+description: "ローカルの Cursor globalStorage/state.vscdb を読み取り専用で開き、Composer 履歴を一覧・検索・オフライン HTML や JSON へエクスポートする方法を解説。"
 faq:
   - question: "Cursor のローカルチャット履歴はどこに保存されていますか？"
     answer: "Cursor は Composer の対話履歴を globalStorage/state.vscdb に保存します。既定パスは macOS が ~/Library/Application Support/Cursor/User、Windows が %APPDATA%\\Cursor\\User、Linux が ~/.config/Cursor/User です。ワークスペースパスは workspaceStorage/*/workspace.json から解決されます。"
-  - question: "Cursor の履歴は Markdown 形式で直接エクスポートできますか？"
-    answer: "Cursor がサポートする形式は --format json と --format print で、--format markdown と --format raw は対象外です。ただし URI をそのまま出力すると読みやすい Markdown 形式のテキストが標準出力に出るため、agent-dump 'cursor://YOUR_COMPOSER_ID' > session.md で保存できます。"
+  - question: "Cursor の履歴はどの形式にエクスポートできますか？"
+    answer: "Cursor がサポートする形式は --format json、--format html（--open でオフライン HTML をブラウザ表示）、--format print です。--format markdown と --format raw は対象外ですが、agent-dump 'cursor://YOUR_COMPOSER_ID' > session.md で読みやすいテキストを保存できます。"
   - question: "state.vscdb を読み取ると起動中の Cursor に影響しますか？"
     answer: "影響しません。Agent Dump は Cursor の SQLite データベースを読み取り専用モードで開き、Cursor のユーザーデータディレクトリには一切書き込みません。"
 ---
@@ -77,11 +78,14 @@ agent-dump export 'cursor://YOUR_COMPOSER_ID' --format json --output ./exports
 }
 ```
 
-## 読みやすいテキスト出力やターミナル閲覧
+## オフライン HTML 出力・テキスト出力・ターミナル閲覧
 
-Cursor は `json` と `print` 形式に対応しています（`--format markdown` や `--format raw` を指定すると非対応の診断を返します）。読みやすいテキストをファイルに保存したり、ターミナル上で対話検索したりするには次を実行します：
+Cursor は `json`・`html`・`print` 形式に対応しています（`--format markdown` や `--format raw` を指定すると非対応の診断を返します）。ブラウザで見やすいオフライン HTML を開くか、テキスト出力やターミナル閲覧を実行します：
 
 ```sh
+# 外部通信なしのオフライン HTML5 ページをブラウザで開く
+agent-dump export 'cursor://YOUR_COMPOSER_ID' --format html --open --output ./exports
+
 # 読みやすい対話ログをファイルへ保存
 agent-dump 'cursor://YOUR_COMPOSER_ID' > ./exports/cursor-chat.md
 
@@ -99,4 +103,4 @@ Agent Dump は `CURSOR_DATA_PATH/globalStorage/state.vscdb` を優先して参�
 
 セッションが見つからない場合は、`agent-dump providers` で認識されたデータベースパスを確認し、`--days 90` で期間を広げるか、`path:.` を外して試してください（作業ディレクトリは該当 Composer を参照する `workspaceStorage/*/workspace.json` から取得されます）。
 
-続けて [Search AI Coding History（英語）](/guides/search-ai-coding-history/) や [Hand off context to an AI agent（英語）](/guides/handoff-context-to-ai-agent/) も参照してください。
+続けて [トークン・コスト集計](/ja/guides/ai-coding-token-cost-stats/)、[履歴の全文検索とビューアー](/ja/guides/search-ai-coding-history/)、[AI Agent へのコンテキスト引き継ぎ](/ja/guides/handoff-context-to-ai-agent/) も参照してください。

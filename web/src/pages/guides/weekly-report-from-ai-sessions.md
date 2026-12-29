@@ -3,7 +3,8 @@ layout: "../../layouts/Guide.astro"
 locale: "en"
 slug: "weekly-report-from-ai-sessions"
 category: "reports"
-order: 9
+order: 10
+published: "2026-10-03"
 updated: "2026-12-17"
 title: "Weekly Work Reports from Codex & Claude Code Sessions"
 description: "Turn local Codex and Claude Code sessions into a daily or weekly work report. Preview scope with --dry-run, emit a pre-sliced input bundle, or run AI collect."

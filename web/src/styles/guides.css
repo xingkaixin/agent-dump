@@ -52,8 +52,8 @@
   overflow-wrap: anywhere;
   margin-top: 18px;
   font-weight: 450;
-  font-size: clamp(32px, 5vw, 66px);
-  line-height: 1.14;
+  font-size: clamp(28px, 4.2vw, 52px);
+  line-height: 1.16;
   letter-spacing: -0.02em;
 }
 .gdesc {
@@ -69,6 +69,39 @@
   margin-top: 16px;
   font: 500 13px/1.4 var(--mono);
   color: var(--signal-ink);
+}
+.gquick {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 20px;
+}
+.gquick-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  padding: 0 11px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  font: 500 12px/1.2 var(--mono);
+  color: var(--fg2);
+  text-decoration: none;
+  transition:
+    border-color 0.15s,
+    background-color 0.15s,
+    color 0.15s,
+    transform 0.12s var(--ease-out);
+}
+.gquick-link:active {
+  transform: scale(0.98);
+}
+@media (hover: hover) and (pointer: fine) {
+  .gquick-link:hover {
+    border-color: var(--signal-ink);
+    background: var(--signal-wash);
+    color: var(--signal-deep);
+  }
 }
 .cats {
   display: grid;
@@ -441,6 +474,43 @@
   height: 4px;
   border-radius: 50%;
   background: var(--line-strong);
+}
+.ghero-install {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 24px;
+  max-width: 720px;
+}
+.ghero-install-tabs {
+  display: inline-flex;
+  gap: 6px;
+  flex: none;
+}
+.ghero-install-cmd {
+  flex: 1 1 320px;
+  min-width: 0;
+  max-width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px 6px 14px;
+  border-radius: 10px;
+  background: var(--t-bg);
+  box-shadow: 0 0 0 1px var(--t-edge);
+  font: 13px/1.5 var(--mono);
+  color: var(--t-fg);
+}
+.ghero-install-cmd code {
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  white-space: pre;
+}
+.ghero-install-cmd .cbtn {
+  min-height: 32px;
+  flex: none;
 }
 .steps {
   display: grid;

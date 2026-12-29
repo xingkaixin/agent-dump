@@ -4,9 +4,10 @@ locale: "en"
 slug: "export-codex-session"
 category: "export"
 order: 1
-updated: "2026-11-27"
-title: "Export or Copy Codex Sessions to Markdown & JSON"
-description: "Export or copy local OpenAI Codex CLI sessions from ~/.codex to Markdown, JSON, or clipboard in one command. Read-only, handles archived rollouts."
+published: "2026-09-19"
+updated: "2026-12-29"
+title: "Export Codex Sessions to Markdown, HTML & JSON"
+description: "Export or copy local OpenAI Codex CLI sessions from ~/.codex to Markdown, offline HTML, JSON, or clipboard in one command. Read-only, handles archived rollouts."
 faq:
   - question: "Can I copy a Codex conversation as Markdown?"
     answer: "Yes. Export the session with agent-dump export 'codex://YOUR_SESSION_ID' --format markdown, open the printed .md file, or print directly to stdout and pipe to your clipboard (for example pbcopy on macOS)."
@@ -89,11 +90,15 @@ agent-dump 'codex://YOUR_SESSION_ID' | pbcopy
 agent-dump 'codex://YOUR_SESSION_ID' | wl-copy
 ```
 
-## 4. Export JSON, raw JSONL, or batch export
+## 4. Export offline HTML, JSON, raw JSONL, or batch export
 
-Run `agent-dump export 'codex://YOUR_SESSION_ID' --format json,markdown --output ./exports` to export structured JSON (with token totals and message parts) alongside Markdown in one command:
+Run `agent-dump export 'codex://YOUR_SESSION_ID' --format html --open --output ./exports` to inspect a conversation in a standalone, zero-network HTML5 page with collapsible tool calls, or export structured JSON alongside Markdown in one command:
 
 ```sh
+# Open a self-contained offline HTML view in your browser
+agent-dump export 'codex://YOUR_SESSION_ID' --format html --open --output ./exports
+
+# Export structured JSON (with token totals) and Markdown together
 agent-dump export 'codex://YOUR_SESSION_ID' --format json,markdown --output ./exports
 ```
 
@@ -112,4 +117,4 @@ Press `Space` to select multiple sessions and `e` to export them together. Expor
 - Check `CODEX_HOME`. Agent Dump checks `CODEX_HOME`, then `~/.codex` (`sessions/` and `archived_sessions/`). Point `CODEX_HOME` to the Codex home directory, not a single rollout file.
 - Make sure you replaced `YOUR_SESSION_ID` with a real URI from `agent-dump list`.
 
-For a notes workflow, see [save AI conversations to Obsidian](/guides/save-ai-conversations-to-obsidian/). To search across tools or export another CLI, see [search AI coding history](/guides/search-ai-coding-history/) and [export Claude Code conversations](/guides/export-claude-code-conversations/).
+For a notes workflow, see [save AI conversations to Obsidian](/guides/save-ai-conversations-to-obsidian/). To track token usage across sessions, search history, or export another CLI, see [token & cost stats](/guides/ai-coding-token-cost-stats/), [search AI coding history](/guides/search-ai-coding-history/), and [export Claude Code conversations](/guides/export-claude-code-conversations/).

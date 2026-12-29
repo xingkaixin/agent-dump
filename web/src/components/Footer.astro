@@ -25,7 +25,9 @@ const claudeGuidePath =
 const handoffGuidePath =
   locale === "zh"
     ? "/zh/guides/handoff-context-to-ai-agent/"
-    : "/guides/handoff-context-to-ai-agent/";
+    : locale === "ja"
+      ? "/ja/guides/handoff-context-to-ai-agent/"
+      : "/guides/handoff-context-to-ai-agent/";
 
 const outbound = [
   { label: t.footerGithub, href: site.repo, rel: "noopener noreferrer" },

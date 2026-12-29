@@ -45,6 +45,18 @@ test("guide quick-install card defaults to npx, copies commands, and FAQ emits J
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
   await page.goto("/guides/export-cursor-chat-history/");
 
+  const heroInstall = page.locator("[data-guide-hero-install]");
+  await expect(heroInstall).toBeVisible();
+  await heroInstall.locator("[data-ginst-copy]").click();
+  await expect
+    .poll(() => page.evaluate(() => navigator.clipboard.readText()))
+    .toBe("npx @agent-dump/cli list --days 30 -q 'provider:cursor'");
+  await heroInstall.getByRole("button", { name: "Homebrew", exact: true }).click();
+  await heroInstall.locator("[data-ginst-copy]").click();
+  await expect
+    .poll(() => page.evaluate(() => navigator.clipboard.readText()))
+    .toBe("brew install xingkaixin/tap/agent-dump");
+
   const installBox = page.locator("[data-guide-install]");
   await expect(installBox).toBeVisible();
   await expect(
@@ -71,6 +83,11 @@ test("guide quick-install card defaults to npx, copies commands, and FAQ emits J
     (node: { "@type"?: string }) => node["@type"] === "FAQPage",
   );
   expect(faq?.mainEntity?.length).toBeGreaterThan(0);
+  const article = jsonLd["@graph"]?.find(
+    (node: { "@type"?: string }) => node["@type"] === "Article",
+  );
+  expect(article?.datePublished).toBeTruthy();
+  expect(article?.image).toContain("/assets/og-image.png");
 });
 
 test("Claude Code and Codex guides expose comparison table, anchors, and copy tracking", async ({

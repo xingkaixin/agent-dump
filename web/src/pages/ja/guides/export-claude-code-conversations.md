@@ -4,9 +4,10 @@ locale: "ja"
 slug: "export-claude-code-conversations"
 category: "export"
 order: 2
-updated: "2026-12-17"
-title: "Claude Code セッションを Markdown・JSON にエクスポート"
-description: "ローカルの Claude Code セッションや会話履歴を Markdown や構造化 JSON（トークン統計・メッセージ配列付き）で保存。一括エクスポートや履歴が見つからない時の確認方法も解説。"
+published: "2026-11-24"
+updated: "2026-12-29"
+title: "Claude Code セッションを Markdown・HTML・JSON にエクスポート"
+description: "ローカルの Claude Code セッションや会話履歴を Markdown・オフライン HTML・構造化 JSON（トークン統計付き）で保存。一括エクスポートや見つからない時の確認方法も解説。"
 faq:
   - question: "Claude Code のローカルセッションはどこに保存されていますか？"
     answer: "Claude Code は ~/.claude/projects/<project>/<session>.jsonl に会話ログを保存し、サブエージェントの履歴は <session>/subagents/ 配下にあります。カスタムディレクトリを使う場合は CLAUDE_CONFIG_DIR を設定してください。"
@@ -62,7 +63,7 @@ agent-dump export 'claude://YOUR_SESSION_ID' --format json,markdown --output ./e
 
 `--format json` は正規化された JSON ファイルを書き出します。セッションメタデータ（`id`、`title`、`directory`、`version`、`time_created`、`time_updated`）、集計 `stats`（`total_input_tokens`、`total_output_tokens`、`total_cost`、`message_count`）、および `messages` 配列（`role`、`model`、`time_created`、`tokens`、`cost`、構造化 `parts`）が含まれます。未加工の元ファイルが必要な場合は `--format raw` で `.raw.jsonl` をそのままコピーできます。
 
-`--format json` はファイルへのエクスポートであり、検索や読み取りモードで標準出力へ構造化 JSON を出す `--json` とは別です。長い会話の一部だけをスクリプトで取得したい場合は、[bounded session reading（英語）](/guides/handoff-context-to-ai-agent/) を使ってページ単位で読み取ってください。
+`--format json` はファイルへのエクスポートであり、検索や読み取りモードで標準出力へ構造化 JSON を出す `--json` とは別です。ブラウザで見やすく確認したい場合は `agent-dump export 'claude://YOUR_SESSION_ID' --format html --open --output ./exports` でオフライン HTML5 ページを開けます。長い会話の一部だけをスクリプトで取得したい場合は、[AI Agent へのコンテキスト引き継ぎ](/ja/guides/handoff-context-to-ai-agent/)を使ってページ単位で読み取ってください。
 
 ## 複数セッションをまとめてエクスポート
 
@@ -80,4 +81,4 @@ agent-dump browse --days 30 --query 'provider:claude'
 
 Agent Dump はローカル保存済みの履歴のみを読み取ります。リモートアカウントから取得したり、削除された元ファイルを復元したりはできません。エクスポートしたファイルを共有する前に、公開すべきでないプロジェクト情報が含まれていないか確認してください。
 
-続けて [Search AI Coding History（英語）](/guides/search-ai-coding-history/) や [Save AI conversations to Obsidian（英語）](/guides/save-ai-conversations-to-obsidian/) も活用できます。
+続けて [履歴の全文検索とビューアー](/ja/guides/search-ai-coding-history/)、[トークン・コスト集計](/ja/guides/ai-coding-token-cost-stats/)、または [Save AI conversations to Obsidian（英語）](/guides/save-ai-conversations-to-obsidian/) も活用できます。

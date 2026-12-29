@@ -12,6 +12,7 @@ export interface Guide {
   description: string;
   category: "export" | "search" | "handoff" | "reports";
   order: number;
+  published?: string;
   updated: string;
   faq?: GuideFaq[];
 }
@@ -43,6 +44,7 @@ function parseFrontmatter(raw: string): Guide {
     description: data.description,
     category: data.category as Guide["category"],
     order: Number(data.order),
+    published: data.published,
     updated: data.updated,
   };
 }
@@ -101,10 +103,10 @@ export async function getGuides(locale: Locale) {
 export const guideUi = {
   en: {
     label: "Guides",
-    seoTitle: "AI Session Export, Search & Handoff Guides",
-    title: "Make your history useful.",
+    seoTitle: "AI Session Export, Search, Stats & Handoff Guides",
+    title: "AI coding session export, search & handoff guides.",
     description:
-      "Practical guides to finding, exporting, and reusing your AI coding conversations. Real commands, from the first search to the next project.",
+      "Practical guides to finding, auditing, exporting, and reusing your AI coding conversations. Real commands, from the first search to the next project.",
     all: "All guides",
     read: "Read guide",
     readFallback: "Read guide",
@@ -116,6 +118,8 @@ export const guideUi = {
     empty: "No guides match. Try another keyword.",
     search: "Search guides",
     note: "Start with a task. Leave with a command.",
+    quickJumpLabel: "Jump by tool or task",
+    heroTryLabel: "Quick start",
     count: "{count} guides",
     found: "{count} of {total} guides",
     clear: "Clear search and filters",
@@ -131,15 +135,15 @@ export const guideUi = {
       export: "Export & archive",
       search: "Search & read",
       handoff: "Agent handoff",
-      reports: "Work reports",
+      reports: "Stats & reports",
     },
   },
   zh: {
     label: "使用说明",
-    seoTitle: "AI 会话导出、搜索与上下文交接指南",
-    title: "让历史对话，继续有用。",
+    seoTitle: "AI 会话导出、搜索、统计与上下文交接指南",
+    title: "AI 编码会话导出、搜索与交接指南。",
     description:
-      "从找回一次讨论，到导出记录、交接上下文和整理周报。每篇指南都从具体场景出发，提供可以照着操作的命令。",
+      "从全文搜索、Token 费用统计，到导出 Markdown / 离线 HTML、交接上下文和整理周报。每篇指南都从具体场景出发，提供可直接运行的命令。",
     all: "全部指南",
     read: "阅读指南",
     readFallback: "阅读指南",
@@ -151,6 +155,8 @@ export const guideUi = {
     empty: "没有匹配的指南，试试其他关键词。",
     search: "搜索指南",
     note: "找到你的场景，直接开始操作。",
+    quickJumpLabel: "按工具或场景直达",
+    heroTryLabel: "快速开始",
     count: "共 {count} 篇指南",
     found: "找到 {count} / {total} 篇指南",
     clear: "清除搜索与筛选",
@@ -166,15 +172,15 @@ export const guideUi = {
       export: "导出与归档",
       search: "搜索与阅读",
       handoff: "Agent 交接",
-      reports: "工作报告",
+      reports: "统计与报告",
     },
   },
   ja: {
     label: "使い方",
-    seoTitle: "AIセッションのエクスポート・検索・引き継ぎガイド",
-    title: "対話の履歴を、次の仕事へ。",
+    seoTitle: "AIセッションのエクスポート・検索・集計・引き継ぎガイド",
+    title: "AI コーディング履歴のエクスポート・検索・引き継ぎガイド。",
     description:
-      "AIとの対話の検索、エクスポート、引き継ぎを実際のコマンドで解説します。主要ガイドは日本語で読めます。",
+      "AIとの対話の検索、トークン集計、Markdown・オフラインHTMLエクスポート、MCP引き継ぎを実際のコマンドで解説します。",
     all: "すべてのガイド",
     read: "ガイドを読む",
     readFallback: "ガイドを読む（英語）",
@@ -186,6 +192,8 @@ export const guideUi = {
     empty: "一致するガイドはありません。別のキーワードをお試しください。",
     search: "ガイドを検索",
     note: "目的に合うガイドから始めましょう。未翻訳の記事は英語で提供しています。",
+    quickJumpLabel: "ツール・目的から探す",
+    heroTryLabel: "クイックスタート",
     count: "全 {count} 件のガイド",
     found: "{total} 件中 {count} 件のガイド",
     clear: "検索と絞り込みをクリア",
@@ -201,7 +209,7 @@ export const guideUi = {
       export: "エクスポート",
       search: "検索と閲覧",
       handoff: "Agentへの引き継ぎ",
-      reports: "作業レポート",
+      reports: "統計・レポート",
     },
   },
 };

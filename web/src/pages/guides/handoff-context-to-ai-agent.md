@@ -3,7 +3,8 @@ layout: "../../layouts/Guide.astro"
 locale: "en"
 slug: "handoff-context-to-ai-agent"
 category: "handoff"
-order: 8
+order: 9
+published: "2026-10-03"
 updated: "2026-12-17"
 title: "Give an AI agent context from a previous session"
 description: "Hand off prior Codex, Claude Code, or Cursor context to a new AI agent via local read-only MCP, reading prompts, or cursor-paginated JSON."

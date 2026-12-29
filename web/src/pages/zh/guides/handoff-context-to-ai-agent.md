@@ -3,7 +3,8 @@ layout: "../../../layouts/Guide.astro"
 locale: "zh"
 slug: "handoff-context-to-ai-agent"
 category: "handoff"
-order: 8
+order: 9
+published: "2026-10-03"
 updated: "2026-12-17"
 title: "给 AI Agent 交接会话上下文"
 description: "通过本地只读 MCP、读取说明或带游标的 JSON 分页，让新任务接续之前的 Codex、Claude Code 或 Cursor 对话上下文。"

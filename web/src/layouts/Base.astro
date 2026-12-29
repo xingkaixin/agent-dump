@@ -15,7 +15,7 @@ interface Props {
     title: string;
     description: string;
     paths: Partial<Record<Locale, string>>;
-    article?: { updated: string };
+    article?: { published?: string; updated: string };
     breadcrumbs?: { name: string; path: string }[];
     faq?: { question: string; answer: string }[];
   };
@@ -36,6 +36,9 @@ const alternates = [
   })),
   { hreflang: "x-default", href: new URL(paths.en!, site.origin).href },
 ];
+
+const preloadedFonts =
+  locale === "en" ? [sansCore, mono400, mono500, mono600] : [mono400, mono500];
 
 const jsonLd = {
   "@context": "https://schema.org",
@@ -63,7 +66,9 @@ const jsonLd = {
             "@id": `${canonical}#article`,
             headline: page.title.replace(/ \| Agent Dump$/, ""),
             description,
+            image: ogImage,
             inLanguage: t.htmlLang,
+            datePublished: page.article.published ?? page.article.updated,
             dateModified: page.article.updated,
             mainEntityOfPage: { "@id": canonical },
             author: { "@id": `${site.origin}/#author` },
@@ -149,7 +154,7 @@ const jsonLd = {
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-    {[sansCore, mono400, mono500, mono600].map((href) => (
+    {preloadedFonts.map((href) => (
       <link
         rel="preload"
         href={href}
@@ -179,7 +184,13 @@ const jsonLd = {
     <!-- Open Graph -->
     <meta property="og:type" content={page?.article ? "article" : "website"} />
     {page?.article && (
-      <meta property="article:modified_time" content={page.article.updated} />
+      <>
+        <meta
+          property="article:published_time"
+          content={page.article.published ?? page.article.updated}
+        />
+        <meta property="article:modified_time" content={page.article.updated} />
+      </>
     )}
     <meta property="og:url" content={canonical} />
     <meta property="og:site_name" content="Agent Dump" />

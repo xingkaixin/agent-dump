@@ -4,9 +4,10 @@ locale: "zh"
 slug: "export-opencode-sessions"
 category: "export"
 order: 5
-updated: "2026-11-27"
-title: "将 OpenCode 会话导出为 Markdown 和 JSON（兼容 1.x / 2.x）"
-description: "只读读取本地 OpenCode 1.x 与 2.x 的 opencode.db，导出对话为 Markdown 或 JSON。支持自定义 OPENCODE_DB 数据库，无需 API Key。"
+published: "2026-11-27"
+updated: "2026-12-29"
+title: "OpenCode 1.x / 2.x 会话导出为 Markdown、HTML 与 JSON"
+description: "只读读取本地 OpenCode 1.x 与 2.x 的 opencode.db，导出对话为 Markdown、离线 HTML 或 JSON。支持自定义 OPENCODE_DB 数据库，无需 API Key。"
 faq:
   - question: "Agent Dump 支持 OpenCode 2.x 吗？"
     answer: "支持。Agent Dump 同时兼容 OpenCode 2.x 的 session_v2/session_message 表和旧版 SQLite 表。同一会话 ID 共存时以 V2 为准；当 OpenCode 完成 migration.v1-v2 迁移后仅读取 V2，避免已删除会话重新出现。"
@@ -48,13 +49,16 @@ agent-dump list --days 30 --query 'provider:opencode path:.'
 
 活跃和归档会话都会以 `opencode://<session-id>` 列出，没有可见消息的空会话会自动跳过。
 
-## 导出为 Markdown 或 JSON
+## 导出为 Markdown、离线 HTML 或 JSON
 
 将 `YOUR_SESSION_ID` 替换为列表中的真实 ID：
 
 ```sh
 # 导出为 Markdown
 agent-dump export 'opencode://YOUR_SESSION_ID' --format markdown --output ./exports
+
+# 导出独立离线 HTML 页面并在浏览器打开
+agent-dump export 'opencode://YOUR_SESSION_ID' --format html --open --output ./exports
 
 # 同时导出 Markdown 和结构化 JSON
 agent-dump export 'opencode://YOUR_SESSION_ID' --format json,markdown --output ./exports
@@ -89,4 +93,4 @@ OPENCODE_DB=opencode-beta.db agent-dump list --days 30 --query 'provider:opencod
 
 相对路径会基于 `$XDG_DATA_HOME/opencode`（或 `~/.local/share/opencode`）解析。显式指定的路径不存在时会直接报错，不会静默回退到其他数据库。运行 `agent-dump providers` 可随时确认实际命中的数据库路径。
 
-接下来可以[跨 OpenCode、Codex 与 Claude Code 搜索历史](/zh/guides/search-ai-coding-history/)，或[把对话保存到 Obsidian](/zh/guides/save-ai-conversations-to-obsidian/)。
+接下来可以[统计 OpenCode 的 Token 与费用](/zh/guides/ai-coding-token-cost-stats/)、[跨 OpenCode、Codex 与 Claude Code 搜索历史](/zh/guides/search-ai-coding-history/)，或[把对话保存到 Obsidian](/zh/guides/save-ai-conversations-to-obsidian/)。

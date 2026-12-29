@@ -4,9 +4,10 @@ locale: "zh"
 slug: "export-claude-code-conversations"
 category: "export"
 order: 2
-updated: "2026-11-27"
-title: "将 Claude Code 对话导出为 Markdown 和 JSON"
-description: "从本地 ~/.claude/projects 导出 Claude Code 会话与子代理记录为 Markdown、含 Token 统计的 JSON 或原始 JSONL。免费只读 CLI，支持批量导出。"
+published: "2026-10-03"
+updated: "2026-12-29"
+title: "将 Claude Code 对话导出为 Markdown、离线 HTML 与 JSON"
+description: "从本地 ~/.claude/projects 导出 Claude Code 会话与子代理记录为 Markdown、离线 HTML 浏览器页面、含 Token 统计的 JSON 或原始 JSONL，无需 API Key。"
 faq:
   - question: "Claude Code 的本地对话记录保存在哪里？"
     answer: "Claude Code 默认把会话保存为 ~/.claude/projects/<project>/<session>.jsonl，子代理记录在 <session>/subagents/ 下。如果你自定义了配置目录，运行前设置 CLAUDE_CONFIG_DIR 即可。"
@@ -132,9 +133,15 @@ Claude Code 运行时的 `--output-format json` 只输出单次无头调用的�
 
 如需保留未加工的源文件，使用 `--format raw` 导出 `.raw.jsonl`。注意 `--format json` 是写出导出文件，与 `--json`（将查询和分页读取结果输出到标准输出）不同。若脚本只需读取长会话的一部分，请看[分页读取与 Agent 交接](/zh/guides/handoff-context-to-ai-agent/)。
 
-## 在终端中浏览与批量导出
+## 离线 HTML 浏览、终端阅读与批量导出
 
-想预览内容并一次导出多个 Claude Code 会话：
+想在浏览器里清晰查看长对话、折叠工具调用并切换浅色/深色主题，直接导出无网络请求的独立 HTML5 页面：
+
+```sh
+agent-dump export 'claude://YOUR_SESSION_ID' --format html --open --output ./exports
+```
+
+想在终端预览内容并一次导出多个 Claude Code 会话：
 
 ```sh
 agent-dump browse --days 30 --query 'provider:claude'
@@ -153,7 +160,7 @@ Agent Dump 优先读取 `CLAUDE_CONFIG_DIR`，否则读取 `~/.claude`，扫描 
 - 去掉 `path:.`，确认是不是因为启动目录不同被过滤掉了。
 - 没有可见用户/助手消息的空会话会被自动跳过。
 
-接下来可以[跨工具搜索 AI 编码历史](/zh/guides/search-ai-coding-history/)，或[把对话保存到 Obsidian](/zh/guides/save-ai-conversations-to-obsidian/)。
+接下来可以[统计 Claude Code 与 Codex 的 Token 用量](/zh/guides/ai-coding-token-cost-stats/)、[跨工具搜索 AI 编码历史](/zh/guides/search-ai-coding-history/)，或[把对话保存到 Obsidian](/zh/guides/save-ai-conversations-to-obsidian/)。
 
 ## 延伸阅读
 

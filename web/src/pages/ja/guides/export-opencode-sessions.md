@@ -4,9 +4,10 @@ locale: "ja"
 slug: "export-opencode-sessions"
 category: "export"
 order: 5
-updated: "2026-12-06"
-title: "OpenCode セッションを Markdown・JSON にエクスポート（1.x / 2.x 対応）"
-description: "ローカルの OpenCode 1.x / 2.x SQLite データベース（opencode.db）を読み取り専用で開き、セッションを Markdown や JSON へエクスポートする手順を解説。"
+published: "2026-12-06"
+updated: "2026-12-29"
+title: "OpenCode セッションを Markdown・HTML・JSON に出力（1.x / 2.x）"
+description: "ローカルの OpenCode 1.x / 2.x SQLite データベース（opencode.db）を読み取り専用で開き、セッションを Markdown・オフライン HTML・JSON へエクスポートする手順を解説。"
 faq:
   - question: "Agent Dump は OpenCode 2.x に対応していますか？"
     answer: "はい。OpenCode 2.x の session_v2 / session_message テーブルと旧版 SQLite テーブルの両方に対応しています。同一セッション ID が共存する場合は V2 が優先され、migration.v1-v2 完了後は V2 のみを読み取るため削除済みセッションが再出現しません。"
@@ -48,13 +49,16 @@ agent-dump list --days 30 --query 'provider:opencode path:.'
 
 アクティブ・アーカイブ済みセッションの両方が `opencode://<session-id>` URI で表示されます。表示可能なメッセージがない空セッションは自動的にスキップされます。
 
-## Markdown または JSON にエクスポート
+## Markdown・オフライン HTML・JSON にエクスポート
 
 `YOUR_SESSION_ID` を一覧の実際の ID に置き換えて実行します：
 
 ```sh
 # Markdown にエクスポート
 agent-dump export 'opencode://YOUR_SESSION_ID' --format markdown --output ./exports
+
+# オフライン HTML としてブラウザで開く
+agent-dump export 'opencode://YOUR_SESSION_ID' --format html --open --output ./exports
 
 # Markdown と構造化 JSON を同時にエクスポート
 agent-dump export 'opencode://YOUR_SESSION_ID' --format json,markdown --output ./exports
@@ -89,4 +93,4 @@ OPENCODE_DB=opencode-beta.db agent-dump list --days 30 --query 'provider:opencod
 
 相対パスは `$XDG_DATA_HOME/opencode`（または `~/.local/share/opencode`）配下として解決されます。明示したパスが存在しない場合は別 DB へ暗黙フォールバックせずエラーを返します。現在選択されているパスは `agent-dump providers` でいつでも確認できます。
 
-続けて [Search AI Coding History（英語）](/guides/search-ai-coding-history/) や [Save AI conversations to Obsidian（英語）](/guides/save-ai-conversations-to-obsidian/) も活用できます。
+続けて [トークン・コスト集計](/ja/guides/ai-coding-token-cost-stats/)、[履歴の全文検索とビューアー](/ja/guides/search-ai-coding-history/)、または [Save AI conversations to Obsidian（英語）](/guides/save-ai-conversations-to-obsidian/) も活用できます。

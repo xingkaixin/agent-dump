@@ -26,6 +26,21 @@ const titleTokens =
       }, [])
     : null;
 const guides = await getGuides(locale);
+const bySlug = new Map(guides.map((guide) => [guide.slug, guide]));
+const quickJumpSpecs: { slug: string; label: Record<Locale, string> }[] = [
+  { slug: "export-codex-session", label: { en: "Codex", zh: "Codex 导出", ja: "Codex" } },
+  { slug: "export-claude-code-conversations", label: { en: "Claude Code", zh: "Claude Code 导出", ja: "Claude Code" } },
+  { slug: "export-cursor-chat-history", label: { en: "Cursor", zh: "Cursor 导出", ja: "Cursor" } },
+  { slug: "export-opencode-sessions", label: { en: "OpenCode", zh: "OpenCode 导出", ja: "OpenCode" } },
+  { slug: "export-gemini-cli-sessions", label: { en: "Gemini CLI", zh: "Gemini CLI 导出", ja: "Gemini CLI" } },
+  { slug: "search-ai-coding-history", label: { en: "Search & viewer", zh: "搜索与离线浏览", ja: "履歴検索・閲覧" } },
+  { slug: "ai-coding-token-cost-stats", label: { en: "Token & cost stats", zh: "Token 与费用统计", ja: "トークン・コスト集計" } },
+  { slug: "handoff-context-to-ai-agent", label: { en: "MCP handoff", zh: "MCP 上下文交接", ja: "MCP 引き継ぎ" } },
+];
+const quickJumps = quickJumpSpecs.flatMap((spec) => {
+  const entry = bySlug.get(spec.slug);
+  return entry ? [{ href: entry.href, label: spec.label[locale] }] : [];
+});
 const categories = Object.entries(t.categories).map(([key, label]) => ({
   key,
   label,
@@ -74,6 +89,11 @@ const most = Math.max(...categories.map((category) => category.count));
             </h1>
             <p class="gdesc">{t.description}</p>
             <p class="gnote"><Icon name="arrowRight" small />{t.note}</p>
+            <nav class="gquick" aria-label={t.quickJumpLabel}>
+              {quickJumps.map((item) => (
+                <a class="gquick-link" href={item.href}>{item.label}</a>
+              ))}
+            </nav>
           </div>
           <div class="cats rise" style="animation-delay: 0.1s" aria-hidden="true">
             {categories.map((category, index) => (

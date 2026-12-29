@@ -4,9 +4,10 @@ locale: "en"
 slug: "export-gemini-cli-sessions"
 category: "export"
 order: 4
-updated: "2026-11-27"
-title: "Export Gemini CLI Sessions to Markdown & JSON"
-description: "Export local Google Gemini CLI chats and subagent transcripts from ~/.gemini/tmp to Markdown, JSON, or raw JSONL. Supports JSONL replay, read-only, no API key."
+published: "2026-11-27"
+updated: "2026-12-29"
+title: "Export Gemini CLI Sessions to MD, HTML & JSON"
+description: "Export local Google Gemini CLI chats and subagents from ~/.gemini/tmp to Markdown, offline HTML, JSON, or raw JSONL. Supports JSONL replay, read-only."
 faq:
   - question: "Where does Gemini CLI store local chat sessions?"
     answer: "Gemini CLI stores chats under ~/.gemini/tmp/<project>/chats/*.jsonl (and legacy *.json), with subagent chats inside chats/<parent-session-id>/. Set GEMINI_CLI_HOME to the parent directory containing .gemini if you use a custom home."
@@ -48,13 +49,16 @@ agent-dump list --days 30 --query 'provider:gemini-cli path:.'
 
 Working directories are resolved from `tmp/<project>/.project_root`. Subagent chats under `chats/<parent-session-id>/` appear as separate `gemini-cli://<session-id>` entries.
 
-## Export to Markdown, JSON, or raw
+## Export to Markdown, offline HTML, JSON, or raw
 
 Replace `YOUR_SESSION_ID` with an ID from the list:
 
 ```sh
 # Export clean Markdown
 agent-dump export 'gemini-cli://YOUR_SESSION_ID' --format markdown --output ./exports
+
+# Open a standalone offline HTML view in your browser
+agent-dump export 'gemini-cli://YOUR_SESSION_ID' --format html --open --output ./exports
 
 # Export both Markdown and structured JSON
 agent-dump export 'gemini-cli://YOUR_SESSION_ID' --format json,markdown --output ./exports
@@ -63,7 +67,7 @@ agent-dump export 'gemini-cli://YOUR_SESSION_ID' --format json,markdown --output
 agent-dump browse --days 30 --query 'provider:gemini-cli'
 ```
 
-Files are written under `./exports/gemini-cli/<session-id>.md` and `.json`. Pass `--format raw` if you need the original underlying chat file copied untouched.
+Files are written under `./exports/gemini-cli/<session-id>.md`, `.html`, and `.json`. Pass `--format raw` if you need the original underlying chat file copied untouched.
 
 ```markdown
 # Session Dump
@@ -85,4 +89,4 @@ The migration script creates the index without IF NOT EXISTS. Wrap it in a condi
 - Run `agent-dump providers` to confirm the resolved Gemini CLI directory.
 - Files without a `sessionId` or chats with zero messages are skipped automatically.
 
-Next, [search across Gemini CLI, Claude Code, and Codex](/guides/search-ai-coding-history/) or [save transcripts to Obsidian](/guides/save-ai-conversations-to-obsidian/).
+Next, [track Gemini CLI & Codex token stats](/guides/ai-coding-token-cost-stats/), [search across Gemini CLI, Claude Code, and Codex](/guides/search-ai-coding-history/), or [save transcripts to Obsidian](/guides/save-ai-conversations-to-obsidian/).
