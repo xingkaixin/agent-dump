@@ -11,9 +11,12 @@ const featuredSlugs = new Set([
   "export-codex-session",
   "export-claude-code-conversations",
   "export-cursor-chat-history",
+  "export-opencode-sessions",
+  "export-gemini-cli-sessions",
   "search-ai-coding-history",
+  "ai-coding-token-cost-stats",
   "handoff-context-to-ai-agent",
-  "weekly-report-from-ai-sessions",
+  "save-ai-conversations-to-obsidian",
 ]);
 const guides = (await getGuides(locale)).filter((guide) =>
   featuredSlugs.has(guide.slug),

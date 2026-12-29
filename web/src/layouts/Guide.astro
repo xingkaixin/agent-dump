@@ -19,7 +19,7 @@ interface Props {
   headings: { depth: number; slug: string; text: string }[];
 }
 const { frontmatter: guide, headings } = Astro.props;
-const { locale, title, description, slug, updated } = guide;
+const { locale, title, description, slug, published, updated } = guide;
 const t = guideUi[locale];
 const titleWords = locale === "zh"
   ? [...new Intl.Segmenter("zh", { granularity: "word" }).segment(title)]
@@ -35,14 +35,48 @@ const nextGuide =
   allLocaleGuides.length > 1 && currentIdx >= 0
     ? allLocaleGuides[(currentIdx + 1) % allLocaleGuides.length]
     : undefined;
-const related = allLocaleGuides
-  .filter((entry) => entry.slug !== slug)
-  .sort(
-    (a, b) =>
-      Number(b.category === guide.category) -
-      Number(a.category === guide.category),
-  )
-  .slice(0, 2);
+const sameCategory = allLocaleGuides.filter(
+  (entry) => entry.category === guide.category,
+);
+const sameIdx = sameCategory.findIndex((entry) => entry.slug === slug);
+const rotatedSame =
+  sameIdx >= 0
+    ? [...sameCategory.slice(sameIdx + 1), ...sameCategory.slice(0, sameIdx)]
+    : sameCategory.filter((entry) => entry.slug !== slug);
+const otherCategory = allLocaleGuides.filter(
+  (entry) => entry.category !== guide.category && entry.slug !== slug,
+);
+const otherOffset = currentIdx >= 0 && otherCategory.length > 0
+  ? currentIdx % otherCategory.length
+  : 0;
+const rotatedOther = [
+  ...otherCategory.slice(otherOffset),
+  ...otherCategory.slice(0, otherOffset),
+];
+const samePick = rotatedSame.slice(0, 2);
+const otherPick = rotatedOther.slice(0, 4 - samePick.length);
+const related = [...samePick, ...otherPick].slice(0, 4);
+
+const heroTryBySlug: Record<string, string> = {
+  "export-codex-session": "npx @agent-dump/cli list --days 30 -q 'provider:codex'",
+  "export-claude-code-conversations": "npx @agent-dump/cli list --days 30 -q 'provider:claude'",
+  "export-cursor-chat-history": "npx @agent-dump/cli list --days 30 -q 'provider:cursor'",
+  "export-gemini-cli-sessions": "npx @agent-dump/cli list --days 30 -q 'provider:gemini-cli'",
+  "export-opencode-sessions": "npx @agent-dump/cli list --days 30 -q 'provider:opencode'",
+  "export-cherry-studio-conversations": "npx @agent-dump/cli list --days 30 -q 'provider:cherry'",
+  "search-ai-coding-history": "npx @agent-dump/cli browse --here --days 30",
+  "ai-coding-token-cost-stats": "npx @agent-dump/cli stats --days 30 --group-by model",
+  "handoff-context-to-ai-agent": "npx @agent-dump/cli list --here --days 7",
+  "weekly-report-from-ai-sessions": "npx @agent-dump/cli collect --days 7 --here --dry-run",
+  "save-ai-conversations-to-obsidian": "npx @agent-dump/cli list --days 30 -q 'provider:codex,claude'",
+};
+const heroInstallMethods = [
+  {
+    label: "npx",
+    code: heroTryBySlug[slug] ?? "npx @agent-dump/cli list --days 30",
+  },
+  { label: "Homebrew", code: "brew install xingkaixin/tap/agent-dump" },
+];
 const breadcrumbs = [
   { name: t.home, path: site.paths[locale] },
   { name: t.label, path: guideIndexPaths[locale] },
@@ -109,7 +143,7 @@ const content = withStepNumbers.replace(
     title: `${title} | Agent Dump`,
     description,
     paths,
-    article: { updated },
+    article: { published, updated },
     breadcrumbs,
     faq: guide.faq,
   }}
@@ -150,6 +184,42 @@ const content = withStepNumbers.replace(
           <span class="sep" aria-hidden="true"></span>
           <span>{t.updated} <time datetime={updated}>{updated}</time></span>
         </p>
+        <div
+          class="ghero-install"
+          data-guide-hero-install
+          data-guide-slug={slug}
+          data-copy-label={ui[locale].copy}
+          data-copied-label={ui[locale].copied}
+        >
+          <div class="ghero-install-tabs" role="group" aria-label={t.heroTryLabel}>
+            {heroInstallMethods.map((method, index) => (
+              <button
+                type="button"
+                class="ginst-tab"
+                aria-pressed={index === 0 ? "true" : "false"}
+                data-ginst-opt={method.label}
+                data-ginst-code={method.code}
+              >
+                {method.label}
+              </button>
+            ))}
+          </div>
+          <div class="ghero-install-cmd" data-surface="dark">
+            <span class="ginst-sig" aria-hidden="true">$</span>
+            <code data-ginst-display>{heroInstallMethods[0].code}</code>
+            <button
+              type="button"
+              class="cbtn"
+              data-ginst-copy
+              data-copy-text={heroInstallMethods[0].code}
+              data-install-method={heroInstallMethods[0].label}
+              aria-label={ui[locale].copy}
+            >
+              {ui[locale].copy}
+            </button>
+            <span role="status" aria-live="polite" class="sr-only" data-ginst-status></span>
+          </div>
+        </div>
         {steps.length > 0 && (
           <ol class="steps">
             {steps.map((step) => (
@@ -430,8 +500,9 @@ const content = withStepNumbers.replace(
     }
   }
 
-  for (const box of document.querySelectorAll<HTMLElement>("[data-guide-install]")) {
+  for (const box of document.querySelectorAll<HTMLElement>("[data-guide-install], [data-guide-hero-install]")) {
     const guideSlug = box.dataset.guideSlug ?? "";
+    const location = box.hasAttribute("data-guide-hero-install") ? "guide-hero" : "guide";
     const copyLabel = box.dataset.copyLabel ?? "Copy";
     const copiedLabel = box.dataset.copiedLabel ?? "Copied";
     const tabs = [...box.querySelectorAll<HTMLButtonElement>("[data-ginst-opt]")];
@@ -479,7 +550,7 @@ const content = withStepNumbers.replace(
         if (method) {
           trackEvent("install-copy", {
             method,
-            location: "guide",
+            location,
             ...(guideSlug ? { guide: guideSlug } : {}),
           });
         }
