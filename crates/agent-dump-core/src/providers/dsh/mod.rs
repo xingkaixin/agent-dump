@@ -29,12 +29,13 @@ fn timestamp(milliseconds: i64) -> crate::Result<Timestamp> {
 }
 
 /// A session migrated to a newer format keeps its older files beside the new
-/// one, so each session directory contributes its newest generation.
+/// one, so each session directory contributes its newest generation, preferring
+/// uncompressed `.jsonl` over `.jsonl.zstd` within the same generation.
 fn newest(paths: Vec<PathBuf>) -> Vec<PathBuf> {
-    let mut newest: BTreeMap<PathBuf, ((u64, SystemTime), PathBuf)> =
+    let mut newest: BTreeMap<PathBuf, ((u64, bool, SystemTime), PathBuf)> =
         BTreeMap::new();
     for path in paths {
-        let Some((version, _)) = path
+        let Some((version, compressed)) = path
             .file_name()
             .and_then(|name| log::generation(&name.to_string_lossy()))
         else {
@@ -49,7 +50,7 @@ fn newest(paths: Vec<PathBuf>) -> Vec<PathBuf> {
         if !metadata.is_file() {
             continue;
         }
-        let order = (version, modified);
+        let order = (version, !compressed, modified);
         let directory = path.parent().unwrap_or(&path).to_owned();
         if newest
             .get(&directory)
@@ -254,6 +255,72 @@ mod tests {
     use crate::providers::discovery_cache::DiscoveryCache;
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    fn touch_with_mtime(path: &Path, modified: SystemTime) {
+        std::fs::write(path, b"").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+    }
+
+    #[test]
+    fn newest_prefers_plaintext_over_newer_zstd_in_same_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("session.v2.jsonl");
+        let zstd = dir.path().join("session.v2.jsonl.zstd");
+        let now = SystemTime::now();
+        touch_with_mtime(&plain, now - Duration::from_secs(100));
+        touch_with_mtime(&zstd, now);
+
+        assert_eq!(
+            newest(vec![zstd.clone(), plain.clone()]),
+            vec![plain.clone()]
+        );
+        assert_eq!(newest(vec![plain.clone(), zstd]), vec![plain]);
+    }
+
+    #[test]
+    fn newest_prefers_higher_generation_zstd_over_lower_generation_plaintext() {
+        let dir = tempfile::tempdir().unwrap();
+        let lower_plain = dir.path().join("session.v1.jsonl");
+        let higher_zstd = dir.path().join("session.v2.jsonl.zstd");
+        let now = SystemTime::now();
+        touch_with_mtime(&lower_plain, now);
+        touch_with_mtime(&higher_zstd, now - Duration::from_secs(100));
+
+        assert_eq!(
+            newest(vec![lower_plain.clone(), higher_zstd.clone()]),
+            vec![higher_zstd.clone()]
+        );
+        assert_eq!(
+            newest(vec![higher_zstd.clone(), lower_plain]),
+            vec![higher_zstd]
+        );
+    }
+
+    #[test]
+    fn valid_header_accepts_string_parent_session_id_and_rejects_non_string() {
+        let header_with = |parent_id: serde_json::Value| {
+            json!({
+                "type": "session",
+                "version": 2,
+                "id": "s-child",
+                "cwd": "/work/dsh",
+                "createdAt": 1_768_478_400_000_i64,
+                "delegationDepth": 1,
+                "parentSessionId": parent_id
+            })
+        };
+
+        assert!(log::valid_header(&header_with(json!("s-parent"))));
+        assert!(!log::valid_header(&header_with(json!(123))));
+        assert!(!log::valid_header(&header_with(json!(null))));
+        assert!(!log::valid_header(&header_with(json!({}))));
+    }
 
     fn zstd_raw_frame(data: &[u8]) -> Vec<u8> {
         let mut out = vec![0x28, 0xB5, 0x2F, 0xFD, 0xA0];

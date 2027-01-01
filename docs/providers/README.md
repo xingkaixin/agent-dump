@@ -58,7 +58,7 @@ Gemini CLI lists `tmp/<project>/chats/*.jsonl` and legacy `*.json` chats, plus s
 
 ### DSH
 
-DSH reads one log per session directory: the newest `session.jsonl`, `session.v<N>.jsonl` or `.jsonl.zstd` file by format version, then modification time. A log counts only in the directories DSH derives from its own working directory and session ID. Logs with an invalid header or non-contiguous sequence numbers and sessions without messages are skipped. A record or zstd frame still being written at the end is ignored, and raw export of a compressed log writes the decompressed JSONL. A forked session excludes the events it inherited from its parent. A streamed step without a final message is rebuilt from its chunks. Tool results are merged into their tool calls with status and metadata. Images are read only when the attachment matches its recorded SHA-256 digest and size; a message whose images are all unavailable shows `Image attachment unavailable`. Titles come from the session title, then the subagent label, the first user message, an inherited title and the working directory name. Input tokens include cache reads and writes, and output tokens include reasoning. Billing cost is never estimated.
+DSH reads one log per session directory: the newest `session.jsonl`, `session.v<N>.jsonl` or `.jsonl.zstd` file by format version, then uncompressed before `.zstd`, then modification time. A log counts only in the directories DSH derives from its own working directory and session ID. Logs with an invalid header or non-contiguous sequence numbers and sessions without messages are skipped. A record or zstd frame still being written at the end is ignored, and raw export of a compressed log writes the decompressed JSONL. A forked session excludes the events it inherited from its parent. A streamed step without a final message is rebuilt from its chunks. Tool results are merged into their tool calls with status and metadata. Images are read only when the attachment matches its recorded SHA-256 digest and size; a message whose images are all unavailable shows `Image attachment unavailable`. Titles come from the session title, then the subagent label, the first user message, an inherited title and the working directory name. Input tokens include cache reads and writes, and output tokens include reasoning. Billing cost is never estimated.
 
 ### DeepChat
 
@@ -148,7 +148,7 @@ Gemini CLI 列出 `tmp/<项目>/chats/*.jsonl` 和旧格式 `*.json` 会话，�
 
 #### DSH
 
-DSH 每个会话目录只读一个日志：在 `session.jsonl`、`session.v<N>.jsonl` 和 `.jsonl.zstd` 中先比格式版本，再比修改时间，取最新的。日志只有位于 DSH 按其自身工作目录和会话 ID 推导出的目录时才计入。会话头无效、序号不连续的日志和没有消息的会话会跳过。末尾仍在写入的记录或 zstd 帧会被忽略；压缩日志的 raw 导出写入解压后的 JSONL。分叉会话不包含从父会话继承的事件。没有最终消息的流式步骤按其分块重建。工具结果合并到对应的工具调用，保留状态和元数据。附件与记录的 SHA-256 摘要和大小一致时才读取图片；图片全部不可用的消息显示 `Image attachment unavailable`。标题依次取会话标题、子 agent 标签、首条用户消息、继承的标题和工作目录名。输入 token 包含缓存读写，输出 token 包含推理。不估算费用。
+DSH 每个会话目录只读一个日志：在 `session.jsonl`、`session.v<N>.jsonl` 和 `.jsonl.zstd` 中先比格式版本，同版本未压缩优先于 `.zstd`，再比修改时间，取最新的。日志只有位于 DSH 按其自身工作目录和会话 ID 推导出的目录时才计入。会话头无效、序号不连续的日志和没有消息的会话会跳过。末尾仍在写入的记录或 zstd 帧会被忽略；压缩日志的 raw 导出写入解压后的 JSONL。分叉会话不包含从父会话继承的事件。没有最终消息的流式步骤按其分块重建。工具结果合并到对应的工具调用，保留状态和元数据。附件与记录的 SHA-256 摘要和大小一致时才读取图片；图片全部不可用的消息显示 `Image attachment unavailable`。标题依次取会话标题、子 agent 标签、首条用户消息、继承的标题和工作目录名。输入 token 包含缓存读写，输出 token 包含推理。不估算费用。
 
 #### DeepChat
 
