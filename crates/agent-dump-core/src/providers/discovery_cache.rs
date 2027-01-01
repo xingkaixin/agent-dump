@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const BUSY_TIMEOUT: Duration = Duration::from_millis(500);
 
 const fn is_corrupt_sqlite_error(error: &rusqlite::Error) -> bool {
@@ -640,6 +640,7 @@ fn dir_sidecars_for_path(
         }
         "droid" => {
             if let Some(owner) = ancestor_parent_of(path, "sessions", 4)
+                .or_else(|| ancestor_parent_of(path, "projects", 4))
                 .or_else(|| {
                     path.parent().and_then(Path::parent).map(Path::to_owned)
                 })

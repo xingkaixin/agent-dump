@@ -206,6 +206,12 @@ fn normalize_session_totals(
 impl SessionUsage {
     pub fn from_session_data(data: &SessionData, fallback_model: &str) -> Self {
         let totals = normalize_session_totals(&data.stats, &data.messages);
+        if !data.stats.by_model_usage.is_empty() {
+            return Self {
+                totals,
+                by_model: data.stats.by_model_usage.clone(),
+            };
+        }
         let session_has_cost = totals.has_recorded_cost();
         let mut by_model: BTreeMap<String, UsageTotals> = BTreeMap::new();
         let mut any_message_usage = false;

@@ -1050,7 +1050,7 @@ pub fn read(
         has_recorded_cost: row["cost"]
             .as_f64()
             .is_some_and(|cost| cost.is_finite() && cost >= 0.0),
-        extra: Map::default(),
+        ..Stats::default()
     };
     let mut payload = current.payload(messages, stats);
     payload.slug = row["slug"].clone();
