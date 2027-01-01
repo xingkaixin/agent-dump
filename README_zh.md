@@ -60,7 +60,7 @@ agent-dump mcp
 | **Qoder CN** | `qoder-cn://<id>` | `QODERCN_CONFIG_DIR` / `~/.qoder-cn` | [读取规则](docs/providers/README.md#claude-codeqoder-与-qoder-cn) |
 | **Codex** | `codex://<id>`（`codex://threads/<id>`） | `CODEX_HOME` / `~/.codex` | [导出指南](https://agent-dump.xingkaixin.me/zh/guides/export-codex-session/) |
 | **Kimi** | `kimi://<id>` | `KIMI_SHARE_DIR` / `~/.kimi` | [路径发现](docs/providers/README.md#路径发现) |
-| **Kimi-Code** | `kimi-code://<id>` | `KIMI_CODE_HOME` / `~/.kimi-code` | [路径发现](docs/providers/README.md#路径发现) |
+| **Kimi-Code** | `kimi-code://<id>`（子代理 `kimi-code://<id>.<agent_id>`） | `KIMI_CODE_HOME` / `~/.kimi-code` | [路径发现](docs/providers/README.md#路径发现) |
 | **Cursor** | `cursor://<composer_id>`（兼容 `<requestid>`） | `CURSOR_DATA_PATH` / Cursor `User/globalStorage/state.vscdb` | [导出指南](https://agent-dump.xingkaixin.me/zh/guides/export-cursor-chat-history/) |
 | **Droid** | `droid://<id>` | `FACTORY_HOME_OVERRIDE/.factory` / `~/.factory` | [路径发现](docs/providers/README.md#路径发现) |
 | **Grok** | `grok://<id>` | `GROK_HOME` / `~/.grok` | [读取规则](docs/providers/grok.md) |

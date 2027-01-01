@@ -325,13 +325,15 @@ impl Transcript {
         time: i64,
         message: &Value,
     ) -> crate::Result<()> {
-        let role = text(&message["role"]);
-        if role == "user" && self.prompt.is_none() {
+        let raw_role = text(&message["role"]);
+        let is_injection = raw_role == "user"
+            && text(&message["origin"]["kind"]) == "injection";
+        if raw_role == "user" && !is_injection && self.prompt.is_none() {
             self.prompt = crate::providers::kimi::user_title(&content_text(
                 &message["content"],
             ));
         }
-        if role == "tool" {
+        if raw_role == "tool" {
             let call = text(&message["toolCallId"]).trim();
             if self.ignored.contains(call) {
                 return Ok(());
@@ -348,9 +350,10 @@ impl Transcript {
             let updates = Map::from_iter([("status".into(), status.into())]);
             return self.result(id, time, call, parts, updates);
         }
-        if role != "user" && role != "assistant" {
+        if raw_role != "user" && raw_role != "assistant" {
             return Ok(());
         }
+        let role = if is_injection { "system" } else { raw_role };
         let mut parts = content_parts(&message["content"], time);
         if role == "assistant" {
             parts.extend(self.calls(&message["toolCalls"], time));
@@ -953,9 +956,49 @@ impl<'de> DeserializeSeed<'de> for ToolCallsSeed {
     }
 }
 
+struct OriginKindSeed;
+impl<'de> DeserializeSeed<'de> for OriginKindSeed {
+    type Value = Option<String>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Option<String>;
+            fn expecting(
+                &self,
+                formatter: &mut std::fmt::Formatter<'_>,
+            ) -> std::fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut kind = None;
+                while let Some(key) = map.next_key_seed(KeySeed)? {
+                    if key.as_ref() == "kind" {
+                        kind = map
+                            .next_value_seed(OptStrSeed)?
+                            .map(Cow::into_owned);
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(kind)
+            }
+            ignore_other!(None, int, bool, str, seq);
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
 #[derive(Default)]
 struct MetaMessage {
     role: String,
+    origin_kind: Option<String>,
     tool_call_id: String,
     content: ContentScan,
     tool_calls: Vec<ToolCallMeta>,
@@ -994,6 +1037,10 @@ impl<'de> DeserializeSeed<'de> for MetaMessageSeed {
                             if let Some(v) = map.next_value_seed(OptStrSeed)? {
                                 out.role = v.into_owned();
                             }
+                        }
+                        "origin" => {
+                            out.origin_kind =
+                                map.next_value_seed(OriginKindSeed)?;
                         }
                         "toolCallId" => {
                             if let Some(v) = map.next_value_seed(OptStrSeed)? {
@@ -1287,7 +1334,9 @@ impl MetaScanner {
                 };
                 match message.role.as_str() {
                     "user" => {
-                        if self.prompt.is_none() {
+                        let is_injection =
+                            message.origin_kind.as_deref() == Some("injection");
+                        if !is_injection && self.prompt.is_none() {
                             self.prompt = crate::providers::kimi::user_title(
                                 &message.content.user_text,
                             );
@@ -1395,7 +1444,9 @@ impl MetaScanner {
             "context.append_message" => {
                 let message = &record["message"];
                 let role = text(&message["role"]);
-                if role == "user" && self.prompt.is_none() {
+                let is_injection = role == "user"
+                    && text(&message["origin"]["kind"]) == "injection";
+                if role == "user" && !is_injection && self.prompt.is_none() {
                     self.prompt = crate::providers::kimi::user_title(
                         &content_text(&message["content"]),
                     );
@@ -1698,5 +1749,54 @@ mod tests {
         assert_eq!(meta.message_count, full.messages.len());
         assert_eq!(meta.prompt, full.prompt);
         assert_eq!(meta.model, full.model);
+    }
+
+    #[test]
+    fn injection_maps_to_system_skips_prompt_and_matches_scan_meta() {
+        let dir = tempfile::tempdir().unwrap();
+        let wire = dir.path().join("wire.jsonl");
+        let raw_lines = [
+            r#"{"type":"llm.request","model":"kimi-k2.5","provider":"moonshot"}"#,
+            r#"{"type":"context.append_message","time":1000,"message":{"origin":{"kind":"injection","source":"date"},"content":"Current date: 2026-04-01","role":"user"}}"#,
+            r#"{"type":"context.append_message","time":1001,"message":{"content":[{"type":"text","text":"Permission mode: auto"}],"role":"user","origin":{"kind":"injection"}}}"#,
+            r#"{"type":"context.append_message","time":1002,"message":{"role":"user","origin":{"kind":"injection"},"content":"<system-reminder>hidden</system-reminder>"}}"#,
+            r#"{"type":"context.append_loop_event","time":1003,"event":{"type":"content.part","part":{"type":"text","text":"First reply"}}}"#,
+            r#"{"type":"context.append_message","time":1004,"message":{"role":"user","content":"Reminder mid-turn","origin":{"kind":"injection"}}}"#,
+            r#"{"type":"context.append_loop_event","time":1005,"event":{"type":"content.part","part":{"type":"text","text":"Second reply"}}}"#,
+            r#"{"type":"context.append_message","time":1006,"message":{"content":"Real user question","role":"user","origin":{"kind":"user"}}}"#,
+            r#"{"type":"context.append_message","time":1007,"message":{"role":"user","origin":"injection","content":"Follow up"}}"#,
+        ];
+        std::fs::write(&wire, raw_lines.join("\n")).unwrap();
+
+        let full = read(&wire, &mut |_| Ok(())).unwrap();
+        let meta = scan_meta(&wire).unwrap();
+
+        let roles: Vec<&str> =
+            full.messages.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(
+            roles,
+            vec![
+                "system",
+                "system",
+                "assistant",
+                "system",
+                "assistant",
+                "user",
+                "user",
+            ]
+        );
+        assert_eq!(full.prompt.as_deref(), Some("Real user question"));
+        assert_eq!(meta.message_count, full.messages.len());
+        assert_eq!(meta.prompt, full.prompt);
+        assert_eq!(meta.model, full.model);
+
+        let mut fallback = MetaScanner::default();
+        for line in raw_lines {
+            let value: Value = serde_json::from_str(line).unwrap();
+            fallback.apply_value(&value);
+        }
+        assert_eq!(fallback.message_count, full.messages.len());
+        assert_eq!(fallback.prompt, full.prompt);
+        assert_eq!(fallback.model, full.model);
     }
 }
