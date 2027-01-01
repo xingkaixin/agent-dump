@@ -55,7 +55,7 @@ Run `agent-dump providers --json` to check detected roots and supported formats 
 | --- | --- | --- | --- |
 | **OpenCode** | `opencode://<id>` | `OPENCODE_DB` / `~/.local/share/opencode/opencode.db` | [Guide](https://agent-dump.xingkaixin.me/guides/export-opencode-sessions/) · [V2 rules](docs/providers/opencode-v2.md) |
 | **ZCode** | `zcode://<id>` | macOS `~/.zcode/cli/db/db.sqlite`, Windows `%USERPROFILE%\.zcode\cli\db\db.sqlite` | [Rules](docs/providers/README.md#opencode-and-zcode) |
-| **Claude Code** | `claude://<id>` | `CLAUDE_CONFIG_DIR` / `~/.claude` | [Guide](https://agent-dump.xingkaixin.me/guides/export-claude-code-conversations/) |
+| **Claude Code** | `claude://<id>` | `CLAUDE_CONFIG_DIRS`, `CLAUDE_CONFIG_DIR` / `~/.claude`, `~/.claude*`, XDG `claude`, macOS Claude Desktop | [Guide](https://agent-dump.xingkaixin.me/guides/export-claude-code-conversations/) · [Rules](docs/providers/README.md#claude-code-qoder-and-qoder-cn) |
 | **Qoder** | `qoder://<id>` | `QODER_CONFIG_DIR` / `~/.qoder` | [Rules](docs/providers/README.md#claude-code-qoder-and-qoder-cn) |
 | **Qoder CN** | `qoder-cn://<id>` | `QODERCN_CONFIG_DIR` / `~/.qoder-cn` | [Rules](docs/providers/README.md#claude-code-qoder-and-qoder-cn) |
 | **Codex** | `codex://<id>` (`codex://threads/<id>`) | `CODEX_HOME` / `~/.codex` | [Guide](https://agent-dump.xingkaixin.me/guides/export-codex-session/) |
