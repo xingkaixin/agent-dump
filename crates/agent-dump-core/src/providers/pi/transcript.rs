@@ -40,7 +40,7 @@ impl PrunedUsage {
             .cache_write
             .saturating_add(parsed.cache_write.as_u64().unwrap_or(0));
         add_integer(&mut self.total, &Value::Number(parsed.total));
-        if let Some(cost) = parsed.cost.filter(|cost| *cost > 0.0) {
+        if let Some(cost) = parsed.cost {
             *self.cost.get_or_insert(0.0) += cost;
         }
     }
@@ -53,6 +53,20 @@ pub struct Transcript {
     pruned_usage: PrunedUsage,
 }
 
+pub(super) fn leading_session_header(
+    records: &[Value],
+    kind: Kind,
+) -> Option<&Value> {
+    let record = if kind.is_pi() {
+        records.first()?
+    } else {
+        records.iter().find(|record| {
+            !(record.is_object() && text(&record["type"]) == "title")
+        })?
+    };
+    (record.is_object() && text(&record["type"]) == "session").then_some(record)
+}
+
 impl Transcript {
     pub fn new(
         records: Vec<Value>,
@@ -62,16 +76,38 @@ impl Transcript {
         let mut header = None;
         let mut titles = Titles::default();
         let mut entries = Vec::new();
+        let mut seen_non_title = false;
         for (sequence, record) in (1_usize..).zip(records) {
+            if !record.is_object() {
+                seen_non_title = true;
+                continue;
+            }
             match text(&record["type"]) {
                 "session" => {
-                    if header.is_none() {
+                    if header.is_none() && !seen_non_title {
                         header = Some(record);
                     }
+                    seen_non_title = true;
                 }
-                "title" => titles.add(&record),
-                _ => entries.push((sequence, record)),
+                "title" => {
+                    if kind.is_pi() {
+                        seen_non_title = true;
+                    }
+                    titles.add(&record);
+                }
+                _ => {
+                    seen_non_title = true;
+                    entries.push((sequence, record));
+                }
             }
+        }
+        if header.is_none() {
+            return Ok(Self {
+                header: None,
+                title: None,
+                messages: Vec::new(),
+                pruned_usage: PrunedUsage::new(),
+            });
         }
         let branch = active_branch(entries);
         let context_edits = if kind.is_pi() {
@@ -475,6 +511,17 @@ fn saturating_sub_number(
     }
 }
 
+fn parse_cost_number(value: &Value) -> Option<f64> {
+    value
+        .as_f64()
+        .or_else(|| {
+            value
+                .as_str()
+                .and_then(|text| text.trim().parse::<f64>().ok())
+        })
+        .filter(|cost| cost.is_finite())
+}
+
 fn parse_usage(usage: &Value, kind: Kind) -> ParsedUsage {
     let mut input = integer_number(&usage["input"]);
     add_integer(&mut input, &usage["cacheRead"]);
@@ -521,21 +568,25 @@ fn parse_usage(usage: &Value, kind: Kind) -> ParsedUsage {
                 integer_number(&usage["totalTokens"]),
             )
         };
-    let cost = usage["cost"].is_object().then(|| {
-        let value = &usage["cost"]["total"];
-        let parsed = value
-            .as_f64()
-            .or_else(|| {
-                value
-                    .as_str()
-                    .and_then(|text| text.trim().parse::<f64>().ok())
-            })
-            .filter(|cost| cost.is_finite())
-            .unwrap_or(0.0);
-        if kind.is_pi() {
-            parsed.max(0.0)
-        } else {
-            parsed
+    let cost = usage["cost"].as_object().and_then(|cost_obj| {
+        match cost_obj.get("totalFromProvider") {
+            Some(Value::Bool(false)) => None,
+            Some(Value::Bool(true)) => cost_obj
+                .get("total")
+                .and_then(parse_cost_number)
+                .filter(|cost| *cost >= 0.0)
+                .map(|cost| if cost == 0.0 { 0.0 } else { cost }),
+            _ => {
+                let parsed = cost_obj
+                    .get("total")
+                    .and_then(parse_cost_number)
+                    .unwrap_or(0.0);
+                Some(if kind.is_pi() {
+                    parsed.max(0.0)
+                } else {
+                    parsed
+                })
+            }
         }
     });
     ParsedUsage {

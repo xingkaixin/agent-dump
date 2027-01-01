@@ -9,7 +9,7 @@ use std::time::Duration;
 
 const SCHEMA_VERSION: i64 = 1;
 const BUSY_TIMEOUT: Duration = Duration::from_millis(500);
-const FINGERPRINT_VERSION: &str = "|usage_v1";
+const FINGERPRINT_VERSION: &str = "|usage_v2";
 
 const fn is_corrupt_sqlite_error(error: &rusqlite::Error) -> bool {
     matches!(
