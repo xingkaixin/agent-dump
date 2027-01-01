@@ -1182,7 +1182,9 @@ mod tests {
     fn database(sql: &str, kind: Kind) -> (tempfile::TempDir, SqliteProvider) {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("source.sqlite");
-        Connection::open(&path).unwrap().execute_batch(sql).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("PRAGMA synchronous = OFF;").unwrap();
+        conn.execute_batch(sql).unwrap();
         let provider = SqliteProvider {
             kind,
             database: Some(path.clone()),

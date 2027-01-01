@@ -15,6 +15,7 @@ fn create_server_db(path: &Path) -> Connection {
     let conn = Connection::open(path).unwrap();
     conn.execute_batch(
         r#"
+        PRAGMA synchronous = OFF;
         CREATE TABLE "pi.sessions.store:pi.sessions.agents" (
             "agentThing" TEXT NOT NULL PRIMARY KEY,
             "session" TEXT NOT NULL,
@@ -65,6 +66,7 @@ fn create_worker_db(path: &Path) -> Connection {
     let conn = Connection::open(path).unwrap();
     conn.execute_batch(
         r#"
+        PRAGMA synchronous = OFF;
         CREATE TABLE "pi.harness.durable:conversations" (
             "id" INTEGER NOT NULL PRIMARY KEY,
             "owner_conversation_id" INTEGER NOT NULL,
