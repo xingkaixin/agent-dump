@@ -277,9 +277,8 @@ pub fn request(
 mod tests {
     use super::*;
     use agent_dump_core::config::{AiConfig, LoggingConfig};
-    use std::io::{Read as _, Write as _};
+    use std::io::Write as _;
     use std::net::TcpListener;
-    use std::time::Duration;
 
     #[test]
     fn request_recovers_from_429_retry_after_and_dropped_body_with_log() {
@@ -289,9 +288,7 @@ mod tests {
         let server = std::thread::spawn(move || {
             for attempt in 1..=3 {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut buf = [0u8; 4096];
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                let _ = stream.read(&mut buf);
+                crate::collect::llm::drain_http_request(&mut stream);
                 match attempt {
                     1 => {
                         let _ = stream.write_all(
