@@ -34,9 +34,10 @@ check:
     @echo "✅ Type checking complete!"
 
 # Verify Rust units and the isolated CLI/tooling contracts
-test: build-rust
+test:
     cargo test --locked --workspace
-    uv run pytest -q
+    cargo build --locked
+    AGENT_DUMP_TEST_BINARY="{{justfile_directory()}}/target/debug/agent-dump{{ if os() == "windows" { ".exe" } else { "" } }}" uv run pytest -q -n auto
 
 # Install the frozen external Python CLI for paired performance evaluation
 reference:

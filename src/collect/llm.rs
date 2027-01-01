@@ -544,6 +544,34 @@ pub fn summary(
 }
 
 #[cfg(test)]
+pub(super) fn drain_http_request(stream: &mut std::net::TcpStream) {
+    let mut buf = [0u8; 4096];
+    let mut data = Vec::new();
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    while let Ok(n) = stream.read(&mut buf) {
+        if n == 0 {
+            break;
+        }
+        data.extend_from_slice(&buf[..n]);
+        if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+            let headers = String::from_utf8_lossy(&data[..pos]);
+            let content_len = headers
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            if data.len() >= pos + 4 + content_len {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write as _;
@@ -559,33 +587,6 @@ mod tests {
             api_key: "fixture-secret".into(),
             reasoning: "default".into(),
             extra_body: Value::Object(serde_json::Map::new()),
-        }
-    }
-
-    fn drain_http_request(stream: &mut std::net::TcpStream) {
-        let mut buf = [0u8; 4096];
-        let mut data = Vec::new();
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-        while let Ok(n) = stream.read(&mut buf) {
-            if n == 0 {
-                break;
-            }
-            data.extend_from_slice(&buf[..n]);
-            if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
-                let headers = String::from_utf8_lossy(&data[..pos]);
-                let content_len = headers
-                    .lines()
-                    .find_map(|line| {
-                        let (k, v) = line.split_once(':')?;
-                        k.eq_ignore_ascii_case("content-length")
-                            .then(|| v.trim().parse::<usize>().ok())
-                            .flatten()
-                    })
-                    .unwrap_or(0);
-                if data.len() >= pos + 4 + content_len {
-                    break;
-                }
-            }
         }
     }
 

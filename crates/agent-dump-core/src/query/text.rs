@@ -371,22 +371,13 @@ mod tests {
 
     #[test]
     fn non_ascii_case_folding_collisions_with_ascii_are_exact() {
+        let all_non_ascii: String =
+            (128u32..=0x10_FFFF).filter_map(char::from_u32).collect();
         let mut ascii_colliders = Vec::new();
         for b in 0u8..128 {
             let ch = b as char;
             let matcher = WordMatcher::compile(&ch.to_string());
-            let mut has_non_ascii = false;
-            for cp in 128u32..=0x10_FFFF {
-                let Some(other) = char::from_u32(cp) else {
-                    continue;
-                };
-                let mut buf = [0u8; 4];
-                if matcher.pattern.is_match(other.encode_utf8(&mut buf)) {
-                    has_non_ascii = true;
-                    break;
-                }
-            }
-            if has_non_ascii {
+            if matcher.pattern.is_match(&all_non_ascii) {
                 ascii_colliders.push(ch.to_ascii_lowercase());
             }
         }
