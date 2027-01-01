@@ -14,7 +14,7 @@ Run `agent-dump providers --json` to inspect registered URI schemes, supported e
 ## Path Discovery
 
 - **Codex** (`codex://<session_id>`, `codex://threads/<session_id>`): `CODEX_HOME` → `~/.codex` → `data/codex`
-- **Claude Code** (`claude://<session_id>`): `CLAUDE_CONFIG_DIR` → `~/.claude` → `data/claudecode`
+- **Claude Code** (`claude://<session_id>`): `CLAUDE_CONFIG_DIRS` (OS path-list separated, takes precedence over `CLAUDE_CONFIG_DIR`) → `CLAUDE_CONFIG_DIR` (each accepts either a config directory or a `projects` directory directly) → default multi-root discovery (`~/.claude/projects`, sibling `~/.claude*/projects`, `${XDG_CONFIG_HOME}/claude/projects` when `XDG_CONFIG_HOME` is absolute or `~/.config/claude/projects` on non-Windows, and on macOS `~/Library/Application Support/Claude/local-agent-mode-sessions/**/local_*/.claude/projects`) → `data/claudecode` fallback when none of the resolved roots exist. Setting `CLAUDE_CONFIG_DIRS` or `CLAUDE_CONFIG_DIR` isolates discovery to the explicit root(s) and disables automatic default and Claude Desktop scanning.
 - **Qoder** (`qoder://<session_id>`): `QODER_CONFIG_DIR` → `~/.qoder` → `data/qoder`
 - **Qoder CN** (`qoder-cn://<session_id>`): `QODERCN_CONFIG_DIR` → `~/.qoder-cn` → `data/qoder-cn`
 - **Kimi** (`kimi://<session_id>`): `KIMI_SHARE_DIR` → `~/.kimi` → `data/kimi`
@@ -42,9 +42,9 @@ Codex scans `sessions` and `archived_sessions` and reads only `rollout-*.jsonl` 
 
 ### Claude Code, Qoder, and Qoder CN
 
-Claude Code lists `<project>/<session>.jsonl` files and the subagent transcripts under `<session>/subagents/`, including workflow agents in `subagents/workflows/<run>/agent-*.jsonl`. Each subagent is a separate session identified by its agent ID, and the parent message that starts it records `subagent_id`. Sessions without a visible message are skipped. Titles use the latest custom title, then the AI title, the subagent name or description, `sessions-index.json`, and the first line of the first user prompt within the first 20 records. Message counts include visible records only. Token totals keep the last usage of each API request and count cache reads and writes as input.
+Claude Code lists `<project>/<session>.jsonl` files and the subagent transcripts under `<session>/subagents/`, including workflow agents in `subagents/workflows/<run>/agent-*.jsonl`, while excluding `journal.jsonl` files. Each subagent is a separate session identified by its agent ID, and the parent message that starts it records `subagent_id`. Sessions without a visible message are skipped. Titles use the latest custom title, then the AI title, the subagent name or description, the adjacent Claude Desktop/Cowork `local_<id>.json` sidecar title (when `sessionId` and `cliSessionId` match), `sessions-index.json`, and the first line of the first user prompt within the first 20 records. Message counts include visible records only. Token totals keep the last usage of each API request, count cache reads and writes as input (falling back to `cache_creation.ephemeral_5m_input_tokens` + `ephemeral_1h_input_tokens` when `cache_creation_input_tokens` is absent or null), and add `usage.iterations[]` entries with `type == "advisor_message"` to both session totals and their respective advisor model without double-counting regular `message` iterations.
 
-Qoder and Qoder CN keep the Claude Code project layout under `projects/` and follow the same rules; assistant messages are labeled `qoder` or `qoder-cn`.
+Qoder and Qoder CN keep the single-root Claude Code project layout under `projects/` and follow the same transcript rules; assistant messages are labeled `qoder` or `qoder-cn`.
 
 ### Pi and oh-my-pi
 
@@ -104,7 +104,7 @@ OpenCode supports legacy SQLite and 2.x `session_v2/session_message`. When both 
 ### 路径发现
 
 - **Codex**（`codex://<session_id>`、`codex://threads/<session_id>`）：`CODEX_HOME` → `~/.codex` → `data/codex`
-- **Claude Code**（`claude://<session_id>`）：`CLAUDE_CONFIG_DIR` → `~/.claude` → `data/claudecode`
+- **Claude Code**（`claude://<session_id>`）：`CLAUDE_CONFIG_DIRS`（按系统路径分隔符拆分，优先于 `CLAUDE_CONFIG_DIR`）→ `CLAUDE_CONFIG_DIR`（两者均支持配置目录或直接传入 `projects` 目录）→ 默认多根目录发现（`~/.claude/projects`、同级 `~/.claude*/projects`、`XDG_CONFIG_HOME` 为绝对路径时的 `${XDG_CONFIG_HOME}/claude/projects` 或非 Windows 下的 `~/.config/claude/projects`，以及 macOS 下的 `~/Library/Application Support/Claude/local-agent-mode-sessions/**/local_*/.claude/projects`）→ 上述根目录均不存在时回退到 `data/claudecode`。设置非空 `CLAUDE_CONFIG_DIRS` 或 `CLAUDE_CONFIG_DIR` 时仅扫描显式根目录，关闭默认目录和 Claude Desktop 自动发现。
 - **Qoder**（`qoder://<session_id>`）：`QODER_CONFIG_DIR` → `~/.qoder` → `data/qoder`
 - **Qoder CN**（`qoder-cn://<session_id>`）：`QODERCN_CONFIG_DIR` → `~/.qoder-cn` → `data/qoder-cn`
 - **Kimi**（`kimi://<session_id>`）：`KIMI_SHARE_DIR` → `~/.kimi` → `data/kimi`
@@ -132,9 +132,9 @@ Codex 扫描 `sessions` 和 `archived_sessions`，只读取 `rollout-*.jsonl` �
 
 #### Claude Code、Qoder 与 Qoder CN
 
-Claude Code 列出 `<项目>/<会话>.jsonl`，以及 `<会话>/subagents/` 下的子代理记录，包括 `subagents/workflows/<run>/agent-*.jsonl` 中的 workflow agent。每个子代理作为独立会话列出，以 agent ID 标识；父会话中启动它的消息记录 `subagent_id`。没有可见消息的会话不列出。标题依次取最新的自定义标题、AI 标题、子代理名称或描述、`sessions-index.json`，以及前 20 条记录中首个用户输入的第一行。消息数只计可见记录。Token 合计按 API 请求取最后一次 usage，缓存读写计入输入。
+Claude Code 列出 `<项目>/<会话>.jsonl`，以及 `<会话>/subagents/` 下的子代理记录（含 `subagents/workflows/<run>/agent-*.jsonl` 中的 workflow agent），排除 `journal.jsonl`。每个子代理作为独立会话列出，以 agent ID 标识；父会话中启动它的消息记录 `subagent_id`。没有可见消息的会话不列出。标题依次取最新的自定义标题、AI 标题、子代理名称或描述、相邻 Claude Desktop/Cowork `local_<id>.json` sidecar 的标题（需同时匹配 `sessionId` 和 `cliSessionId`）、`sessions-index.json`，以及前 20 条记录中首个用户输入的第一行。消息数只计可见记录。Token 合计按 API 请求取最后一次 usage，缓存读写计入输入（顶层 `cache_creation_input_tokens` 缺失或为 null 时回退求和 `cache_creation.ephemeral_5m_input_tokens` + `ephemeral_1h_input_tokens`），并将 `usage.iterations[]` 中 `type == "advisor_message"` 的用量计入总计并按其独立模型归属，不重复计算常规 `message` iteration。
 
-Qoder 与 Qoder CN 沿用 Claude Code 在 `projects/` 下的项目布局和上述规则；assistant 消息标记为 `qoder` 或 `qoder-cn`。
+Qoder 与 Qoder CN 沿用单根目录 `projects/` 布局和上述转录读取规则；assistant 消息标记为 `qoder` 或 `qoder-cn`。
 
 #### Pi 与 oh-my-pi
 

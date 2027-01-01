@@ -438,6 +438,41 @@ impl Decoder {
     }
 }
 
+fn add_usage_object(
+    stats: &mut Stats,
+    usage: &Map<String, Value>,
+) -> crate::Result<()> {
+    let field = |key: &str| usage.get(key).unwrap_or(&Value::Null);
+    stats.add_tokens(field("input_tokens"), field("output_tokens"))?;
+    let cache_read = field("cache_read_input_tokens");
+    stats.add_tokens(cache_read, &Value::Null)?;
+    stats.total_cache_read_tokens = stats
+        .total_cache_read_tokens
+        .saturating_add(crate::session::usage::value_to_u64(cache_read));
+
+    if let Some(cache_write) = usage
+        .get("cache_creation_input_tokens")
+        .filter(|value| value.is_number())
+    {
+        stats.add_tokens(cache_write, &Value::Null)?;
+        stats.total_cache_write_tokens = stats
+            .total_cache_write_tokens
+            .saturating_add(crate::session::usage::value_to_u64(cache_write));
+    } else if let Some(creation) =
+        usage.get("cache_creation").and_then(Value::as_object)
+    {
+        for key in ["ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"] {
+            if let Some(value) = creation.get(key) {
+                stats.add_tokens(value, &Value::Null)?;
+                stats.total_cache_write_tokens = stats
+                    .total_cache_write_tokens
+                    .saturating_add(crate::session::usage::value_to_u64(value));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn read(
     session: &Session,
     agent: &'static str,
@@ -456,20 +491,23 @@ pub fn read(
         ..Stats::default()
     };
     for message in &messages {
-        let tokens =
-            |key: &str| message.tokens.get(key).unwrap_or(&Value::Null);
-        stats.add_tokens(tokens("input_tokens"), tokens("output_tokens"))?;
-        for key in ["cache_read_input_tokens", "cache_creation_input_tokens"] {
-            stats.add_tokens(tokens(key), &Value::Null)?;
+        add_usage_object(&mut stats, &message.tokens)?;
+        if let Some(iterations) =
+            message.tokens.get("iterations").and_then(Value::as_array)
+        {
+            for iteration in iterations {
+                let Some(obj) = iteration.as_object() else {
+                    continue;
+                };
+                // Non-advisor iterations (e.g. `type == "message"`) are already
+                // included in the top-level usage counts.
+                if obj.get("type").and_then(Value::as_str)
+                    == Some("advisor_message")
+                {
+                    add_usage_object(&mut stats, obj)?;
+                }
+            }
         }
-        stats.total_cache_read_tokens =
-            stats.total_cache_read_tokens.saturating_add(
-                tokens("cache_read_input_tokens").as_u64().unwrap_or(0),
-            );
-        stats.total_cache_write_tokens =
-            stats.total_cache_write_tokens.saturating_add(
-                tokens("cache_creation_input_tokens").as_u64().unwrap_or(0),
-            );
     }
     Ok(session.payload(messages, stats))
 }

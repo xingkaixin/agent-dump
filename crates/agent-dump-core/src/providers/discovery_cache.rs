@@ -644,6 +644,12 @@ fn dir_sidecars_for_path(
                     }
                 }
             }
+            if matches!(provider, "claude" | "claudecode")
+                && let Some((sidecar, _)) =
+                    crate::providers::claude::desktop_sidecar_path(path)
+            {
+                out.push(("claude_desk", sidecar, None));
+            }
         }
         "droid" => {
             if let Some(owner) = ancestor_parent_of(path, "sessions", 4)
@@ -1557,5 +1563,47 @@ mod tests {
             .is_none()
         );
         assert!(!inside_source.parent().unwrap().exists());
+    }
+
+    #[test]
+    fn claude_desktop_sidecar_modification_invalidates_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("cache/discovery-cache.db");
+        let desk_ws = dir.path().join("desktop/org/ws");
+        let desk_proj = desk_ws.join("local_abc/.claude/projects/-proj");
+        std::fs::create_dir_all(&desk_proj).unwrap();
+        let desk_jsonl = desk_proj.join("cli-1.jsonl");
+        std::fs::write(&desk_jsonl, "d1\n").unwrap();
+        let desk_sidecar = desk_ws.join("local_abc.json");
+        std::fs::write(&desk_sidecar, r#"{"title":"Old"}"#).unwrap();
+
+        let run = |label: &str| {
+            let scans = AtomicUsize::new(0);
+            let discovery = files::discover_with_cache(
+                "claude",
+                SourceFiles {
+                    paths: vec![desk_jsonl.clone()],
+                    failures: Vec::new(),
+                },
+                Window::All,
+                false,
+                DiscoveryCache::at(&cache_path),
+                |_| {
+                    scans.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                },
+                |p, (), _| Ok(Some(sample_session(p, label))),
+            )
+            .unwrap();
+            (scans.load(Ordering::Relaxed), discovery.sessions)
+        };
+
+        assert_eq!(run("old").0, 1);
+        assert_eq!(run("old").0, 0);
+        std::fs::write(&desk_sidecar, r#"{"title":"Renamed Title"}"#).unwrap();
+        let (count, sessions) = run("renamed");
+        assert_eq!(count, 1);
+        assert_eq!(sessions[0].title, "renamed");
+        assert_eq!(run("renamed").0, 0);
     }
 }

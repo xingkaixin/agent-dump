@@ -55,7 +55,7 @@ agent-dump mcp
 | --- | --- | --- | --- |
 | **OpenCode** | `opencode://<id>` | `OPENCODE_DB` / `~/.local/share/opencode/opencode.db` | [导出指南](https://agent-dump.xingkaixin.me/zh/guides/export-opencode-sessions/) · [V2 规则](docs/providers/opencode-v2.md) |
 | **ZCode** | `zcode://<id>` | macOS `~/.zcode/cli/db/db.sqlite`、Windows `%USERPROFILE%\.zcode\cli\db\db.sqlite` | [读取规则](docs/providers/README.md#opencode-与-zcode) |
-| **Claude Code** | `claude://<id>` | `CLAUDE_CONFIG_DIR` / `~/.claude` | [导出指南](https://agent-dump.xingkaixin.me/zh/guides/export-claude-code-conversations/) |
+| **Claude Code** | `claude://<id>` | `CLAUDE_CONFIG_DIRS`、`CLAUDE_CONFIG_DIR` / `~/.claude`、`~/.claude*`、XDG `claude`、macOS Claude Desktop | [导出指南](https://agent-dump.xingkaixin.me/zh/guides/export-claude-code-conversations/) · [读取规则](docs/providers/README.md#claude-codeqoder-与-qoder-cn) |
 | **Qoder** | `qoder://<id>` | `QODER_CONFIG_DIR` / `~/.qoder` | [读取规则](docs/providers/README.md#claude-codeqoder-与-qoder-cn) |
 | **Qoder CN** | `qoder-cn://<id>` | `QODERCN_CONFIG_DIR` / `~/.qoder-cn` | [读取规则](docs/providers/README.md#claude-codeqoder-与-qoder-cn) |
 | **Codex** | `codex://<id>`（`codex://threads/<id>`） | `CODEX_HOME` / `~/.codex` | [导出指南](https://agent-dump.xingkaixin.me/zh/guides/export-codex-session/) |

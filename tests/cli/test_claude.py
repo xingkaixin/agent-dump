@@ -1,7 +1,10 @@
 """Claude Code behavior through Python and Rust CLIs on isolated synthetic projects."""
 
 import json
+import os
+from pathlib import Path
 import shutil
+import sys
 
 from cli_fixture import IDENTITY, STAMP, write_jsonl
 
@@ -252,3 +255,74 @@ def test_t3_wrappers_synthetic_model_and_parallel_subagents(cli):
     assert [part["subagent_id"] for part in parallel["parts"]] == ["worker-1", "worker-2"]
     assert messages[3]["parts"][0]["text"] == unpaired_prompt
     assert messages[4]["parts"][0]["text"] == assistant_reply
+
+
+def test_claude_config_dir_projects_suffix_and_config_dirs_multi_root(cli):
+    dir_a = cli.root / "extra-claude-a"
+    dir_b_projects = cli.root / "extra-claude-b" / "projects"
+    write_jsonl(dir_a / "projects/-p/only-a.jsonl", [event("user", "From root A")])
+    write_jsonl(dir_a / "projects/-p/dup.jsonl", [event("user", "Duplicate from A")])
+    write_jsonl(dir_a / "projects/-p/journal.jsonl", [event("user", "Ignored journal")])
+    write_jsonl(dir_a / "projects/-p/only-a/subagents/journal.jsonl", [event("user", "Ignored subagent journal")])
+    write_jsonl(dir_b_projects / "-p/only-b.jsonl", [event("user", "From root B")])
+    write_jsonl(dir_b_projects / "-p/dup.jsonl", [event("user", "Duplicate from B")])
+
+    # 1. CLAUDE_CONFIG_DIR already ending in /projects works directly.
+    cli.environment["CLAUDE_CONFIG_DIR"] = str(dir_b_projects)
+    records_b = listed(cli)
+    assert set(records_b) == {"only-b", "dup"}
+    assert records_b["dup"]["title"] == "Duplicate from B"
+
+    # 2. CLAUDE_CONFIG_DIRS takes precedence over CLAUDE_CONFIG_DIR and deduplicates IDs cleanly.
+    cli.environment["CLAUDE_CONFIG_DIRS"] = os.pathsep.join([str(dir_a), str(dir_b_projects)])
+    records_both = listed(cli)
+    assert set(records_both) == {"only-a", "only-b", "dup"}
+    assert records_both["dup"]["title"] == "Duplicate from A"
+    head_dup = json.loads(rust_json(cli, "claude://dup", "--head", "--json").stdout)["data"]
+    assert head_dup["title"] == "Duplicate from A"
+
+    providers = json.loads(rust_json(cli, "--providers", "--json").stdout)["data"]
+    claude_provider = next(item for item in providers if item["provider"] == "claudecode")
+    root_paths = [root["path"] for root in claude_provider["search_roots"]]
+    assert str(dir_a / "projects") in root_paths
+    assert str(dir_b_projects) in root_paths
+
+
+def test_claude_default_multi_root_and_desktop_sidecar_invalidation(cli):
+    cli.environment.pop("CLAUDE_CONFIG_DIR", None)
+    cli.environment.pop("CLAUDE_CONFIG_DIRS", None)
+    home = Path(cli.environment["HOME"])
+    xdg = Path(cli.environment["XDG_CONFIG_HOME"])
+
+    write_jsonl(home / ".claude/projects/-p/s-primary.jsonl", [event("user", "Primary prompt")])
+    write_jsonl(home / ".claude-work/projects/-p/s-sibling.jsonl", [event("user", "Sibling prompt")])
+    write_jsonl(xdg / "claude/projects/-p/s-xdg.jsonl", [event("user", "XDG prompt")])
+
+    expected = {"s-primary", "s-sibling", "s-xdg"}
+    sidecar = None
+    if sys.platform == "darwin":
+        ws = home / "Library/Application Support/Claude/local-agent-mode-sessions/org/ws"
+        write_jsonl(
+            ws / "local_demo/.claude/projects/-p/s-desktop.jsonl",
+            [event("user", "Desktop fallback prompt")],
+        )
+        sidecar = ws / "local_demo.json"
+        sidecar.write_text(
+            json.dumps({"sessionId": "local_demo", "cliSessionId": "s-desktop", "title": "Initial Cowork"}),
+            encoding="utf-8",
+        )
+        expected.add("s-desktop")
+
+    records = listed(cli)
+    assert set(records) == expected
+
+    if sidecar is not None:
+        assert records["s-desktop"]["title"] == "Initial Cowork"
+        sidecar.write_text(
+            json.dumps({"sessionId": "local_demo", "cliSessionId": "s-desktop", "title": "Renamed Cowork Title"}),
+            encoding="utf-8",
+        )
+        stat = sidecar.stat()
+        os.utime(sidecar, (stat.st_atime, stat.st_mtime + 5))
+        refreshed = listed(cli)
+        assert refreshed["s-desktop"]["title"] == "Renamed Cowork Title"
