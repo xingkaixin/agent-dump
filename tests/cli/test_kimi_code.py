@@ -8,7 +8,7 @@ from cli_fixture import IDENTITY, write_jsonl
 STAMP = 1768478400
 
 
-def create(cli, wire, *, state=None, bucket="hash", identity=IDENTITY):
+def create(cli, wire, *, state=None, bucket="hash", identity=IDENTITY, agents=None):
     directory = cli.root / "sources/kimi-code/sessions" / bucket / identity
     directory.mkdir(parents=True, exist_ok=True)
     if state is not None:
@@ -16,6 +16,8 @@ def create(cli, wire, *, state=None, bucket="hash", identity=IDENTITY):
         os.utime(directory / "state.json", (STAMP, STAMP))
     if wire is not None:
         write_jsonl(directory / "agents/main/wire.jsonl", wire)
+    for agent_id, records in (agents or {}).items():
+        write_jsonl(directory / "agents" / agent_id / "wire.jsonl", records)
     return directory
 
 
@@ -143,3 +145,138 @@ def test_compatibility_tool_results_recognize_system_errors(cli):
     assert [part["state"]["status"] for part in tool_parts] == [expected for _, _, _, expected in cases]
     assert [part["text"] for part in tool_parts[0]["state"]["output"]] == ["<system>ERROR: missing"]
     assert [part["text"] for part in tool_parts[1]["state"]["output"]] == ["  <system>ERROR: timeout"]
+
+
+def test_subagents_are_listed_read_and_exported(cli):
+    directory = create(
+        cli,
+        [
+            {"type": "llm.request", "model": "kimi-k2", "provider": "moonshot"},
+            appended("user", "Coordinate subagents"),
+            appended("assistant", "Delegating work"),
+        ],
+        state={
+            "createdAt": STAMP * 1000,
+            "workDir": "/workspace/kimi-code",
+            "title": "Main Orchestrator",
+            "agents": {"sub-1": {"name": "Research Worker"}},
+        },
+        agents={
+            "sub-1": [
+                {"type": "llm.request", "model": "kimi-k2.5", "provider": "moonshot"},
+                appended("user", "Current date: 2026-01-15", origin={"kind": "injection"}),
+                appended("user", "Audit cache invalidation"),
+                appended("assistant", "Cache verified"),
+            ],
+            "sub-2": [
+                appended("user", "Permission mode: auto", origin={"kind": "injection"}),
+                appended("user", "Verify wire schema"),
+            ],
+            "empty": [{"type": "llm.request", "model": "kimi-k2"}],
+        },
+    )
+
+    records = listed(cli)
+    assert set(records) == {IDENTITY, f"{IDENTITY}.sub-1", f"{IDENTITY}.sub-2"}
+    assert records[IDENTITY]["title"] == "Main Orchestrator"
+    assert records[f"{IDENTITY}.sub-1"]["title"] == "Research Worker"
+    assert records[f"{IDENTITY}.sub-1"]["model"] == "kimi-k2.5"
+    assert records[f"{IDENTITY}.sub-1"]["message_count"] == 3
+    assert records[f"{IDENTITY}.sub-1"]["working_directory"] == "/workspace/kimi-code"
+    assert records[f"{IDENTITY}.sub-2"]["title"] == "Verify wire schema"
+    assert records[f"{IDENTITY}.sub-2"]["message_count"] == 2
+
+    sub_uri = f"kimi-code://{IDENTITY}.sub-1"
+    head = run_json(cli, sub_uri, "--head")
+    assert head["id"] == f"{IDENTITY}.sub-1"
+    assert head["title"] == "Research Worker"
+
+    page = run_json(cli, "read", sub_uri, "--order", "asc")
+    assert [(msg["role"], msg["text"]) for msg in page["messages"]] == [
+        ("system", "Current date: 2026-01-15"),
+        ("user", "Audit cache invalidation"),
+        ("assistant", "Cache verified"),
+    ]
+
+    result = cli.run(sub_uri, "--format", "json,md,raw", "--output", "exports")
+    assert result.returncode == 0, result.stderr
+    exports = cli.root / "exports/kimi-code"
+    assert (exports / f"{IDENTITY}.sub-1.raw.jsonl").read_bytes() == (
+        directory / "agents/sub-1/wire.jsonl"
+    ).read_bytes()
+    payload = json.loads((exports / f"{IDENTITY}.sub-1.json").read_text())
+    assert [msg["role"] for msg in payload["messages"]] == ["system", "user", "assistant"]
+
+
+def test_injection_messages_map_to_system_and_stay_out_of_titles_and_collect(cli):
+    cli.environment["TZ"] = "UTC"
+    only_injection_id = "019c213e-c251-73a3-af66-000000000002"
+    create(
+        cli,
+        [
+            appended("user", "Injected date reminder needle", origin={"kind": "injection"}),
+            appended("user", "Implement real feature"),
+            appended("assistant", "Feature shipped"),
+        ],
+        state={"createdAt": STAMP * 1000, "workDir": "/workspace/kimi-code"},
+    )
+    create(
+        cli,
+        [appended("user", "Standalone injected permission notice", origin={"kind": "injection"})],
+        state={"createdAt": STAMP * 1000, "workDir": "/workspace/kimi-code"},
+        identity=only_injection_id,
+    )
+
+    records = listed(cli)
+    assert records[IDENTITY]["title"] == "Implement real feature"
+    assert records[IDENTITY]["message_count"] == 3
+    assert records[only_injection_id]["title"] == "Untitled Session"
+    assert records[only_injection_id]["message_count"] == 1
+
+    hits = run_json(cli, "--search", "Injected date reminder needle", "-d", "36500", "-q", "provider:kimi-code")
+    assert [hit["id"] for hit in hits] == [IDENTITY]
+
+    bundle = cli.root / "bundle"
+    emit = cli.run(
+        "collect",
+        "--since",
+        "2026-01-15",
+        "--until",
+        "2026-01-15",
+        "-q",
+        "provider:kimi-code",
+        "--emit-bundle",
+        "--output",
+        str(bundle),
+        "--save",
+        "report.md",
+        "--lang",
+        "en",
+    )
+    assert emit.returncode == 0, emit.stdout + emit.stderr
+    manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["session_count"] == 1
+    assert manifest["unit_count"] == 1
+    assert manifest["units"][0]["uris"] == [f"kimi-code://{IDENTITY}"]
+    unit_text = (bundle / manifest["units"][0]["file"]).read_text(encoding="utf-8")
+    assert "Implement real feature" in unit_text
+    assert "Feature shipped" in unit_text
+    assert "Injected date reminder needle" not in unit_text
+    assert "Standalone injected permission notice" not in unit_text
+
+    dry_run = cli.run(
+        "collect",
+        "--since",
+        "2026-01-15",
+        "--until",
+        "2026-01-15",
+        "-q",
+        "provider:kimi-code",
+        "--dry-run",
+        "--lang",
+        "en",
+    )
+    assert dry_run.returncode == 0, dry_run.stdout + dry_run.stderr
+    assert "Provider breakdown: Kimi-Code 1\n" in dry_run.stdout
+    assert "Sessions: 1\n" in dry_run.stdout
+    assert only_injection_id not in dry_run.stdout
