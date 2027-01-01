@@ -29,6 +29,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/use-windows-work-disk
+      # 非 tag 的 PR 与 main 不发布制品，关闭 LTO、单 codegen-unit 与优化以缩短 CI 编译；
+      # tag 发布保持 Cargo.toml 里的完整 release 优化配置，且缓存键与 CI 自然隔离。
+      - name: Use fast release profile for non-tag CI
+        if: github.ref_type != 'tag'
+        shell: bash
+        run: |
+          echo "CARGO_PROFILE_RELEASE_LTO=off" >> "$GITHUB_ENV"
+          echo "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16" >> "$GITHUB_ENV"
+          echo "CARGO_PROFILE_RELEASE_OPT_LEVEL=0" >> "$GITHUB_ENV"
       - uses: ./.github/actions/setup-uv
       - name: Install Python
         run: uv python install 3.10 3.12 3.14
