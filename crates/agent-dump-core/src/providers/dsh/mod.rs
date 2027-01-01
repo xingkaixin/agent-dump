@@ -302,6 +302,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn valid_header_accepts_string_parent_session_id_and_rejects_non_string() {
+        let header_with = |parent_id: serde_json::Value| {
+            json!({
+                "type": "session",
+                "version": 2,
+                "id": "s-child",
+                "cwd": "/work/dsh",
+                "createdAt": 1_768_478_400_000_i64,
+                "delegationDepth": 1,
+                "parentSessionId": parent_id
+            })
+        };
+
+        assert!(log::valid_header(&header_with(json!("s-parent"))));
+        assert!(!log::valid_header(&header_with(json!(123))));
+        assert!(!log::valid_header(&header_with(json!(null))));
+        assert!(!log::valid_header(&header_with(json!({}))));
+    }
+
     fn zstd_raw_frame(data: &[u8]) -> Vec<u8> {
         let mut out = vec![0x28, 0xB5, 0x2F, 0xFD, 0xA0];
         let len = u32::try_from(data.len()).unwrap();

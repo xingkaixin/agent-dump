@@ -83,13 +83,13 @@ fn is_count(value: &Value) -> bool {
     is_integer(value) && value.as_f64().is_some_and(|n| n >= 0.0)
 }
 
-fn valid_header(header: &Value) -> bool {
+pub(super) fn valid_header(header: &Value) -> bool {
     is_count(&header["version"])
         && header["type"] == "session"
         && header["id"].as_str().is_some_and(|id| !id.is_empty())
         && is_count(&header["createdAt"])
         && is_count(&header["delegationDepth"])
-        && ["cwd", "parentSession", "agentPreset"]
+        && ["cwd", "parentSession", "parentSessionId", "agentPreset"]
             .iter()
             .all(|key| header.get(key).is_none_or(Value::is_string))
         && header["cwd"] != ""
