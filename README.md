@@ -60,7 +60,7 @@ Run `agent-dump providers --json` to check detected roots and supported formats 
 | **Qoder CN** | `qoder-cn://<id>` | `QODERCN_CONFIG_DIR` / `~/.qoder-cn` | [Rules](docs/providers/README.md#claude-code-qoder-and-qoder-cn) |
 | **Codex** | `codex://<id>` (`codex://threads/<id>`) | `CODEX_HOME` / `~/.codex` | [Guide](https://agent-dump.xingkaixin.me/guides/export-codex-session/) |
 | **Kimi** | `kimi://<id>` | `KIMI_SHARE_DIR` / `~/.kimi` | [Rules](docs/providers/README.md#path-discovery) |
-| **Kimi-Code** | `kimi-code://<id>` | `KIMI_CODE_HOME` / `~/.kimi-code` | [Rules](docs/providers/README.md#path-discovery) |
+| **Kimi-Code** | `kimi-code://<id>` (subagents `kimi-code://<id>.<agent_id>`) | `KIMI_CODE_HOME` / `~/.kimi-code` | [Rules](docs/providers/README.md#path-discovery) |
 | **Cursor** | `cursor://<composer_id>` (legacy `<requestid>`) | `CURSOR_DATA_PATH` / Cursor `User/globalStorage/state.vscdb` | [Guide](https://agent-dump.xingkaixin.me/guides/export-cursor-chat-history/) |
 | **Droid** | `droid://<id>` | `FACTORY_HOME_OVERRIDE/.factory` / `~/.factory` | [Rules](docs/providers/README.md#path-discovery) |
 | **Grok** | `grok://<id>` | `GROK_HOME` / `~/.grok` | [Rules](docs/providers/grok.md) |
