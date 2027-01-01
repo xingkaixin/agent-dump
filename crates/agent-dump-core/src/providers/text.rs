@@ -513,6 +513,7 @@ fn has_usage(message: &Message) -> bool {
         match value {
             Value::Number(number) => number.as_f64().is_some_and(|n| n > 0.0),
             Value::Object(values) => values.values().any(positive),
+            Value::Array(values) => values.iter().any(positive),
             _ => false,
         }
     }

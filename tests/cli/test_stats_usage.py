@@ -451,3 +451,107 @@ def test_stats_handles_corrupt_session_gracefully(cli: CliFixture) -> None:
     groups = {row["key"]: row for row in doc["data"]["groups"]}
     assert "pi" in groups
     assert groups["pi"]["total_tokens"] == 750
+
+
+def test_claude_cache_creation_tiers_and_advisor_iterations(cli: CliFixture) -> None:
+    session_id = "019c213e-c251-73a3-af66-000000000404"
+    create_claude(
+        cli,
+        [
+            claude_event(
+                "user", "Check tiers and advisor", identity="u1", timestamp=CLAUDE_TS, cwd="/workspace/claude"
+            ),
+            {
+                **claude_event(
+                    "assistant",
+                    [{"type": "text", "text": "Step 1"}],
+                    identity="a1",
+                    timestamp=CLAUDE_TS,
+                    cwd="/workspace/claude",
+                ),
+                "requestId": "req-tier",
+                "message": {
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-6",
+                    "content": [{"type": "text", "text": "Step 1"}],
+                    "usage": {
+                        "input_tokens": 100,
+                        "output_tokens": 40,
+                        "cache_read_input_tokens": 200,
+                        "cache_creation": {
+                            "ephemeral_5m_input_tokens": 30,
+                            "ephemeral_1h_input_tokens": 20,
+                        },
+                        "iterations": [
+                            {
+                                "type": "message",
+                                "input_tokens": 100,
+                                "output_tokens": 40,
+                                "cache_read_input_tokens": 200,
+                                "cache_creation_input_tokens": 50,
+                            },
+                            {
+                                "type": "advisor_message",
+                                "model": "claude-opus-4-6",
+                                "input_tokens": 500,
+                                "output_tokens": 80,
+                                "cache_read_input_tokens": 1000,
+                                "cache_creation": {
+                                    "ephemeral_5m_input_tokens": 40,
+                                    "ephemeral_1h_input_tokens": 20,
+                                },
+                            },
+                        ],
+                    },
+                },
+            },
+            {
+                **claude_event(
+                    "assistant",
+                    [{"type": "text", "text": "Step 2"}],
+                    identity="a2",
+                    timestamp=CLAUDE_TS,
+                    cwd="/workspace/claude",
+                ),
+                "requestId": "req-explicit-write",
+                "message": {
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-6",
+                    "content": [{"type": "text", "text": "Step 2"}],
+                    "usage": {
+                        "input_tokens": 60,
+                        "output_tokens": 15,
+                        "cache_creation_input_tokens": 40,
+                        "cache_creation": {
+                            "ephemeral_5m_input_tokens": 30,
+                            "ephemeral_1h_input_tokens": 10,
+                        },
+                    },
+                },
+            },
+        ],
+        identity=session_id,
+    )
+
+    exported = cli.run(f"claude://{session_id}", "--format", "json", "--output", "exports")
+    assert exported.returncode == 0, exported.stderr
+    payload = json.loads((cli.root / "exports/claudecode" / f"{session_id}.json").read_text(encoding="utf-8"))
+    # Sonnet: (100+200+50) + (60+40) = 450 in, 55 out, 200 cache_read, 90 cache_write
+    # Opus:   (500+1000+60) = 1560 in, 80 out, 1000 cache_read, 60 cache_write
+    assert payload["stats"]["total_input_tokens"] == 2010
+    assert payload["stats"]["total_output_tokens"] == 135
+
+    doc = _run_stats_json(cli, "--group-by", "model", "-q", "provider:claude")
+    groups = {row["key"]: row for row in doc["data"]["groups"]}
+    assert set(groups) == {"claude-sonnet-4-6", "claude-opus-4-6"}
+    assert groups["claude-sonnet-4-6"]["input_tokens"] == 450
+    assert groups["claude-sonnet-4-6"]["output_tokens"] == 55
+    assert groups["claude-sonnet-4-6"]["cache_read_tokens"] == 200
+    assert groups["claude-sonnet-4-6"]["cache_write_tokens"] == 90
+    assert groups["claude-sonnet-4-6"]["total_tokens"] == 505
+
+    assert groups["claude-opus-4-6"]["input_tokens"] == 1560
+    assert groups["claude-opus-4-6"]["output_tokens"] == 80
+    assert groups["claude-opus-4-6"]["cache_read_tokens"] == 1000
+    assert groups["claude-opus-4-6"]["cache_write_tokens"] == 60
+    assert groups["claude-opus-4-6"]["total_tokens"] == 1640
