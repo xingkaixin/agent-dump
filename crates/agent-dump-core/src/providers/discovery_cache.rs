@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const BUSY_TIMEOUT: Duration = Duration::from_millis(500);
 
 const fn is_corrupt_sqlite_error(error: &rusqlite::Error) -> bool {
@@ -609,12 +609,19 @@ fn dir_sidecars_for_path(
                 out.push(("codex_idx", index, Some(TitleCacheKind::Codex)));
             }
         }
-        "kimi" | "kimi-code" => {
+        "kimi" => {
             if let Some(owner) = ancestor_parent_of(path, "sessions", 4)
                 .or_else(|| path.ancestors().nth(4).map(Path::to_owned))
             {
                 out.push(("kimi_json", owner.join("kimi.json"), None));
                 out.push(("kimi_cfg", owner.join("config.toml"), None));
+                out.push(("kimi_idx", owner.join("session_index.jsonl"), None));
+            }
+        }
+        "kimi-code" => {
+            if let Some(owner) = ancestor_parent_of(path, "sessions", 6)
+                .or_else(|| path.ancestors().nth(6).map(Path::to_owned))
+            {
                 out.push(("kimi_idx", owner.join("session_index.jsonl"), None));
             }
         }
@@ -859,7 +866,7 @@ impl Fingerprinter {
                     return None;
                 }
             }
-            "kimi" | "kimi-code" => {
+            "kimi" => {
                 fp.push_str("|ctx:");
                 if !append_stat(
                     &mut fp,
@@ -874,11 +881,13 @@ impl Fingerprinter {
                 ) {
                     return None;
                 }
-                if let Some(parent) = path.parent() {
-                    fp.push_str("|kcw:");
+            }
+            "kimi-code" => {
+                if let Some(session_dir) = path.ancestors().nth(3) {
+                    fp.push_str("|state:");
                     if !append_stat(
                         &mut fp,
-                        stat_state(&parent.join("agents/main/wire.jsonl")),
+                        stat_state(&session_dir.join("state.json")),
                     ) {
                         return None;
                     }
@@ -1172,6 +1181,53 @@ mod tests {
         .unwrap();
         assert_eq!(run("codex", &rollout, "cx2").0, 1);
         assert_eq!(run("codex", &rollout, "cx2").0, 0);
+    }
+
+    #[test]
+    fn kimi_code_wire_and_sidecar_modifications_invalidate_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("cache/discovery-cache.db");
+        let kc_root = dir.path().join("kimi-code");
+        let kc_sess = kc_root.join("sessions/hash/s1");
+        let kc_sub_wire = kc_sess.join("agents/sub-1/wire.jsonl");
+        std::fs::create_dir_all(kc_sub_wire.parent().unwrap()).unwrap();
+        std::fs::write(kc_sess.join("state.json"), "{}").unwrap();
+        std::fs::write(&kc_sub_wire, "{}\n").unwrap();
+
+        let run = |label: &str| {
+            let scans = AtomicUsize::new(0);
+            let discovery = files::discover_with_cache(
+                "kimi-code",
+                SourceFiles {
+                    paths: vec![kc_sub_wire.clone()],
+                    failures: Vec::new(),
+                },
+                Window::All,
+                false,
+                DiscoveryCache::at(&cache_path),
+                |_| {
+                    scans.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                },
+                |p, (), _| Ok(Some(sample_session(p, label))),
+            )
+            .unwrap();
+            (scans.load(Ordering::Relaxed), discovery.sessions)
+        };
+
+        assert_eq!(run("kc1").0, 1);
+        assert_eq!(run("kc1").0, 0);
+        std::fs::write(kc_sess.join("state.json"), r#"{"title":"Renamed"}"#)
+            .unwrap();
+        assert_eq!(run("kc2").0, 1);
+        assert_eq!(run("kc2").0, 0);
+        std::fs::write(
+            kc_root.join("session_index.jsonl"),
+            r#"{"sessionDir":"/a","workDir":"/w"}"#,
+        )
+        .unwrap();
+        assert_eq!(run("kc3").0, 1);
+        assert_eq!(run("kc3").0, 0);
     }
 
     #[test]
