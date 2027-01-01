@@ -128,9 +128,13 @@ fn message_usage(message: &Message, session_has_cost: bool) -> UsageTotals {
     } else {
         input.saturating_add(output)
     };
+    // Unpriced messages leave Message::cost at integer 0; recorded costs
+    // (including explicit $0.00) are stored as floats.
     let cost = non_negative_cost(&message.cost).and_then(|value| {
         if value > 0.0
-            || (session_has_cost && (total > 0 || input > 0 || output > 0))
+            || (message.cost.is_f64()
+                && session_has_cost
+                && (total > 0 || input > 0 || output > 0))
         {
             Some(value)
         } else {
@@ -403,5 +407,55 @@ mod tests {
         let data = session.payload(Vec::new(), stats);
         let usage = SessionUsage::from_session_data(&data, &session.model);
         assert!(usage.by_model.contains_key(UNKNOWN_MODEL));
+    }
+
+    #[test]
+    fn keeps_unpriced_model_none_in_mixed_priced_session() {
+        let session = dummy_session("model-billed");
+        let mut billed =
+            Message::new("m1".into(), "assistant", 1_000, Vec::new());
+        billed.model = Some(json!("model-billed"));
+        billed.tokens = json!({"input": 100, "output": 50})
+            .as_object()
+            .unwrap()
+            .clone();
+        billed.cost = Number::from_f64(0.015).unwrap();
+
+        let mut free =
+            Message::new("m2".into(), "assistant", 2_000, Vec::new());
+        free.model = Some(json!("model-free"));
+        free.tokens = json!({"input": 80, "output": 20})
+            .as_object()
+            .unwrap()
+            .clone();
+        free.cost = Number::from_f64(0.0).unwrap();
+
+        let mut unpriced =
+            Message::new("m3".into(), "assistant", 3_000, Vec::new());
+        unpriced.model = Some(json!("model-unpriced"));
+        unpriced.tokens = json!({"input": 200, "output": 40})
+            .as_object()
+            .unwrap()
+            .clone();
+
+        let stats = Stats {
+            total_cost: Number::from_f64(0.015).unwrap(),
+            total_input_tokens: 380.into(),
+            total_output_tokens: 110.into(),
+            total_tokens: Some(490.into()),
+            has_recorded_cost: true,
+            message_count: 3,
+            ..Stats::default()
+        };
+        let data = session.payload(vec![billed, free, unpriced], stats);
+        let usage = SessionUsage::from_session_data(&data, &session.model);
+
+        assert_eq!(usage.totals.recorded_cost_usd, Some(0.015));
+        assert_eq!(
+            usage.by_model["model-billed"].recorded_cost_usd,
+            Some(0.015)
+        );
+        assert_eq!(usage.by_model["model-free"].recorded_cost_usd, Some(0.0));
+        assert_eq!(usage.by_model["model-unpriced"].recorded_cost_usd, None);
     }
 }

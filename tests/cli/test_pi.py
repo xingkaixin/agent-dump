@@ -163,3 +163,73 @@ def test_pi_context_edit_reasoning_codemode_and_stop_error(cli):
     assert assistant["parts"][1]["state"]["metadata"] == {"durationMs": 2.5, "argumentsBytes": 4096}
     assert terminal_error["parts"][0]["text"] == "429 Rate limit exceeded"
     assert terminal_error["metadata"]["error"] == "429 Rate limit exceeded"
+
+
+def test_pi_cost_provenance_and_leading_session_header_guard(cli):
+    sessions = cli.root / "sources/pi/agent/sessions"
+    write_jsonl(
+        sessions / "--workspace-pi--" / "non-session-subagent.jsonl",
+        [
+            message("user", "Embedded transcript", identity="u0"),
+            {"type": "session", "version": 3, "id": "embedded-non-session", "cwd": "/workspace/pi", "timestamp": STAMP},
+            message("assistant", [{"type": "text", "text": "Should not match"}], identity="a0", parent="u0"),
+        ],
+    )
+    create(
+        sessions,
+        IDENTITY,
+        [
+            message("user", "Compare cost provenance", identity="u1"),
+            message(
+                "assistant",
+                [{"type": "text", "text": "Provider billed"}],
+                identity="a1",
+                parent="u1",
+                model="model-billed",
+                usage={
+                    "input": 100,
+                    "output": 40,
+                    "totalTokens": 140,
+                    "cost": {"total": 0.02, "totalFromProvider": True},
+                },
+            ),
+            message(
+                "assistant",
+                [{"type": "text", "text": "Provider zero"}],
+                identity="a2",
+                parent="a1",
+                model="model-free",
+                usage={"input": 80, "output": 20, "totalTokens": 100, "cost": {"total": 0, "totalFromProvider": True}},
+            ),
+            message(
+                "assistant",
+                [{"type": "text", "text": "Local estimate"}],
+                identity="a3",
+                parent="a2",
+                model="model-estimated",
+                usage={
+                    "input": 300,
+                    "output": 60,
+                    "totalTokens": 360,
+                    "cost": {"total": 0.15, "totalFromProvider": False},
+                },
+            ),
+        ],
+    )
+
+    items = listed(cli)
+    assert set(items) == {IDENTITY}
+
+    stats = cli.run("stats", "--json", "-d", "36500", "--group-by", "model", "-q", "provider:pi", "--lang", "en")
+    assert stats.returncode == 0, stats.stdout + stats.stderr
+    data = json.loads(stats.stdout)["data"]
+    assert data["total"]["recorded_cost_usd"] == 0.02
+
+    groups = {row["key"]: row for row in data["groups"]}
+    assert groups["model-billed"]["recorded_cost_usd"] == 0.02
+    assert groups["model-billed"]["priced_sessions"] == 1
+    assert groups["model-free"]["recorded_cost_usd"] == 0.0
+    assert groups["model-free"]["priced_sessions"] == 1
+    assert groups["model-estimated"]["recorded_cost_usd"] is None
+    assert groups["model-estimated"]["priced_sessions"] == 0
+    assert groups["model-estimated"]["unpriced_sessions"] == 1

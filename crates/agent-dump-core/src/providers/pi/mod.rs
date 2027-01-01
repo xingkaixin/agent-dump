@@ -163,6 +163,18 @@ impl Pi {
 
     fn scan(path: &Path, kind: Kind) -> crate::Result<Option<Summary>> {
         let scan = crate::providers::jsonl::metadata(path, 20, None, true)?;
+        let Some(first) = scan.header.as_ref() else {
+            return Ok(None);
+        };
+        if kind.is_pi() {
+            if !first.is_object() || text(&first["type"]) != "session" {
+                return Ok(None);
+            }
+        } else if !first.is_object()
+            || !matches!(text(&first["type"]), "session" | "title")
+        {
+            return Ok(None);
+        }
         let mut updated_at = None;
         let mut model = String::new();
         for record in scan.records.iter().chain(scan.tail.iter()) {
@@ -199,11 +211,9 @@ impl Pi {
             }
             (header, transcript.title, Some(transcript.messages.len()))
         } else {
-            let Some(header) = scan
-                .records
-                .iter()
-                .find(|record| record["type"] == "session")
-                .cloned()
+            let Some(header) =
+                transcript::leading_session_header(&scan.records, kind)
+                    .cloned()
             else {
                 return Ok(None);
             };
@@ -1156,5 +1166,260 @@ mod tests {
         ];
         let (omp_session, _) = scan_and_read(&omp_branch_records, Kind::Omp);
         assert_eq!(omp_session.model, "first-model");
+    }
+
+    #[test]
+    fn total_from_provider_false_excludes_estimated_costs() {
+        use crate::session::usage::SessionUsage;
+
+        let estimated_only = [
+            json!({"type":"session","id":"est","cwd":"/tmp/project","timestamp":1000}),
+            json!({"type":"message","id":"u1","parentId":null,"timestamp":1001,"message":{"role":"user","content":"Hello"}}),
+            json!({
+                "type":"message","id":"pruned","parentId":"u1","timestamp":1002,
+                "message":{
+                    "role":"assistant","model":"gpt-5.4",
+                    "usage":{"input":100,"output":20,"totalTokens":120,"cost":{"total":0.04,"totalFromProvider":false}},
+                    "content":[{"type":"text","text":"Pruned"}]
+                }
+            }),
+            json!({"type":"context_edit","id":"ce","parentId":"pruned","timestamp":1003,"targetId":"pruned","replacement":null}),
+            json!({
+                "type":"message","id":"a1","parentId":"ce","timestamp":1004,
+                "message":{
+                    "role":"assistant","model":"gpt-5.4",
+                    "usage":{"input":200,"output":50,"totalTokens":250,"cost":{"total":0.08,"totalFromProvider":false}},
+                    "content":[{"type":"text","text":"Done"}]
+                }
+            }),
+        ];
+        for kind in [Kind::Pi, Kind::Omp] {
+            let (session, data) = scan_and_read(&estimated_only, kind);
+            let assistant = data
+                .messages
+                .iter()
+                .find(|m| m.role == "assistant")
+                .unwrap();
+            assert!(!assistant.cost.is_f64());
+            assert_eq!(assistant.cost, 0.into());
+            assert!(!data.stats.has_recorded_cost);
+            assert!(!data.stats.total_cost.is_f64());
+            assert_eq!(data.stats.total_cost, 0.into());
+            let usage = SessionUsage::from_session_data(&data, &session.model);
+            assert_eq!(usage.totals.recorded_cost_usd, None);
+            assert_eq!(usage.by_model["gpt-5.4"].recorded_cost_usd, None);
+        }
+
+        let mixed = [
+            json!({"type":"session","id":"mix","cwd":"/tmp/project","timestamp":1000}),
+            json!({"type":"message","id":"u1","parentId":null,"timestamp":1001,"message":{"role":"user","content":"Compare"}}),
+            json!({
+                "type":"message","id":"a1","parentId":"u1","timestamp":1002,
+                "message":{
+                    "role":"assistant","model":"model-billed",
+                    "usage":{"input":100,"output":40,"totalTokens":140,"cost":{"total":0.025,"totalFromProvider":true}},
+                    "content":[{"type":"text","text":"Billed"}]
+                }
+            }),
+            json!({
+                "type":"message","id":"a2","parentId":"a1","timestamp":1003,
+                "message":{
+                    "role":"assistant","model":"model-free",
+                    "usage":{"input":80,"output":20,"totalTokens":100,"cost":{"total":0,"totalFromProvider":true}},
+                    "content":[{"type":"text","text":"Free"}]
+                }
+            }),
+            json!({
+                "type":"message","id":"a3","parentId":"a2","timestamp":1004,
+                "message":{
+                    "role":"assistant","model":"model-estimated",
+                    "usage":{"input":300,"output":60,"totalTokens":360,"cost":{"total":0.15,"totalFromProvider":false}},
+                    "content":[{"type":"text","text":"Estimated"}]
+                }
+            }),
+            json!({
+                "type":"message","id":"a4","parentId":"a3","timestamp":1005,
+                "message":{
+                    "role":"assistant","model":"model-bad-total",
+                    "usage":{"input":50,"output":10,"totalTokens":60,"cost":{"totalFromProvider":true}},
+                    "content":[{"type":"text","text":"Missing total"}]
+                }
+            }),
+            json!({
+                "type":"message","id":"a5","parentId":"a4","timestamp":1006,
+                "message":{
+                    "role":"assistant","model":"model-bad-total",
+                    "usage":{"input":50,"output":10,"totalTokens":60,"cost":{"total":-0.2,"totalFromProvider":true}},
+                    "content":[{"type":"text","text":"Negative total"}]
+                }
+            }),
+            json!({
+                "type":"message","id":"a6","parentId":"a5","timestamp":1007,
+                "message":{
+                    "role":"assistant","model":"model-bad-total",
+                    "usage":{"input":50,"output":10,"totalTokens":60,"cost":{"total":"NaN","totalFromProvider":true}},
+                    "content":[{"type":"text","text":"NaN total"}]
+                }
+            }),
+        ];
+        let (session, data) = scan_and_read(&mixed, Kind::Pi);
+        assert!(data.stats.has_recorded_cost);
+        assert_eq!(data.stats.total_cost.as_f64(), Some(0.025));
+        assert!(data.messages[1].cost.is_f64());
+        assert!(data.messages[2].cost.is_f64());
+        assert!(!data.messages[3].cost.is_f64());
+        assert!(!data.messages[4].cost.is_f64());
+        assert!(!data.messages[5].cost.is_f64());
+        assert!(!data.messages[6].cost.is_f64());
+
+        let usage = SessionUsage::from_session_data(&data, &session.model);
+        assert_eq!(usage.totals.recorded_cost_usd, Some(0.025));
+        assert_eq!(
+            usage.by_model["model-billed"].recorded_cost_usd,
+            Some(0.025)
+        );
+        assert_eq!(usage.by_model["model-free"].recorded_cost_usd, Some(0.0));
+        assert_eq!(usage.by_model["model-estimated"].recorded_cost_usd, None);
+        assert_eq!(usage.by_model["model-bad-total"].recorded_cost_usd, None);
+    }
+
+    #[test]
+    fn total_from_provider_true_and_legacy_preserve_recorded_costs() {
+        use crate::session::usage::SessionUsage;
+
+        let pruned_zero = [
+            json!({"type":"session","id":"pzero","cwd":"/tmp/project","timestamp":1000}),
+            json!({"type":"message","id":"u1","parentId":null,"timestamp":1001,"message":{"role":"user","content":"Hi"}}),
+            json!({
+                "type":"message","id":"a1","parentId":"u1","timestamp":1002,
+                "message":{
+                    "role":"assistant","model":"free-model",
+                    "usage":{"input":10,"output":5,"totalTokens":15,"cost":{"total":"0","totalFromProvider":true}},
+                    "content":[{"type":"text","text":"Pruned free"}]
+                }
+            }),
+            json!({"type":"context_edit","id":"ce","parentId":"a1","timestamp":1003,"targetId":"a1","replacement":null}),
+        ];
+        let (pz_session, pz_data) = scan_and_read(&pruned_zero, Kind::Pi);
+        assert!(pz_data.stats.has_recorded_cost);
+        assert_eq!(pz_data.stats.total_cost.as_f64(), Some(0.0));
+        assert_eq!(
+            SessionUsage::from_session_data(&pz_data, &pz_session.model)
+                .totals
+                .recorded_cost_usd,
+            Some(0.0)
+        );
+
+        let legacy = [
+            json!({"type":"session","id":"legacy","cwd":"/tmp/project","timestamp":1000}),
+            json!({"type":"message","id":"u1","parentId":null,"timestamp":1001,"message":{"role":"user","content":"Hi"}}),
+            json!({
+                "type":"message","id":"a1","parentId":"u1","timestamp":1002,
+                "message":{
+                    "role":"assistant","model":"legacy-model",
+                    "usage":{"input":10,"output":5,"totalTokens":15,"cost":{"total":0.03}},
+                    "content":[{"type":"text","text":"Legacy"}]
+                }
+            }),
+        ];
+        for kind in [Kind::Pi, Kind::Omp] {
+            let (l_session, l_data) = scan_and_read(&legacy, kind);
+            assert!(l_data.stats.has_recorded_cost);
+            assert_eq!(
+                SessionUsage::from_session_data(&l_data, &l_session.model)
+                    .totals
+                    .recorded_cost_usd,
+                Some(0.03)
+            );
+        }
+    }
+
+    #[test]
+    fn requires_leading_session_header_for_pi_and_allows_leading_title_for_omp()
+    {
+        let embedded_session = [
+            json!({"type":"message","id":"u1","parentId":null,"timestamp":1001,"message":{"role":"user","content":"Subagent log"}}),
+            json!({"type":"session","id":"embedded","cwd":"/tmp/project","timestamp":1002}),
+            json!({"type":"message","id":"a1","parentId":"u1","timestamp":1003,"message":{"role":"assistant","content":[{"type":"text","text":"Reply"}]}}),
+        ];
+        let (_dir, embedded_path) = write_session(&embedded_session);
+        assert!(Pi::scan(&embedded_path, Kind::Pi).unwrap().is_none());
+        assert!(Pi::scan(&embedded_path, Kind::Omp).unwrap().is_none());
+        let tx = transcript::Transcript::new(
+            embedded_session.to_vec(),
+            Kind::Pi,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert!(tx.header.is_none());
+        assert!(tx.messages.is_empty());
+
+        let non_object_dir = tempfile::tempdir().unwrap();
+        let non_object_path = non_object_dir.path().join("non-object.jsonl");
+        std::fs::write(
+            &non_object_path,
+            format!(
+                "[1,2]\n{}\n{}\n",
+                json!({"type":"session","id":"late","cwd":"/tmp/project","timestamp":1000}),
+                json!({"type":"message","id":"u1","parentId":null,"timestamp":1001,"message":{"role":"user","content":"Hi"}})
+            ),
+        )
+        .unwrap();
+        assert!(Pi::scan(&non_object_path, Kind::Pi).unwrap().is_none());
+
+        let blank_path = non_object_dir.path().join("leading-blank.jsonl");
+        std::fs::write(
+            &blank_path,
+            format!(
+                "\n   \n{}\n{}\n",
+                json!({"type":"session","id":"blank-ok","cwd":"/tmp/project","timestamp":1000}),
+                json!({"type":"message","id":"u1","parentId":null,"timestamp":1001,"message":{"role":"user","content":"Hi"}})
+            ),
+        )
+        .unwrap();
+        assert!(Pi::scan(&blank_path, Kind::Pi).unwrap().is_some());
+
+        let filler = "x".repeat(300 * 1024);
+        let large_non_session = [
+            json!({"type":"agent_event","id":"e1","timestamp":1000,"payload":"start"}),
+            json!({"type":"session","id":"embedded-large","cwd":"/tmp/project","timestamp":1001}),
+            json!({"type":"message","id":"u1","parentId":null,"timestamp":1002,"message":{"role":"user","content":filler}}),
+        ];
+        let (_large_dir, large_path) = write_session(&large_non_session);
+        assert!(std::fs::metadata(&large_path).unwrap().len() > 256 * 1024);
+        assert!(Pi::scan(&large_path, Kind::Pi).unwrap().is_none());
+
+        let omp_leading_title = [
+            json!({"type":"title","title":"Initial OMP title"}),
+            json!({"type":"title","title":"Updated OMP title"}),
+            json!({"type":"session","id":"omp-titled","cwd":"/tmp/omp","timestamp":1000}),
+            json!({"type":"message","id":"u1","parentId":null,"timestamp":1001,"message":{"role":"user","content":"Prompt"}}),
+        ];
+        let (_omp_dir, omp_path) = write_session(&omp_leading_title);
+        assert!(Pi::scan(&omp_path, Kind::Pi).unwrap().is_none());
+        let (omp_session, omp_data) =
+            scan_and_read(&omp_leading_title, Kind::Omp);
+        assert_eq!(omp_session.id, "omp-titled");
+        assert_eq!(omp_session.title, "Updated OMP title");
+        assert_eq!(omp_data.title, "Updated OMP title");
+        assert_eq!(omp_data.messages.len(), 1);
+
+        let large_omp_leading_title = [
+            json!({"type":"title","title":"Large OMP title"}),
+            json!({"type":"session","id":"omp-large","cwd":"/tmp/omp","timestamp":1000}),
+            json!({"type":"message","id":"u1","parentId":null,"timestamp":1001,"message":{"role":"user","content":filler}}),
+        ];
+        let (_large_omp_dir, large_omp_path) =
+            write_session(&large_omp_leading_title);
+        assert!(std::fs::metadata(&large_omp_path).unwrap().len() > 256 * 1024);
+        assert!(Pi::scan(&large_omp_path, Kind::Pi).unwrap().is_none());
+        let large_omp_summary =
+            Pi::scan(&large_omp_path, Kind::Omp).unwrap().unwrap();
+        let large_omp_session =
+            Pi::parse(&large_omp_path, Some(large_omp_summary))
+                .unwrap()
+                .unwrap();
+        assert_eq!(large_omp_session.id, "omp-large");
+        assert_eq!(large_omp_session.title, "Large OMP title");
     }
 }

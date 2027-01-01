@@ -1738,3 +1738,73 @@ fn cache_guard_paths_canonicalize_instance_dir_past_parent_symlinks() {
         ]
     );
 }
+
+#[test]
+fn excludes_estimated_costs_marked_total_from_provider_false() {
+    use crate::session::usage::SessionUsage;
+
+    let dir = tempfile::tempdir().unwrap();
+    let instance = dir.path().join("default");
+    let sid = "01a29b99-2222-719b-938b-000000000002";
+    let server = create_server_db(&instance.join("server/store.sqlite"));
+    server
+        .execute(
+            r#"INSERT INTO "pi.sessions.store:pi.sessions.agents"
+               VALUES ('a1', ?1, 1700000000000, 'null', 'null', 1700000020000, 1700000020000, '', '1')"#,
+            [sid],
+        )
+        .unwrap();
+    drop(server);
+
+    let worker = create_worker_db(
+        &instance.join("workers").join(sid).join("store.sqlite"),
+    );
+    worker
+        .execute(
+            r#"INSERT INTO "pi.harness.durable:conversations" VALUES (1, 0, 0, '{"id":1}')"#,
+            [],
+        )
+        .unwrap();
+    insert_entry(
+        &worker,
+        1,
+        1,
+        &json!({
+            "id": 1, "conversationId": 1, "kind": "pi.user",
+            "model": [{"role": "user", "content": "Compare costs", "timestamp": 1_700_000_001_000_i64}]
+        }),
+    );
+    insert_entry(
+        &worker,
+        2,
+        1,
+        &json!({
+            "id": 2, "conversationId": 1, "kind": "pi.assistant",
+            "model": [{
+                "role": "assistant", "provider": "openai", "model": "model-est",
+                "stopReason": "stop", "timestamp": 1_700_000_002_000_i64,
+                "usage": {
+                    "input": 200, "output": 50, "cacheRead": 0, "cacheWrite": 0,
+                    "totalTokens": 250,
+                    "cost": {"total": 0.12, "totalFromProvider": false}
+                },
+                "content": [{"type": "text", "text": "Estimated reply"}]
+            }]
+        }),
+    );
+    drop(worker);
+
+    let mut provider = fixed_provider(dir.path());
+    let discovery = discover_all(&mut provider);
+    assert_eq!(discovery.sessions.len(), 1);
+    let session = &discovery.sessions[0];
+    let data = read_session(&provider, session);
+    assert!(!data.messages[1].cost.is_f64());
+    assert!(!data.stats.has_recorded_cost);
+    assert_eq!(
+        SessionUsage::from_session_data(&data, &session.model)
+            .totals
+            .recorded_cost_usd,
+        None
+    );
+}
