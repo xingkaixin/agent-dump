@@ -80,7 +80,9 @@ pub struct SearchResult {
 
 fn parser_signature_version(provider: &str) -> Option<&'static str> {
     match provider {
-        "antigravity-cli" | "opencode" | "grok" | "pi" | "codex" => Some("|v3"),
+        "antigravity-cli" | "opencode" | "grok" | "pi" | "codex" | "droid" => {
+            Some("|v3")
+        }
         "minimax" => None,
         _ => Some("|v2"),
     }

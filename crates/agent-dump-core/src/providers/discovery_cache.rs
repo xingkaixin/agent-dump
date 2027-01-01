@@ -647,6 +647,7 @@ fn dir_sidecars_for_path(
         }
         "droid" => {
             if let Some(owner) = ancestor_parent_of(path, "sessions", 4)
+                .or_else(|| ancestor_parent_of(path, "projects", 4))
                 .or_else(|| {
                     path.parent().and_then(Path::parent).map(Path::to_owned)
                 })

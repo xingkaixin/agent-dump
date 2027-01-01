@@ -58,6 +58,8 @@ pub struct Stats {
     pub total_cache_write_tokens: u64,
     #[serde(skip)]
     pub has_recorded_cost: bool,
+    #[serde(skip)]
+    pub by_model_usage: std::collections::BTreeMap<String, usage::UsageTotals>,
 }
 
 impl Default for Stats {
@@ -72,6 +74,7 @@ impl Default for Stats {
             total_cache_read_tokens: 0,
             total_cache_write_tokens: 0,
             has_recorded_cost: false,
+            by_model_usage: std::collections::BTreeMap::new(),
         }
     }
 }
