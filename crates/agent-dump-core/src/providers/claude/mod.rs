@@ -2,7 +2,8 @@ pub(super) mod transcript;
 
 use crate::compat::value::text;
 use crate::providers::contract::{
-    DiagnosticSink, Provider, RecoverableDiagnostic, Window,
+    DiagnosticSink, Discovery, Lookup, Provider, RecoverableDiagnostic,
+    SessionFailure, Window,
 };
 use crate::providers::error::LocalizedText;
 use crate::providers::files::{
@@ -14,9 +15,10 @@ use crate::session::timestamp::Timestamp;
 use crate::session::{Session, SessionData, parse_timestamp};
 use serde_json::Value;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::io::BufRead;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// The record fields discovery reads, borrowing strings directly from the line
 /// buffer and skipping unknown or unneeded fields without building a `Value`
@@ -80,6 +82,7 @@ pub(super) fn has_positive_usage_value(value: &Value) -> bool {
     match value {
         Value::Number(number) => number.as_f64().is_some_and(|n| n > 0.0),
         Value::Object(values) => values.values().any(has_positive_usage_value),
+        Value::Array(items) => items.iter().any(has_positive_usage_value),
         _ => false,
     }
 }
@@ -357,6 +360,10 @@ fn children(path: &Path) -> HashMap<String, String> {
         .filter(|entry| {
             entry.file_type().is_file()
                 && entry.path().extension().is_some_and(|ext| ext == "jsonl")
+                && entry
+                    .path()
+                    .file_name()
+                    .is_none_or(|name| name != "journal.jsonl")
         })
         .filter_map(|entry| child(entry.path()))
         .filter_map(|child| Some((child.tool?, child.id)))
@@ -605,36 +612,555 @@ impl Kind {
     }
 }
 
+const CLAUDE_FALLBACK: &str = "data/claudecode";
+const MAX_DESKTOP_LOCAL_DEPTH: usize = 4;
+
+#[derive(Clone)]
+struct ClaudeEnv {
+    config_dirs: Option<OsString>,
+    config_dir: Option<OsString>,
+    home: Option<PathBuf>,
+    xdg_config_home: Option<OsString>,
+    macos: bool,
+    windows: bool,
+    fallback: PathBuf,
+}
+
+impl ClaudeEnv {
+    fn from_process() -> Self {
+        Self {
+            config_dirs: std::env::var_os("CLAUDE_CONFIG_DIRS"),
+            config_dir: std::env::var_os("CLAUDE_CONFIG_DIR"),
+            home: file_sessions::home().ok(),
+            xdg_config_home: std::env::var_os("XDG_CONFIG_HOME"),
+            macos: cfg!(target_os = "macos"),
+            windows: cfg!(windows),
+            fallback: PathBuf::from(CLAUDE_FALLBACK),
+        }
+    }
+}
+
+struct ClaudeStore {
+    owner: PathBuf,
+    projects: PathBuf,
+}
+
+struct ResolvedClaudeRoots {
+    search_roots: Vec<(&'static str, PathBuf)>,
+    stores: Vec<ClaudeStore>,
+    protected_extras: Vec<PathBuf>,
+    failures: Vec<SessionFailure>,
+}
+
+fn expand_home_with(text: &str, home: Option<&Path>) -> crate::Result<PathBuf> {
+    if text == "~" {
+        return home
+            .map(Path::to_path_buf)
+            .ok_or_else(|| "Could not determine home directory".into());
+    }
+    if let Some(rest) =
+        text.strip_prefix("~/").or_else(|| text.strip_prefix("~\\"))
+    {
+        return Ok(home
+            .ok_or("Could not determine home directory")?
+            .join(rest));
+    }
+    Ok(PathBuf::from(text))
+}
+
+fn parse_env_path(
+    raw: &OsStr,
+    home: Option<&Path>,
+) -> crate::Result<Option<PathBuf>> {
+    match raw.to_str() {
+        Some(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            expand_home_with(trimmed, home).map(Some)
+        }
+        None => Ok((!raw.is_empty()).then(|| PathBuf::from(raw))),
+    }
+}
+
+fn parse_env_path_list(
+    raw: &OsStr,
+    home: Option<&Path>,
+) -> crate::Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for entry in std::env::split_paths(raw) {
+        if let Some(path) = parse_env_path(entry.as_os_str(), home)? {
+            paths.push(path);
+        }
+    }
+    Ok(paths)
+}
+
+fn ends_with_projects(path: &Path) -> bool {
+    path.components().next_back().is_some_and(|component| {
+        matches!(component, Component::Normal(name) if name == "projects")
+    })
+}
+
+fn normalize_claude_projects_root(path: PathBuf) -> ClaudeStore {
+    if ends_with_projects(&path) {
+        ClaudeStore {
+            owner: path.clone(),
+            projects: path,
+        }
+    } else {
+        ClaudeStore {
+            projects: path.join("projects"),
+            owner: path,
+        }
+    }
+}
+
+fn canonical_root_key(path: &Path) -> PathBuf {
+    crate::providers::registry::canonicalize_with_tail(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn push_dedup_search(
+    search_roots: &mut Vec<(&'static str, PathBuf)>,
+    seen: &mut HashSet<PathBuf>,
+    label: &'static str,
+    path: PathBuf,
+) {
+    if seen.insert(canonical_root_key(&path)) {
+        search_roots.push((label, path));
+    }
+}
+
+fn push_dedup_store(
+    stores: &mut Vec<ClaudeStore>,
+    seen: &mut HashSet<PathBuf>,
+    store: ClaudeStore,
+) {
+    if store.projects.exists()
+        && seen.insert(canonical_root_key(&store.projects))
+    {
+        stores.push(store);
+    }
+}
+
+fn discover_sibling_claude_roots(
+    home: &Path,
+    failures: &mut Vec<SessionFailure>,
+) -> Vec<ClaudeStore> {
+    let entries = match std::fs::read_dir(home) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Vec::new();
+        }
+        Err(error) => {
+            failures.push(SessionFailure {
+                source: crate::storage::source_io::path_text(home),
+                error: error.into(),
+            });
+            return Vec::new();
+        }
+    };
+    let mut siblings = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(entry) => {
+                let name = entry.file_name();
+                let is_sibling = name.to_str().is_some_and(|name| {
+                    name.starts_with(".claude") && name != ".claude"
+                });
+                if !is_sibling {
+                    continue;
+                }
+                let owner = entry.path();
+                let projects = owner.join("projects");
+                if projects.is_dir() {
+                    siblings.push(ClaudeStore { owner, projects });
+                }
+            }
+            Err(error) => failures.push(SessionFailure {
+                source: crate::storage::source_io::path_text(home),
+                error: error.into(),
+            }),
+        }
+    }
+    siblings.sort_by(|a, b| a.projects.cmp(&b.projects));
+    siblings
+}
+
+fn discover_desktop_local_projects(
+    base: &Path,
+    failures: &mut Vec<SessionFailure>,
+) -> Vec<PathBuf> {
+    fn walk(
+        dir: &Path,
+        depth: usize,
+        found: &mut Vec<PathBuf>,
+        failures: &mut Vec<SessionFailure>,
+    ) {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return;
+            }
+            Err(error) => {
+                failures.push(SessionFailure {
+                    source: crate::storage::source_io::path_text(dir),
+                    error: error.into(),
+                });
+                return;
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    failures.push(SessionFailure {
+                        source: crate::storage::source_io::path_text(dir),
+                        error: error.into(),
+                    });
+                    continue;
+                }
+            };
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let path = entry.path();
+            if name_str.starts_with("local_") && name_str.len() > "local_".len()
+            {
+                let projects = path.join(".claude/projects");
+                if projects.is_dir() {
+                    found.push(projects);
+                }
+                continue;
+            }
+            if depth >= MAX_DESKTOP_LOCAL_DEPTH || name_str.starts_with('.') {
+                continue;
+            }
+            if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                walk(&path, depth + 1, found, failures);
+            }
+        }
+    }
+
+    if !base.exists() {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    walk(base, 1, &mut found, failures);
+    found.sort();
+    found
+}
+
+fn resolve_claude_roots(
+    env: &ClaudeEnv,
+    scan_desktop_children: bool,
+) -> crate::Result<ResolvedClaudeRoots> {
+    let mut search_roots = Vec::new();
+    let mut seen_search = HashSet::new();
+    let mut stores = Vec::new();
+    let mut seen_stores = HashSet::new();
+    let mut protected_extras = Vec::new();
+    let mut failures = Vec::new();
+
+    let explicit_dirs = match env.config_dirs.as_deref() {
+        Some(raw) => parse_env_path_list(raw, env.home.as_deref())?,
+        None => Vec::new(),
+    };
+    if !explicit_dirs.is_empty() {
+        for raw_dir in explicit_dirs {
+            let store = normalize_claude_projects_root(raw_dir);
+            push_dedup_search(
+                &mut search_roots,
+                &mut seen_search,
+                "CLAUDE_CONFIG_DIRS",
+                store.projects.clone(),
+            );
+            push_dedup_store(&mut stores, &mut seen_stores, store);
+        }
+    } else if let Some(raw_dir) = env
+        .config_dir
+        .as_deref()
+        .map(|raw| parse_env_path(raw, env.home.as_deref()))
+        .transpose()?
+        .flatten()
+    {
+        let label = if ends_with_projects(&raw_dir) {
+            "CLAUDE_CONFIG_DIR"
+        } else {
+            "CLAUDE_CONFIG_DIR/projects"
+        };
+        let store = normalize_claude_projects_root(raw_dir);
+        push_dedup_search(
+            &mut search_roots,
+            &mut seen_search,
+            label,
+            store.projects.clone(),
+        );
+        push_dedup_store(&mut stores, &mut seen_stores, store);
+    } else {
+        let home = env
+            .home
+            .as_deref()
+            .ok_or("Could not determine home directory")?;
+
+        let primary_owner = home.join(".claude");
+        let primary_projects = primary_owner.join("projects");
+        push_dedup_search(
+            &mut search_roots,
+            &mut seen_search,
+            "~/.claude/projects",
+            primary_projects.clone(),
+        );
+        push_dedup_store(
+            &mut stores,
+            &mut seen_stores,
+            ClaudeStore {
+                owner: primary_owner,
+                projects: primary_projects,
+            },
+        );
+
+        for sibling in discover_sibling_claude_roots(home, &mut failures) {
+            push_dedup_search(
+                &mut search_roots,
+                &mut seen_search,
+                "~/.claude*/projects",
+                sibling.projects.clone(),
+            );
+            push_dedup_store(&mut stores, &mut seen_stores, sibling);
+        }
+
+        let xdg_base = env
+            .xdg_config_home
+            .as_deref()
+            .and_then(|raw| parse_env_path(raw, Some(home)).ok().flatten())
+            .filter(|path| path.is_absolute());
+        let xdg = if let Some(xdg) = xdg_base {
+            Some(("XDG_CONFIG_HOME/claude/projects", xdg.join("claude")))
+        } else if !env.windows {
+            Some(("~/.config/claude/projects", home.join(".config/claude")))
+        } else {
+            None
+        };
+        if let Some((label, owner)) = xdg {
+            let projects = owner.join("projects");
+            push_dedup_search(
+                &mut search_roots,
+                &mut seen_search,
+                label,
+                projects.clone(),
+            );
+            push_dedup_store(
+                &mut stores,
+                &mut seen_stores,
+                ClaudeStore { owner, projects },
+            );
+        }
+
+        if env.macos {
+            let desktop_base = home.join(
+                "Library/Application Support/Claude/local-agent-mode-sessions",
+            );
+            push_dedup_search(
+                &mut search_roots,
+                &mut seen_search,
+                "Claude Desktop",
+                desktop_base.clone(),
+            );
+            if desktop_base.exists() {
+                protected_extras.push(desktop_base.clone());
+                if scan_desktop_children {
+                    for projects in discover_desktop_local_projects(
+                        &desktop_base,
+                        &mut failures,
+                    ) {
+                        push_dedup_store(
+                            &mut stores,
+                            &mut seen_stores,
+                            ClaudeStore {
+                                owner: desktop_base.clone(),
+                                projects,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    push_dedup_search(
+        &mut search_roots,
+        &mut seen_search,
+        "local development fallback",
+        env.fallback.clone(),
+    );
+    if scan_desktop_children && stores.is_empty() && env.fallback.exists() {
+        stores.push(ClaudeStore {
+            owner: env.fallback.clone(),
+            projects: env.fallback.clone(),
+        });
+    }
+
+    Ok(ResolvedClaudeRoots {
+        search_roots,
+        stores,
+        protected_extras,
+        failures,
+    })
+}
+
+pub fn desktop_sidecar_path(path: &Path) -> Option<(PathBuf, String)> {
+    if subagents_dir(path).is_some() {
+        return None;
+    }
+    let mut current = path.parent();
+    for _ in 0..6 {
+        let dir = current?;
+        if dir.file_name().is_some_and(|name| name == "projects") {
+            let dot_claude = dir.parent()?;
+            if dot_claude.file_name().is_some_and(|name| name == ".claude") {
+                let local_dir = dot_claude.parent()?;
+                let local_name = local_dir.file_name()?.to_str()?;
+                if local_name.starts_with("local_")
+                    && local_name.len() > "local_".len()
+                {
+                    let sidecar =
+                        local_dir.parent()?.join(format!("{local_name}.json"));
+                    return Some((sidecar, local_name.to_owned()));
+                }
+            }
+            return None;
+        }
+        current = dir.parent();
+    }
+    None
+}
+
+fn read_desktop_sidecar_title(path: &Path) -> Option<String> {
+    let (sidecar_path, local_id) = desktop_sidecar_path(path)?;
+    let stem = path.file_stem()?.to_str()?;
+    let bytes = std::fs::read(&sidecar_path).ok()?;
+    let value: Value = crate::compat::json::from_slice(&bytes).ok()?;
+    if value["sessionId"].as_str() != Some(local_id.as_str())
+        || value["cliSessionId"].as_str() != Some(stem)
+    {
+        return None;
+    }
+    value["title"].as_str().and_then(title_line)
+}
+
+fn is_session_jsonl(path: &Path, base: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "jsonl")
+        && path.file_name().is_none_or(|name| name != "journal.jsonl")
+        && (path
+            .strip_prefix(base)
+            .is_ok_and(|relative| relative.components().count() == 2)
+            || subagents_dir(path)
+                .and_then(Path::parent)
+                .and_then(Path::parent)
+                .is_some())
+}
+
+fn claude_files(base: &Path) -> crate::Result<SourceFiles> {
+    let mut files = file_sessions::files(base, None, is_session_jsonl)?;
+    crate::storage::source_io::at(base, std::fs::read_dir(base))?;
+    files.paths.sort();
+    Ok(files)
+}
+
+enum Roots {
+    Single(SourceRoots),
+    Claude {
+        env: Box<dyn Fn() -> ClaudeEnv + Send + Sync>,
+        selected_owner: Option<PathBuf>,
+        default_owner: PathBuf,
+    },
+}
+
 pub struct Claude {
     kind: Kind,
-    roots: SourceRoots,
+    roots: Roots,
     titles: HashMap<PathBuf, HashMap<String, Value>>,
 }
 
 impl Claude {
     pub fn open(kind: Kind) -> Self {
+        match kind {
+            Kind::Claude => Self::open_claude(ClaudeEnv::from_process),
+            Kind::Qoder | Kind::QoderCn => Self {
+                kind,
+                roots: Roots::Single(kind.roots()),
+                titles: HashMap::new(),
+            },
+        }
+    }
+
+    fn open_claude(
+        env: impl Fn() -> ClaudeEnv + Send + Sync + 'static,
+    ) -> Self {
+        let initial_env = env();
+        let default_owner = resolve_claude_roots(&initial_env, false)
+            .ok()
+            .and_then(|resolved| {
+                resolved
+                    .stores
+                    .first()
+                    .map(|store| store.owner.clone())
+                    .or_else(|| resolved.protected_extras.first().cloned())
+                    .or_else(|| {
+                        initial_env
+                            .fallback
+                            .exists()
+                            .then(|| initial_env.fallback.clone())
+                    })
+                    .or_else(|| {
+                        resolved
+                            .search_roots
+                            .first()
+                            .map(|(_, path)| path.clone())
+                    })
+            })
+            .unwrap_or(initial_env.fallback);
         Self {
-            kind,
-            roots: kind.roots(),
+            kind: Kind::Claude,
+            roots: Roots::Claude {
+                env: Box::new(env),
+                selected_owner: None,
+                default_owner,
+            },
             titles: HashMap::new(),
         }
     }
 
-    fn files(&mut self) -> crate::Result<SourceFiles> {
-        let files = self.roots.files(None, |path, base| {
-            path.extension().is_some_and(|ext| ext == "jsonl")
-                && (path
-                    .strip_prefix(base)
-                    .is_ok_and(|relative| relative.components().count() == 2)
-                    || subagents_dir(path)
-                        .and_then(Path::parent)
-                        .and_then(Path::parent)
-                        .is_some())
-        })?;
-        if let Some(base) = &self.roots.base {
+    fn single_files(&mut self) -> crate::Result<SourceFiles> {
+        let Roots::Single(roots) = &mut self.roots else {
+            return Ok(SourceFiles::default());
+        };
+        let files = roots.files(None, is_session_jsonl)?;
+        if let Some(base) = &roots.base {
             crate::storage::source_io::at(base, std::fs::read_dir(base))?;
         }
         Ok(files)
+    }
+
+    fn claude_stores(
+        &mut self,
+    ) -> crate::Result<(Vec<ClaudeStore>, Vec<SessionFailure>)> {
+        let Roots::Claude {
+            env,
+            selected_owner,
+            ..
+        } = &mut self.roots
+        else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        let resolved = resolve_claude_roots(&env(), true)?;
+        *selected_owner =
+            resolved.stores.first().map(|store| store.owner.clone());
+        Ok((resolved.stores, resolved.failures))
     }
 
     fn titles(
@@ -830,21 +1356,35 @@ impl Claude {
             Some(created) => created,
             None => Timestamp::try_from(path.metadata()?.modified()?)?,
         };
-        let explicit = match scan.child.as_ref().and_then(|c| c.title.clone()) {
-            Some(title) => Some(title),
-            None => self
-                .titles(project, diagnostics)?
-                .get(&id)
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-        };
+        let child_title = scan
+            .child
+            .as_ref()
+            .and_then(|child| child.title.as_deref())
+            .and_then(title_line);
+        let desktop_title =
+            if matches!(self.kind, Kind::Claude) && scan.child.is_none() {
+                read_desktop_sidecar_title(path)
+            } else {
+                None
+            };
+        let index_title =
+            if scan.child.as_ref().and_then(|c| c.title.as_ref()).is_none() {
+                self.titles(project, diagnostics)?
+                    .get(&id)
+                    .and_then(Value::as_str)
+                    .and_then(title_line)
+            } else {
+                None
+            };
         let directory = scan
             .cwd
             .unwrap_or_else(|| crate::storage::source_io::path_text(project));
         let title = scan
             .custom_title
             .or(scan.ai_title)
-            .or_else(|| explicit.as_deref().and_then(title_line))
+            .or(child_title)
+            .or(desktop_title)
+            .or(index_title)
             .or(scan.prompt_title)
             .or_else(|| basename(&directory))
             .or_else(|| basename(&project.to_string_lossy()))
@@ -874,46 +1414,145 @@ impl Provider for Claude {
     fn discover(
         &mut self,
         window: Window,
-        diagnostics: &mut crate::providers::contract::DiagnosticSink<'_>,
-    ) -> crate::Result<crate::providers::contract::Discovery> {
+        diagnostics: &mut DiagnosticSink<'_>,
+    ) -> crate::Result<Discovery> {
         self.titles.clear();
-        file_sessions::discover(
+        if matches!(self.roots, Roots::Single(_)) {
+            let files = self.single_files()?;
+            return file_sessions::discover(
+                self.kind.agent(),
+                files,
+                window,
+                true,
+                Self::scan,
+                |path, scan, _| self.parse(path, scan, diagnostics),
+            );
+        }
+        let (stores, failures) = self.claude_stores()?;
+        let mut combined = SourceFiles {
+            paths: Vec::new(),
+            failures,
+        };
+        for store in &stores {
+            match claude_files(&store.projects) {
+                Ok(files) => {
+                    combined.paths.extend(files.paths);
+                    combined.failures.extend(files.failures);
+                }
+                Err(error) => combined.failures.push(SessionFailure {
+                    source: crate::storage::source_io::path_text(
+                        &store.projects,
+                    ),
+                    error,
+                }),
+            }
+        }
+        let order: HashMap<PathBuf, usize> = combined
+            .paths
+            .iter()
+            .enumerate()
+            .map(|(index, path)| (path.clone(), index))
+            .collect();
+        let mut discovery = file_sessions::discover(
             self.kind.agent(),
-            self.files()?,
+            combined,
             window,
             true,
             Self::scan,
             |path, scan, _| self.parse(path, scan, diagnostics),
-        )
+        )?;
+        if discovery.sessions.len() > 1 {
+            discovery.sessions.sort_by_key(|session| {
+                order
+                    .get(&session.source_path)
+                    .copied()
+                    .unwrap_or(usize::MAX)
+            });
+            let mut seen = HashSet::with_capacity(discovery.sessions.len());
+            discovery
+                .sessions
+                .retain(|session| seen.insert(session.id.clone()));
+            discovery
+                .sessions
+                .sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        }
+        Ok(discovery)
     }
 
     fn find(
         &mut self,
         id: &str,
-        diagnostics: &mut crate::providers::contract::DiagnosticSink<'_>,
-    ) -> crate::Result<crate::providers::contract::Lookup> {
+        diagnostics: &mut DiagnosticSink<'_>,
+    ) -> crate::Result<Lookup> {
         self.titles.clear();
-        let files = self.files()?;
-        file_sessions::find(
-            self.roots.base.clone().as_deref(),
-            files,
-            id,
-            |path| {
-                path.file_stem().is_some_and(|name| {
-                    name == id
-                        || name.to_str().and_then(|n| n.strip_prefix("agent-"))
-                            == Some(id)
-                })
-            },
-            |path| self.parse(path, Self::scan(path)?, diagnostics),
-        )
+        let preferred = |path: &Path| {
+            path.file_stem().is_some_and(|name| {
+                name == id
+                    || name.to_str().and_then(|n| n.strip_prefix("agent-"))
+                        == Some(id)
+            })
+        };
+        if matches!(self.roots, Roots::Single(_)) {
+            let files = self.single_files()?;
+            let base = match &self.roots {
+                Roots::Single(roots) => roots.base.clone(),
+                Roots::Claude { .. } => None,
+            };
+            return file_sessions::find(
+                base.as_deref(),
+                files,
+                id,
+                preferred,
+                |path| self.parse(path, Self::scan(path)?, diagnostics),
+            );
+        }
+        let (stores, failures) = self.claude_stores()?;
+        let mut lookup = Lookup {
+            session: None,
+            failures,
+        };
+        for store in stores {
+            let result = (|| {
+                let mut files = claude_files(&store.projects)?;
+                // Only subagents can override their session ID via `.meta.json`;
+                // regular transcripts always use their file stem as ID.
+                files.paths.retain(|path| {
+                    preferred(path) || subagents_dir(path).is_some()
+                });
+                file_sessions::find_cached(
+                    self.kind.agent(),
+                    Some(&store.projects),
+                    files,
+                    id,
+                    preferred,
+                    Self::scan,
+                    |path, scan| self.parse(path, scan, diagnostics),
+                )
+            })();
+            match result {
+                Ok(found) => {
+                    lookup.failures.extend(found.failures);
+                    if found.session.is_some() {
+                        lookup.session = found.session;
+                        break;
+                    }
+                }
+                Err(error) => lookup.failures.push(SessionFailure {
+                    source: crate::storage::source_io::path_text(
+                        &store.projects,
+                    ),
+                    error,
+                }),
+            }
+        }
+        Ok(lookup)
     }
 
     fn read(
         &self,
         session: &Session,
         _zh: bool,
-        diagnostics: &mut crate::providers::contract::DiagnosticSink<'_>,
+        diagnostics: &mut DiagnosticSink<'_>,
     ) -> crate::Result<SessionData> {
         if !session.source_path.exists() {
             return Err(crate::providers::error::ProviderError::missing(
@@ -941,14 +1580,82 @@ impl Provider for Claude {
     }
 
     fn search_roots(&self) -> crate::Result<Vec<(&'static str, PathBuf)>> {
-        self.roots.search_roots()
+        match &self.roots {
+            Roots::Single(roots) => roots.search_roots(),
+            Roots::Claude { env, .. } => {
+                Ok(resolve_claude_roots(&env(), false)?.search_roots)
+            }
+        }
+    }
+
+    fn protected_roots(&mut self) -> crate::Result<Vec<PathBuf>> {
+        match &mut self.roots {
+            Roots::Single(roots) => {
+                Ok(roots.select()?.into_iter().map(Path::to_owned).collect())
+            }
+            Roots::Claude {
+                env,
+                selected_owner,
+                ..
+            } => {
+                let resolved = resolve_claude_roots(&env(), true)?;
+                *selected_owner =
+                    resolved.stores.first().map(|store| store.owner.clone());
+                let mut protected = Vec::new();
+                let mut seen = HashSet::new();
+                for store in resolved.stores {
+                    if seen.insert(canonical_root_key(&store.owner)) {
+                        protected.push(store.owner);
+                    }
+                }
+                for extra in resolved.protected_extras {
+                    if seen.insert(canonical_root_key(&extra)) {
+                        protected.push(extra);
+                    }
+                }
+                Ok(protected)
+            }
+        }
+    }
+
+    fn change_sources(&self, session: &Session) -> Vec<PathBuf> {
+        let mut sources = vec![session.source_path.clone()];
+        if matches!(self.kind, Kind::Claude)
+            && let Some((sidecar, _)) =
+                desktop_sidecar_path(&session.source_path)
+        {
+            sources.push(sidecar);
+        }
+        sources
     }
 
     fn source_root(&self) -> &Path {
-        self.roots.owned()
+        match &self.roots {
+            Roots::Single(roots) => roots.owned(),
+            Roots::Claude {
+                selected_owner,
+                default_owner,
+                ..
+            } => selected_owner.as_deref().unwrap_or(default_owner.as_path()),
+        }
     }
 
     fn select_source(&mut self) -> crate::Result<Option<&Path>> {
-        self.roots.select()
+        match &mut self.roots {
+            Roots::Single(roots) => roots.select(),
+            Roots::Claude {
+                env,
+                selected_owner,
+                ..
+            } => {
+                let resolved = resolve_claude_roots(&env(), true)?;
+                *selected_owner =
+                    resolved.stores.first().map(|store| store.owner.clone());
+                Ok(selected_owner.as_deref())
+            }
+        }
     }
 }
+
+#[cfg(test)]
+mod tests;
