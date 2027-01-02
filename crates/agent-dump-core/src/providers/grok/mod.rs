@@ -9,16 +9,32 @@ use crate::providers::kimi::title;
 use crate::session::timestamp::Timestamp;
 use crate::session::{Session, SessionData, parse_timestamp};
 use serde_json::Value;
+use std::collections::HashMap;
+#[cfg(test)]
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+#[cfg(test)]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const SUMMARY: &str = "summary.json";
 const UPDATES: &str = "updates.jsonl";
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum SpawnScope {
+    Project,
+    Tree,
+}
+
+type SpawnParentMap = HashMap<String, Vec<(String, PathBuf)>>;
+type SpawnCache =
+    Mutex<HashMap<(SpawnScope, PathBuf), Arc<OnceLock<Arc<SpawnParentMap>>>>>;
+
 pub struct Grok {
     roots: SourceRoots,
+    spawn_parents: SpawnCache,
+    #[cfg(test)]
+    spawn_scans: AtomicUsize,
 }
 
 fn string(value: &Value) -> Option<String> {
@@ -52,30 +68,147 @@ fn valid_summary_id(summary_path: &Path) -> Option<String> {
     Some(id)
 }
 
-fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    let first = needle[0];
-    let Some(limit) = haystack.len().checked_sub(needle.len()) else {
-        return false;
+use crate::compat::json::contains_bytes;
+
+fn scan_updates_all_spawns(updates_path: &Path) -> Vec<(String, String)> {
+    use std::io::BufRead;
+
+    let Ok(updates_meta) = std::fs::metadata(updates_path) else {
+        return Vec::new();
     };
-    let mut pos = 0;
-    while pos <= limit {
-        let Some(offset) =
-            haystack[pos..=limit].iter().position(|&b| b == first)
-        else {
-            return false;
-        };
-        let start = pos + offset;
-        if &haystack[start..start + needle.len()] == needle {
-            return true;
-        }
-        pos = start + 1;
+    if !updates_meta.is_file() {
+        return Vec::new();
     }
-    false
+    let summary_path = updates_path.with_file_name(SUMMARY);
+    if !std::fs::metadata(&summary_path)
+        .ok()
+        .is_some_and(|meta| meta.is_file())
+    {
+        return Vec::new();
+    }
+    let Ok(file) = crate::storage::source_io::open(updates_path) else {
+        return Vec::new();
+    };
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    let mut line = Vec::new();
+    let mut spawn_lines: Vec<Vec<u8>> = Vec::new();
+    let mut has_rewind = false;
+    loop {
+        line.clear();
+        let Ok(read) = reader.read_until(b'\n', &mut line) else {
+            return Vec::new();
+        };
+        if read == 0 {
+            break;
+        }
+        if !has_rewind && contains_bytes(&line, b"rewind_marker") {
+            has_rewind = true;
+        }
+        if contains_bytes(&line, b"subagent_spawned") {
+            spawn_lines.push(line.clone());
+        }
+    }
+    if spawn_lines.is_empty() {
+        return Vec::new();
+    }
+    let Some(summary_id) = valid_summary_id(&summary_path) else {
+        return Vec::new();
+    };
+    let extract = |value: &Value| -> Option<(String, String)> {
+        let event = transcript::unpack(value, 0)?;
+        if !event.xai || event.update["sessionUpdate"] != "subagent_spawned" {
+            return None;
+        }
+        let child_id = string(&event.update["child_session_id"])
+            .or_else(|| string(&event.update["subagent_id"]))?;
+        let parent_id = string(&event.update["parent_session_id"])
+            .filter(|parent| parent != &child_id)
+            .or_else(|| (summary_id != child_id).then(|| summary_id.clone()))?;
+        Some((child_id, parent_id))
+    };
+    let mut pairs = Vec::new();
+    if has_rewind {
+        let mut records = Vec::new();
+        if crate::providers::jsonl::scan(
+            updates_path,
+            &mut |_| Ok(()),
+            |r, _| {
+                records.push(r);
+                Ok(())
+            },
+        )
+        .is_err()
+        {
+            return Vec::new();
+        }
+        for index in transcript::canonical(&records, 0) {
+            if let Some(pair) = extract(&records[index]) {
+                pairs.push(pair);
+            }
+        }
+        return pairs;
+    }
+    for raw in &spawn_lines {
+        if let Some(value) = crate::compat::json::from_slice_opt(raw)
+            && value.is_object()
+            && let Some(pair) = extract(&value)
+        {
+            pairs.push(pair);
+        }
+    }
+    pairs
 }
 
+fn build_spawn_parent_map(scope: SpawnScope, dir: &Path) -> SpawnParentMap {
+    let mut candidates = Vec::new();
+    match scope {
+        SpawnScope::Project => {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let updates = entry.path().join(UPDATES);
+                    candidates.push(updates);
+                }
+            }
+        }
+        SpawnScope::Tree => {
+            if dir.is_dir() {
+                for entry in walkdir::WalkDir::new(dir).into_iter().flatten() {
+                    if entry.file_type().is_file()
+                        && entry.file_name() == UPDATES
+                    {
+                        candidates.push(entry.into_path());
+                    }
+                }
+            }
+        }
+    }
+    candidates.sort();
+    let mut map: SpawnParentMap = HashMap::new();
+    let mut record = |path: &Path, pairs: Vec<(String, String)>| {
+        for (child_id, parent_id) in pairs {
+            map.entry(child_id)
+                .or_default()
+                .push((parent_id, path.to_path_buf()));
+        }
+    };
+    if candidates.len() <= 2 {
+        for path in &candidates {
+            record(path, scan_updates_all_spawns(path));
+        }
+    } else {
+        let _ = crate::parallel::ordered(
+            &candidates,
+            |path| (path, scan_updates_all_spawns(path)),
+            |(path, pairs)| {
+                record(path, pairs);
+                Ok(())
+            },
+        );
+    }
+    map
+}
+
+#[cfg(test)]
 fn scan_updates_for_parent(
     updates_path: &Path,
     child_id: &str,
@@ -176,6 +309,7 @@ fn scan_updates_for_parent(
     None
 }
 
+#[cfg(test)]
 fn scan_candidates_parallel(
     candidates: &[PathBuf],
     child_id: &str,
@@ -226,6 +360,7 @@ fn scan_candidates_parallel(
     found.into_inner().unwrap()
 }
 
+#[cfg(test)]
 fn find_spawn_parent(
     session_dir: &Path,
     base: Option<&Path>,
@@ -300,7 +435,41 @@ impl Grok {
                 "data/grok",
                 "GROK_HOME/sessions",
             ),
+            spawn_parents: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            spawn_scans: AtomicUsize::new(0),
         }
+    }
+
+    fn spawn_map(&self, scope: SpawnScope, dir: &Path) -> Arc<SpawnParentMap> {
+        let key = (scope, dir.to_path_buf());
+        let slot = {
+            let mut guard = self.spawn_parents.lock().unwrap();
+            Arc::clone(
+                guard
+                    .entry(key)
+                    .or_insert_with(|| Arc::new(OnceLock::new())),
+            )
+        };
+        Arc::clone(slot.get_or_init(|| {
+            #[cfg(test)]
+            self.spawn_scans.fetch_add(1, Ordering::Relaxed);
+            Arc::new(build_spawn_parent_map(scope, dir))
+        }))
+    }
+
+    fn lookup_cached_spawn_parent(
+        &self,
+        scope: SpawnScope,
+        dir: &Path,
+        child_id: &str,
+        self_updates: &Path,
+    ) -> Option<String> {
+        let map = self.spawn_map(scope, dir);
+        map.get(child_id)?
+            .iter()
+            .find(|(parent, src)| parent != child_id && src != self_updates)
+            .map(|(parent, _)| parent.clone())
     }
 
     fn files(&mut self) -> crate::Result<SourceFiles> {
@@ -400,12 +569,39 @@ impl Grok {
         if string(&session.source_metadata["session_kind"]).as_deref()
             == Some("subagent")
         {
-            return find_spawn_parent(
-                &session.source_path,
-                self.roots.base.as_deref(),
-                &session.id,
-                session.created_at,
-            );
+            let self_updates = session.source_path.join(UPDATES);
+            if let Some(project_dir) = session.source_path.parent()
+                && let Some(parent) = self.lookup_cached_spawn_parent(
+                    SpawnScope::Project,
+                    project_dir,
+                    &session.id,
+                    &self_updates,
+                )
+            {
+                return Some(parent);
+            }
+            let fallback_base;
+            let search_base = if let Some(base) = self.roots.base.as_deref() {
+                Some(base)
+            } else {
+                fallback_base = session
+                    .source_path
+                    .ancestors()
+                    .take(5)
+                    .find(|dir| {
+                        dir.file_name().is_some_and(|name| name == "sessions")
+                    })
+                    .map(Path::to_path_buf);
+                fallback_base.as_deref()
+            };
+            if let Some(base) = search_base.filter(|dir| dir.is_dir()) {
+                return self.lookup_cached_spawn_parent(
+                    SpawnScope::Tree,
+                    base,
+                    &session.id,
+                    &self_updates,
+                );
+            }
         }
         None
     }
@@ -442,6 +638,7 @@ impl Provider for Grok {
         window: Window,
         _diagnostics: &mut crate::providers::contract::DiagnosticSink<'_>,
     ) -> crate::Result<crate::providers::contract::Discovery> {
+        self.spawn_parents.lock().unwrap().clear();
         let mut discovery = file_sessions::discover(
             "grok",
             self.files()?,
@@ -483,6 +680,7 @@ impl Provider for Grok {
         id: &str,
         _diagnostics: &mut crate::providers::contract::DiagnosticSink<'_>,
     ) -> crate::Result<crate::providers::contract::Lookup> {
+        self.spawn_parents.lock().unwrap().clear();
         let files = self.files()?;
         file_sessions::find_cached(
             "grok",
@@ -622,6 +820,8 @@ mod tests {
                 root.join("fallback"),
                 "GROK_HOME/sessions",
             ),
+            spawn_parents: Mutex::new(HashMap::new()),
+            spawn_scans: AtomicUsize::new(0),
         }
     }
 
@@ -1044,5 +1244,46 @@ mod tests {
             created,
         );
         assert_eq!(found.as_deref(), Some("parent-esc"));
+    }
+
+    #[test]
+    fn orphan_subagents_reuse_cached_spawn_parent_map() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("sessions/project-o");
+        write_grok_session(
+            &project,
+            "regular-1",
+            &json!({}),
+            &[update_record(
+                1,
+                "p",
+                "user_message_chunk",
+                json!({"content": {"type": "text", "text": "hello"}}),
+            )],
+        );
+        for i in 0..8usize {
+            write_grok_session(
+                &project,
+                &format!("orphan-{i}"),
+                &json!({"session_kind": "subagent"}),
+                &[update_record(
+                    2,
+                    "c",
+                    "user_message_chunk",
+                    json!({"content": {"type": "text", "text": "sub"}}),
+                )],
+            );
+        }
+        let mut provider = provider_at(root.path());
+        let sessions = provider
+            .discover(Window::All, &mut |_| Ok(()))
+            .unwrap()
+            .sessions;
+        for session in sessions.iter().filter(|s| s.id.starts_with("orphan-")) {
+            let data = provider.read(session, false, &mut |_| Ok(())).unwrap();
+            assert!(!data.extra.contains_key("parent_session_id"));
+        }
+        // Scanned once for project dir and once for sessions root across all 8 orphans.
+        assert_eq!(provider.spawn_scans.load(Ordering::Relaxed), 2);
     }
 }
