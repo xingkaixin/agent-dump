@@ -3,22 +3,35 @@ use crate::collect::log::Logger;
 use crate::collect::model::{Entry, Group, Mode, Summary};
 use crate::collect::pool;
 use crate::collect::progress::progress;
-use crate::collect::summary::{self as collect_summary, Context};
+use crate::collect::summary::{
+    self as collect_summary, Context, RequestState, StepOutcome,
+};
 use agent_dump_core::config::CollectConfig;
 use agent_dump_core::output::i18n::{t, terminal};
 use serde_json::json;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io::Write;
+use std::time::Duration;
 
 enum Job {
-    Chunk(usize, usize),
-    Merge(usize, usize, Vec<Summary>),
+    Chunk {
+        entry: usize,
+        index: usize,
+        request: Option<RequestState>,
+    },
+    Merge {
+        entry: usize,
+        index: usize,
+        payloads: Vec<Summary>,
+        request: Option<RequestState>,
+    },
     GroupMerge {
         bucket: usize,
         level: usize,
         group_id: usize,
         min_order: usize,
         batch: Vec<Group>,
+        request: Option<RequestState>,
     },
 }
 
@@ -29,6 +42,10 @@ enum JobResult {
         level: usize,
         min_order: usize,
         group: Group,
+    },
+    Retry {
+        delay: Duration,
+        job: Job,
     },
 }
 
@@ -43,7 +60,7 @@ impl Session {
     fn advance(
         &mut self,
         entry: usize,
-        queue: &mut VecDeque<Job>,
+        queue: &mut pool::Pending<Job>,
     ) -> Option<Summary> {
         let slots = match self {
             Self::Chunks(slots) | Self::Merges(slots) => slots,
@@ -59,7 +76,12 @@ impl Session {
         let batches: Vec<_> = payloads.chunks(8).map(<[_]>::to_vec).collect();
         *self = Self::Merges(vec![None; batches.len()]);
         for (index, batch) in batches.into_iter().enumerate().rev() {
-            queue.push_front(Job::Merge(entry, index, batch));
+            queue.push_front(Job::Merge {
+                entry,
+                index,
+                payloads: batch,
+                request: None,
+            });
         }
         None
     }
@@ -97,7 +119,7 @@ impl Bucket {
         target_level: usize,
         mut items: Vec<(usize, Group)>,
         level_dispatched: &mut Vec<usize>,
-        queue: &mut VecDeque<Job>,
+        queue: &mut pool::Pending<Job>,
     ) {
         items.sort_by_key(|(order, _)| *order);
         let min_order = items[0].0;
@@ -117,6 +139,7 @@ impl Bucket {
             group_id,
             min_order,
             batch,
+            request: None,
         });
     }
 
@@ -124,7 +147,7 @@ impl Bucket {
         &mut self,
         bucket: usize,
         level_dispatched: &mut Vec<usize>,
-        queue: &mut VecDeque<Job>,
+        queue: &mut pool::Pending<Job>,
     ) {
         let mut level = 0;
         while level < self.ready.len() {
@@ -178,21 +201,26 @@ impl Bucket {
 }
 
 fn summarize_chunk(
+    entry_idx: usize,
     entry: &Entry,
     index: usize,
+    request: Option<RequestState>,
     client: &Client<'_>,
     mode: Mode,
     logger: &Logger,
-) -> crate::Result<Summary> {
+) -> JobResult {
     let uri = entry.uri();
-    collect_summary::request(
-        client,
-        &crate::collect::prompts::chunk(
+    let state = request.unwrap_or_else(|| {
+        RequestState::new(crate::collect::prompts::chunk(
             entry,
             &entry.chunks[index],
             index,
             mode,
-        ),
+        ))
+    });
+    match collect_summary::step(
+        client,
+        state,
         mode,
         &Context {
             label: format!("{uri} chunk {}/{}", index + 1, entry.chunks.len()),
@@ -202,42 +230,85 @@ fn summarize_chunk(
             chunks: Some(entry.chunks.len()),
         },
         logger,
-    )
+    ) {
+        Ok(StepOutcome::Done(summary)) => {
+            JobResult::Session(entry_idx, index, Ok(summary))
+        }
+        Ok(StepOutcome::Retry { delay, state }) => JobResult::Retry {
+            delay,
+            job: Job::Chunk {
+                entry: entry_idx,
+                index,
+                request: Some(state),
+            },
+        },
+        Err(error) => JobResult::Session(entry_idx, index, Err(error)),
+    }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Session merge forwards job metadata, payloads, and retry state"
+)]
 fn merge_session(
+    entry_idx: usize,
     entry: &Entry,
-    payloads: &[Summary],
+    index: usize,
+    payloads: Vec<Summary>,
+    request: Option<RequestState>,
     client: &Client<'_>,
     mode: Mode,
     logger: &Logger,
-) -> crate::Result<Summary> {
+) -> JobResult {
     let uri = entry.uri();
-    let mut merged = collect_summary::merge(payloads, mode);
-    if payloads.len() > 1 && collect_summary::needs_compression(&merged) {
-        let prompt =
-            crate::collect::prompts::merge(&uri, payloads, "session", mode);
-        if prompt.chars().count() > 64_000 {
-            return Err(format!(
-                "{uri}: session merge input exceeds 64000 characters"
-            )
-            .into());
+    let state = if let Some(state) = request {
+        state
+    } else {
+        let merged = collect_summary::merge(&payloads, mode);
+        if payloads.len() <= 1 || !collect_summary::needs_compression(&merged) {
+            return JobResult::Session(entry_idx, index, Ok(merged));
         }
-        match collect_summary::request(
-            client,
-            &prompt,
-            mode,
-            &Context {
-                label: format!("{uri} session merge"),
-                phase: "session_merge",
-                uri: Some(&uri),
-                chunk: None,
-                chunks: Some(entry.chunks.len()),
+        let prompt =
+            crate::collect::prompts::merge(&uri, &payloads, "session", mode);
+        if prompt.chars().count() > 64_000 {
+            return JobResult::Session(
+                entry_idx,
+                index,
+                Err(format!(
+                    "{uri}: session merge input exceeds 64000 characters"
+                )
+                .into()),
+            );
+        }
+        RequestState::new(prompt)
+    };
+    match collect_summary::step(
+        client,
+        state,
+        mode,
+        &Context {
+            label: format!("{uri} session merge"),
+            phase: "session_merge",
+            uri: Some(&uri),
+            chunk: None,
+            chunks: Some(entry.chunks.len()),
+        },
+        logger,
+    ) {
+        Ok(StepOutcome::Done(summary)) => {
+            JobResult::Session(entry_idx, index, Ok(summary))
+        }
+        Ok(StepOutcome::Retry { delay, state }) => JobResult::Retry {
+            delay,
+            job: Job::Merge {
+                entry: entry_idx,
+                index,
+                payloads,
+                request: Some(state),
             },
-            logger,
-        ) {
-            Ok(summary) => merged = summary,
-            Err(error) => logger.log(
+        },
+        Err(error) => {
+            logger.log(
                 "llm_merge_fallback",
                 json!({
                     "phase": "session_merge",
@@ -245,63 +316,99 @@ fn merge_session(
                     "chunk_total": entry.chunks.len(),
                     "error": error.to_string()
                 }),
-            ),
+            );
+            let merged = collect_summary::merge(&payloads, mode);
+            JobResult::Session(entry_idx, index, Ok(merged))
         }
     }
-    Ok(merged)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Group merge forwards tree coordinates, batch, and retry state"
+)]
 fn merge_group(
-    batch: &[Group],
-    index: usize,
-    depth: usize,
+    bucket: usize,
+    level: usize,
+    group_id: usize,
+    min_order: usize,
+    batch: Vec<Group>,
+    request: Option<RequestState>,
     client: &Client<'_>,
     mode: Mode,
     logger: &Logger,
-) -> Group {
-    let payloads: Vec<_> = batch.iter().map(|g| g.summary.clone()).collect();
-    let mut merged = collect_summary::merge(&payloads, mode);
-    let source = format!("collect://group-level-{depth}/group-{index}");
-    if batch.len() > 1 && collect_summary::needs_compression(&merged) {
-        match collect_summary::request(
-            client,
-            &crate::collect::prompts::merge(
-                &source,
-                &payloads,
-                &format!("group-level-{depth}"),
-                mode,
-            ),
+) -> JobResult {
+    let source = format!("collect://group-level-{level}/group-{group_id}");
+    let finish = |summary: Summary| JobResult::Group {
+        bucket,
+        level,
+        min_order,
+        group: Group {
+            date: batch[0].date.clone(),
+            project_directory: batch[0].project_directory.clone(),
+            session_uris: batch
+                .iter()
+                .flat_map(|g| g.session_uris.clone())
+                .collect(),
+            summary,
+        },
+    };
+    let state = if let Some(state) = request {
+        state
+    } else {
+        let payloads: Vec<_> =
+            batch.iter().map(|g| g.summary.clone()).collect();
+        let merged = collect_summary::merge(&payloads, mode);
+        if batch.len() <= 1 || !collect_summary::needs_compression(&merged) {
+            return finish(merged);
+        }
+        RequestState::new(crate::collect::prompts::merge(
+            &source,
+            &payloads,
+            &format!("group-level-{level}"),
             mode,
-            &Context {
-                label: source.clone(),
-                phase: "group_merge",
-                uri: None,
-                chunk: None,
-                chunks: None,
+        ))
+    };
+    match collect_summary::step(
+        client,
+        state,
+        mode,
+        &Context {
+            label: source.clone(),
+            phase: "group_merge",
+            uri: None,
+            chunk: None,
+            chunks: None,
+        },
+        logger,
+    ) {
+        Ok(StepOutcome::Done(summary)) => finish(summary),
+        Ok(StepOutcome::Retry { delay, state }) => JobResult::Retry {
+            delay,
+            job: Job::GroupMerge {
+                bucket,
+                level,
+                group_id,
+                min_order,
+                batch,
+                request: Some(state),
             },
-            logger,
-        ) {
-            Ok(summary) => merged = summary,
-            Err(error) => logger.log(
+        },
+        Err(error) => {
+            logger.log(
                 "llm_merge_fallback",
                 json!({
                     "phase": "group_merge",
                     "context": source,
-                    "level": depth,
-                    "group_index": index,
+                    "level": level,
+                    "group_index": group_id,
                     "error": error.to_string()
                 }),
-            ),
+            );
+            let payloads: Vec<_> =
+                batch.iter().map(|g| g.summary.clone()).collect();
+            finish(collect_summary::merge(&payloads, mode))
         }
-    }
-    Group {
-        date: batch[0].date.clone(),
-        project_directory: batch[0].project_directory.clone(),
-        session_uris: batch
-            .iter()
-            .flat_map(|g| g.session_uris.clone())
-            .collect(),
-        summary: merged,
     }
 }
 
@@ -369,11 +476,15 @@ pub fn run(
         .iter()
         .map(|entry| Session::Chunks(vec![None; entry.chunks.len()]))
         .collect();
-    let queue = entries
+    let queue: pool::Pending<Job> = entries
         .iter()
         .enumerate()
         .flat_map(|(entry, e)| {
-            (0..e.chunks.len()).map(move |index| Job::Chunk(entry, index))
+            (0..e.chunks.len()).map(move |index| Job::Chunk {
+                entry,
+                index,
+                request: None,
+            })
         })
         .collect();
     let mut failed = Vec::new();
@@ -383,19 +494,37 @@ pub fn run(
     let mut level_dispatched: Vec<usize> = vec![0];
     let mut level_done: Vec<usize> = vec![0];
 
-    pool::run(
+    pool::run_scheduled(
         config.concurrency,
         queue,
         |job| match job {
-            Job::Chunk(entry, index) => JobResult::Session(
+            Job::Chunk {
                 entry,
                 index,
-                summarize_chunk(&entries[entry], index, client, mode, logger),
+                request,
+            } => summarize_chunk(
+                entry,
+                &entries[entry],
+                index,
+                request,
+                client,
+                mode,
+                logger,
             ),
-            Job::Merge(entry, index, payloads) => JobResult::Session(
+            Job::Merge {
                 entry,
                 index,
-                merge_session(&entries[entry], &payloads, client, mode, logger),
+                payloads,
+                request,
+            } => merge_session(
+                entry,
+                &entries[entry],
+                index,
+                payloads,
+                request,
+                client,
+                mode,
+                logger,
             ),
             Job::GroupMerge {
                 bucket,
@@ -403,16 +532,26 @@ pub fn run(
                 group_id,
                 min_order,
                 batch,
-            } => JobResult::Group {
-                bucket,
-                level,
-                min_order,
-                group: merge_group(
-                    &batch, group_id, level, client, mode, logger,
-                ),
-            },
+                request,
+            } => merge_group(
+                bucket, level, group_id, min_order, batch, request, client,
+                mode, logger,
+            ),
         },
         |result, queue| match result {
+            JobResult::Retry { delay, job } => {
+                if let Job::Chunk { entry, .. } | Job::Merge { entry, .. } =
+                    &job
+                    && matches!(
+                        sessions[*entry],
+                        Session::Failed | Session::Finished
+                    )
+                {
+                    return Ok(());
+                }
+                queue.schedule_after(job, delay);
+                Ok(())
+            }
             JobResult::Session(entry, index, result) => {
                 let session = &mut sessions[entry];
                 let (Session::Chunks(slots) | Session::Merges(slots)) = session
@@ -467,7 +606,12 @@ pub fn run(
                     Err(error) => {
                         *session = Session::Failed;
                         queue.retain(|job| {
-                            !matches!(job, Job::Chunk(i, _) | Job::Merge(i, ..) if *i == entry)
+                            !matches!(
+                                job,
+                                Job::Chunk { entry: i, .. }
+                                    | Job::Merge { entry: i, .. }
+                                    if *i == entry
+                            )
                         });
                         let uri = entry_meta[entry].2.clone();
                         failed.push(uri.clone());
@@ -678,7 +822,7 @@ mod tests {
     #[test]
     fn single_chunk_session_advances_directly_without_merge_job() {
         let mut session = Session::Chunks(vec![Some(Summary::new())]);
-        let mut queue = VecDeque::new();
+        let mut queue = pool::Pending::new();
         assert!(session.advance(0, &mut queue).is_some());
         assert!(queue.is_empty());
     }
@@ -697,7 +841,7 @@ mod tests {
             },
         ));
         let mut dispatched = vec![0];
-        let mut queue = VecDeque::new();
+        let mut queue = pool::Pending::new();
         solo.schedule(0, &mut dispatched, &mut queue);
         assert!(queue.is_empty());
         assert!(solo.done.is_some());
@@ -844,5 +988,99 @@ mod tests {
             entries[2].session.working_directory()
         );
         assert_eq!(groups[1].session_uris, vec!["codex://straggler"]);
+    }
+
+    #[test]
+    fn backoff_429_releases_concurrency_slot_for_healthy_chunks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let healthy_done = Arc::new(AtomicUsize::new(0));
+        let slow_retries = Arc::new(AtomicUsize::new(0));
+        let srv_healthy = Arc::clone(&healthy_done);
+        let srv_slow = Arc::clone(&slow_retries);
+
+        let server = std::thread::spawn(move || {
+            let mut handles = Vec::new();
+            // 2 slow chunks hit 429 once (2 calls + 2 retries) + 4 healthy chunks = 8 calls.
+            for _ in 0..8 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let healthy = Arc::clone(&srv_healthy);
+                let slow = Arc::clone(&srv_slow);
+                handles.push(std::thread::spawn(move || {
+                    let body = read_http_body(&mut stream);
+                    if body.contains("slow-") {
+                        let attempt = slow.fetch_add(1, Ordering::SeqCst);
+                        if attempt < 2 {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0.4\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                            );
+                            return;
+                        }
+                        assert!(
+                            healthy.load(Ordering::SeqCst) >= 4,
+                            "healthy chunks were blocked by 429 backoff slots"
+                        );
+                    } else {
+                        healthy.fetch_add(1, Ordering::SeqCst);
+                    }
+                    write_json_ok(
+                        &mut stream,
+                        &json!({"requests": ["ok"], "decisions": [], "outcomes": []})
+                            .to_string(),
+                    );
+                }));
+            }
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        });
+
+        let entries = vec![
+            make_entry("slow-0", "/proj/a", 1),
+            make_entry("slow-1", "/proj/b", 1),
+            make_entry("fast-0", "/proj/c", 1),
+            make_entry("fast-1", "/proj/d", 1),
+            make_entry("fast-2", "/proj/e", 1),
+            make_entry("fast-3", "/proj/f", 1),
+        ];
+        let ai = AiConfig {
+            provider: "openai".into(),
+            base_url: format!("http://{addr}/v1"),
+            model: "fixture".into(),
+            api_key: "secret".into(),
+            reasoning: "default".into(),
+            extra_body: serde_json::Value::Object(serde_json::Map::new()),
+        };
+        let client = Client::new(&ai, 10, 2);
+        let config = CollectConfig {
+            concurrency: 2,
+            timeout: 10,
+            denies: std::collections::BTreeMap::new(),
+        };
+        let logger = Logger::new(
+            LoggingConfig {
+                enabled: false,
+                path: PathBuf::new(),
+            },
+            false,
+        );
+        let mut warnings = Vec::new();
+        let (groups, _, failed) = run(
+            &entries,
+            &client,
+            &config,
+            Mode::Pm,
+            &logger,
+            false,
+            &mut warnings,
+        )
+        .unwrap();
+        server.join().unwrap();
+
+        assert!(failed.is_empty());
+        assert_eq!(groups.len(), 6);
+        assert_eq!(healthy_done.load(Ordering::SeqCst), 4);
     }
 }

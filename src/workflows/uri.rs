@@ -16,18 +16,23 @@ use agent_dump_core::session::{Message, Part, Session, SessionData};
 use agent_dump_core::storage::private_files;
 use agent_dump_core::storage::source_io::path_text;
 use serde::Serialize;
+#[cfg(unix)]
+use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 const HEAD_CACHE_LIMIT: usize = 512;
 const NEGATIVE_HEAD_CACHE_LIMIT: usize = 128;
-const MAX_TREE_ENTRIES: usize = 8_192;
-const MAX_TREE_DEPTH: usize = 6;
+const MAX_TREE_ENTRIES: usize = 250_000;
+const MAX_TREE_DEPTH: usize = 32;
+const PARALLEL_STAT_THRESHOLD: usize = 256;
+const HOT_DIR_WINDOW_NANOS: i128 = 2_000_000_000;
 
 const DISK_CACHE_MAGIC_READ: &[u8; 8] = b"ADRC0001";
 const DISK_CACHE_MAGIC_CTX: &[u8; 8] = b"ADCC0001";
@@ -120,16 +125,205 @@ fn system_time_to_nanos(time: SystemTime) -> i128 {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EntryStat {
+    modified: Option<i128>,
+    changed: Option<i128>,
+    size: Option<u64>,
+    #[cfg(unix)]
+    ino: Option<u64>,
+}
+
+impl EntryStat {
+    const MISSING: Self = Self {
+        modified: None,
+        changed: None,
+        size: None,
+        #[cfg(unix)]
+        ino: None,
+    };
+
+    fn from_meta(meta: &std::fs::Metadata) -> Self {
+        let (modified, changed, size) = metadata_stat(meta);
+        #[cfg(unix)]
+        let ino = {
+            use std::os::unix::fs::MetadataExt;
+            Some(meta.ino())
+        };
+        Self {
+            modified,
+            changed,
+            size: Some(size),
+            #[cfg(unix)]
+            ino,
+        }
+    }
+
+    #[cfg(unix)]
+    fn from_file_stat(st: &nix::sys::stat::FileStat) -> Self {
+        Self {
+            modified: Some(
+                i128::from(st.st_mtime) * 1_000_000_000
+                    + i128::from(st.st_mtime_nsec),
+            ),
+            changed: Some(
+                i128::from(st.st_ctime) * 1_000_000_000
+                    + i128::from(st.st_ctime_nsec),
+            ),
+            size: u64::try_from(st.st_size).ok(),
+            #[allow(
+                clippy::unnecessary_cast,
+                reason = "st_ino width varies across Unix targets"
+            )]
+            ino: Some(st.st_ino as u64),
+        }
+    }
+
+    fn from_path(path: &Path) -> Self {
+        std::fs::metadata(path)
+            .ok()
+            .as_ref()
+            .map_or(Self::MISSING, Self::from_meta)
+    }
+}
+
+struct WatchedDir {
+    path: PathBuf,
+    stat: EntryStat,
+    children_hash: u64,
+    children_count: usize,
+    // Coarse-tick filesystems may keep a just-modified directory's mtime
+    // unchanged across rapid edits, so recently touched dirs re-check names.
+    hot: bool,
+    files: Vec<(std::ffi::OsString, EntryStat)>,
+}
+
+struct WatchedFile {
+    path: PathBuf,
+    stat: EntryStat,
+}
+
 pub struct ProviderTreeSnapshot {
     watched_roots: Vec<PathBuf>,
-    search_roots: Vec<PathBuf>,
+    watched_file_roots: Vec<PathBuf>,
+    search_roots: Vec<(PathBuf, bool)>,
+    dirs: Vec<WatchedDir>,
+    root_files: Vec<WatchedFile>,
+    total_files: usize,
+    skip_tool_results: bool,
     pub fingerprint: String,
 }
 
 impl ProviderTreeSnapshot {
+    fn search_roots_unchanged(&self) -> bool {
+        self.search_roots
+            .iter()
+            .all(|(root, existed)| root.exists() == *existed)
+    }
+
+    pub fn watched_file_roots(&self) -> &[PathBuf] {
+        &self.watched_file_roots
+    }
+
+    pub fn paths_unchanged(&self, paths: &[PathBuf]) -> bool {
+        if paths.is_empty() || !self.search_roots_unchanged() {
+            return false;
+        }
+        paths.iter().all(|path| self.single_path_unchanged(path))
+    }
+
+    fn single_path_unchanged(&self, path: &Path) -> bool {
+        if let Ok(idx) = self
+            .root_files
+            .binary_search_by(|file| file.path.as_path().cmp(path))
+        {
+            return file_unchanged(&self.root_files[idx]);
+        }
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+            && let Ok(dir_idx) = self
+                .dirs
+                .binary_search_by(|dir| dir.path.as_path().cmp(parent))
+            && let Ok(file_idx) = self.dirs[dir_idx]
+                .files
+                .binary_search_by(|(n, _)| n.as_os_str().cmp(name))
+        {
+            let expected = self.dirs[dir_idx].files[file_idx].1;
+            return file_path_unchanged(path, expected);
+        }
+        if let Ok(idx) = self
+            .dirs
+            .binary_search_by(|dir| dir.path.as_path().cmp(path))
+        {
+            return dir_header_unchanged(
+                &self.dirs[idx],
+                self.skip_tool_results,
+            );
+        }
+        let under_watched =
+            self.watched_roots.iter().any(|root| path.starts_with(root));
+        let skipped = self.skip_tool_results
+            && path.components().any(|c| c.as_os_str() == "tool-results");
+        under_watched
+            && !skipped
+            && EntryStat::from_path(path) == EntryStat::MISSING
+    }
+
     pub fn is_unchanged(&self) -> bool {
-        compute_tree_fingerprint(&self.watched_roots, &self.search_roots)
-            .is_some_and(|fp| fp == self.fingerprint)
+        if !self.search_roots_unchanged() {
+            return false;
+        }
+        if !self.root_files.iter().all(file_unchanged) {
+            return false;
+        }
+        if self.dirs.is_empty() {
+            return true;
+        }
+        if self.dirs.len() + self.total_files <= PARALLEL_STAT_THRESHOLD
+            || self.dirs.len() <= 1
+        {
+            return self.dirs.iter().all(|dir| {
+                dir_and_files_unchanged(dir, self.skip_tool_results)
+            });
+        }
+        let workers = std::thread::available_parallelism()
+            .map_or(4, std::num::NonZero::get);
+        // macOS APFS serializes stat storms across many threads; cap worker
+        // fanout so kernel vnode locks do not thrash.
+        #[cfg(target_os = "macos")]
+        let dir_workers = workers.min(4).min(self.dirs.len());
+        #[cfg(not(target_os = "macos"))]
+        let dir_workers = workers.min(self.dirs.len());
+        if dir_workers <= 1 {
+            return self.dirs.iter().all(|dir| {
+                dir_and_files_unchanged(dir, self.skip_tool_results)
+            });
+        }
+        let next_idx = AtomicUsize::new(0);
+        let changed = AtomicBool::new(false);
+        let skip_tool_results = self.skip_tool_results;
+        std::thread::scope(|scope| {
+            for _ in 0..dir_workers {
+                let dirs = &self.dirs;
+                let next_idx = &next_idx;
+                let changed = &changed;
+                scope.spawn(move || {
+                    loop {
+                        if changed.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        let Some(dir) = dirs.get(idx) else {
+                            return;
+                        };
+                        if !dir_and_files_unchanged(dir, skip_tool_results) {
+                            changed.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        !changed.load(Ordering::Relaxed)
     }
 }
 
@@ -143,29 +337,161 @@ pub fn snapshot_provider_tree(
         .into_iter()
         .map(|(_, path)| path)
         .collect();
-    let protected = provider.protected_roots().ok()?;
-    let mut watched_roots = Vec::with_capacity(protected.len() + 2);
-    for root in protected {
-        if !watched_roots.contains(&root) {
-            watched_roots.push(root.clone());
+    // Single-file SQLite providers report their parent directory as
+    // `protected_roots`; watch only the active DB file (+ -wal/-shm) so
+    // sibling directories are not walked redundantly.
+    let single_db =
+        matches!(scheme, "opencode" | "zcode" | "cherry" | "minimax")
+            .then(|| search_roots.iter().find(|path| path.is_file()).cloned())
+            .flatten();
+    let watched_roots = if let Some(db) = single_db {
+        vec![db]
+    } else {
+        let protected = provider.protected_roots().ok()?;
+        let mut roots = Vec::with_capacity(protected.len() + 2);
+        for root in protected {
+            let root = if scheme == "claude"
+                && root.file_name().is_none_or(|name| name != "projects")
+                && root.join("projects").is_dir()
+            {
+                root.join("projects")
+            } else {
+                root
+            };
+            if !roots.contains(&root) {
+                roots.push(root.clone());
+            }
+            if scheme == "codex"
+                && let Some(parent) = root.parent()
+            {
+                for sibling in ["archived_sessions", "session_index.jsonl"] {
+                    let candidate = parent.join(sibling);
+                    if !roots.contains(&candidate) {
+                        roots.push(candidate);
+                    }
+                }
+            }
         }
-        if scheme == "codex"
-            && let Some(parent) = root.parent()
-        {
-            for sibling in ["archived_sessions", "session_index.jsonl"] {
-                let candidate = parent.join(sibling);
-                if !watched_roots.contains(&candidate) {
-                    watched_roots.push(candidate);
+        roots
+    };
+    let skip_tool_results = matches!(scheme, "claude" | "qoder" | "qoder-cn");
+    build_tree_snapshot(watched_roots, search_roots, skip_tool_results)
+}
+
+fn should_skip_entry(skip_tool_results: bool, name: &std::ffi::OsStr) -> bool {
+    skip_tool_results && name == "tool-results"
+}
+
+const fn is_hot_dir(stat: EntryStat, snapshot_now_nanos: i128) -> bool {
+    let modified_recent = match stat.modified {
+        Some(ts) => {
+            snapshot_now_nanos.saturating_sub(ts).abs() <= HOT_DIR_WINDOW_NANOS
+        }
+        None => true,
+    };
+    let changed_recent = match stat.changed {
+        Some(ts) => {
+            snapshot_now_nanos.saturating_sub(ts).abs() <= HOT_DIR_WINDOW_NANOS
+        }
+        None => true,
+    };
+    modified_recent || changed_recent
+}
+
+fn dir_children_unchanged(dir: &WatchedDir, skip_tool_results: bool) -> bool {
+    let Ok(read_dir) = std::fs::read_dir(&dir.path) else {
+        return false;
+    };
+    let mut hash = 0u64;
+    let mut count = 0usize;
+    for item in read_dir {
+        let Ok(item) = item else {
+            return false;
+        };
+        let name = item.file_name();
+        if should_skip_entry(skip_tool_results, &name) {
+            continue;
+        }
+        let h = hash_bytes_64(0x517c_c1b7_2722_0a95, name.as_encoded_bytes());
+        hash = hash.wrapping_add(h ^ mix64(h));
+        count += 1;
+    }
+    count == dir.children_count && hash == dir.children_hash
+}
+
+fn dir_header_unchanged(dir: &WatchedDir, skip_tool_results: bool) -> bool {
+    let Ok(meta) = std::fs::metadata(&dir.path) else {
+        return false;
+    };
+    if !meta.is_dir() || EntryStat::from_meta(&meta) != dir.stat {
+        return false;
+    }
+    !dir.hot || dir_children_unchanged(dir, skip_tool_results)
+}
+
+#[cfg(unix)]
+fn dir_and_files_unchanged(dir: &WatchedDir, skip_tool_results: bool) -> bool {
+    use nix::fcntl::AtFlags;
+    use nix::sys::stat::{SFlag, fstatat};
+
+    let Ok(dir_file) = File::open(&dir.path) else {
+        return false;
+    };
+    let Ok(meta) = dir_file.metadata() else {
+        return false;
+    };
+    if !meta.is_dir() || EntryStat::from_meta(&meta) != dir.stat {
+        return false;
+    }
+    if dir.hot && !dir_children_unchanged(dir, skip_tool_results) {
+        return false;
+    }
+    let fmt_mask = SFlag::S_IFMT.bits();
+    let dir_bits = SFlag::S_IFDIR.bits();
+    for (name, expected) in &dir.files {
+        match fstatat(&dir_file, name.as_os_str(), AtFlags::empty()) {
+            Ok(st) => {
+                let is_dir = (st.st_mode & fmt_mask) == dir_bits;
+                if is_dir || EntryStat::from_file_stat(&st) != *expected {
+                    return false;
+                }
+            }
+            Err(_) => {
+                if *expected != EntryStat::MISSING {
+                    return false;
                 }
             }
         }
     }
-    let fingerprint = compute_tree_fingerprint(&watched_roots, &search_roots)?;
-    Some(ProviderTreeSnapshot {
-        watched_roots,
-        search_roots,
-        fingerprint,
-    })
+    true
+}
+
+#[cfg(not(unix))]
+fn dir_and_files_unchanged(dir: &WatchedDir, skip_tool_results: bool) -> bool {
+    if !dir_header_unchanged(dir, skip_tool_results) {
+        return false;
+    }
+    let mut buf = dir.path.clone();
+    for (name, expected) in &dir.files {
+        buf.push(name);
+        let ok = file_path_unchanged(&buf, *expected);
+        buf.pop();
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn file_path_unchanged(path: &Path, expected: EntryStat) -> bool {
+    match std::fs::metadata(path) {
+        Ok(meta) => !meta.is_dir() && EntryStat::from_meta(&meta) == expected,
+        Err(_) => expected == EntryStat::MISSING,
+    }
+}
+
+fn file_unchanged(file: &WatchedFile) -> bool {
+    file_path_unchanged(&file.path, file.stat)
 }
 
 #[inline]
@@ -198,18 +524,32 @@ fn hash_bytes_64(seed: u64, bytes: &[u8]) -> u64 {
 fn metadata_stat(
     meta: &std::fs::Metadata,
 ) -> (Option<i128>, Option<i128>, u64) {
-    let modified = meta.modified().ok().map(system_time_to_nanos);
     #[cfg(unix)]
-    let changed = {
+    let (modified, changed) = {
         use std::os::unix::fs::MetadataExt;
-        Some(
-            i128::from(meta.ctime()) * 1_000_000_000
-                + i128::from(meta.ctime_nsec()),
+        (
+            Some(
+                i128::from(meta.mtime()) * 1_000_000_000
+                    + i128::from(meta.mtime_nsec()),
+            ),
+            Some(
+                i128::from(meta.ctime()) * 1_000_000_000
+                    + i128::from(meta.ctime_nsec()),
+            ),
         )
     };
     #[cfg(not(unix))]
-    let changed = meta.created().ok().map(system_time_to_nanos);
+    let (modified, changed) = (
+        meta.modified().ok().map(system_time_to_nanos),
+        meta.created().ok().map(system_time_to_nanos),
+    );
     (modified, changed, meta.len())
+}
+
+#[cfg(unix)]
+fn dir_identity(meta: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
 }
 
 #[inline]
@@ -226,17 +566,17 @@ fn mix_entry(
     acc: &mut [u64; 3],
     parent_hash: u64,
     name_bytes: &[u8],
-    stat: (Option<i128>, Option<i128>, Option<u64>),
+    stat: EntryStat,
 ) {
     let mut h1 = hash_bytes_64(parent_hash ^ 0x517c_c1b7_2722_0a95, name_bytes);
     let mut h2 = hash_bytes_64(parent_hash ^ 0x94d0_49bb_1331_11eb, name_bytes);
-    if let Some(m) = stat.0 {
+    if let Some(m) = stat.modified {
         mix_i128(&mut h1, &mut h2, m, 1, 3);
     }
-    if let Some(c) = stat.1 {
+    if let Some(c) = stat.changed {
         mix_i128(&mut h1, &mut h2, c, 5, 7);
     }
-    if let Some(size) = stat.2 {
+    if let Some(size) = stat.size {
         h1 = mix64(h1 ^ size ^ 11);
         h2 = mix64(h2 ^ size.rotate_left(17) ^ 13);
     }
@@ -245,22 +585,184 @@ fn mix_entry(
     acc[2] = acc[2].wrapping_add(mix64(h1 ^ h2));
 }
 
-fn compute_tree_fingerprint(
-    watched_roots: &[PathBuf],
-    search_roots: &[PathBuf],
-) -> Option<String> {
-    let mut acc = [0u64; 3];
-    let mut entry_count = 0usize;
+struct DirTask {
+    path: PathBuf,
+    dir_hash: u64,
+    depth: usize,
+    stat: EntryStat,
+}
 
-    for (idx, root) in search_roots.iter().enumerate() {
+struct WalkAccum {
+    acc: [u64; 3],
+    dirs: Vec<WatchedDir>,
+    root_files: Vec<WatchedFile>,
+    total_files: usize,
+    entries: usize,
+}
+
+impl WalkAccum {
+    const fn new() -> Self {
+        Self {
+            acc: [0; 3],
+            dirs: Vec::new(),
+            root_files: Vec::new(),
+            total_files: 0,
+            entries: 0,
+        }
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Directory scan shares walk accumulators and cycle/limit guards"
+)]
+fn scan_directory(
+    task: DirTask,
+    skip_tool_results: bool,
+    snapshot_now_nanos: i128,
+    entry_budget: &AtomicUsize,
+    aborted: &AtomicBool,
+    #[cfg(unix)] seen_symlink_dirs: &Mutex<HashSet<(u64, u64)>>,
+    accum: &mut WalkAccum,
+    out_children: &mut impl Extend<DirTask>,
+) -> bool {
+    if aborted.load(Ordering::Relaxed) || task.depth >= MAX_TREE_DEPTH {
+        aborted.store(true, Ordering::Relaxed);
+        return false;
+    }
+    let Ok(read_dir) = std::fs::read_dir(&task.path) else {
+        aborted.store(true, Ordering::Relaxed);
+        return false;
+    };
+    let mut children_hash = 0u64;
+    let mut children_count = 0usize;
+    let mut local_added = 0usize;
+    let mut dir_files: Vec<(std::ffi::OsString, EntryStat)> = Vec::new();
+    for item in read_dir {
+        let Ok(item) = item else {
+            aborted.store(true, Ordering::Relaxed);
+            return false;
+        };
+        let name = item.file_name();
+        if should_skip_entry(skip_tool_results, &name) {
+            continue;
+        }
+        let name_bytes = name.as_encoded_bytes();
+        let nh = hash_bytes_64(0x517c_c1b7_2722_0a95, name_bytes);
+        children_hash = children_hash.wrapping_add(nh ^ mix64(nh));
+        children_count += 1;
+
+        let Ok(file_type) = item.file_type() else {
+            aborted.store(true, Ordering::Relaxed);
+            return false;
+        };
+        let is_symlink = file_type.is_symlink();
+        #[cfg(unix)]
+        let meta = if is_symlink {
+            std::fs::metadata(item.path()).ok()
+        } else {
+            item.metadata().ok()
+        };
+        // On Windows, DirEntry::metadata() reads the parent directory's NTFS
+        // index cache ($FILE_NAME), whose timestamps lag behind the entry's
+        // authoritative MFT record returned by std::fs::metadata().
+        #[cfg(not(unix))]
+        let meta = std::fs::metadata(item.path()).ok();
+        let is_dir = file_type.is_dir()
+            || (is_symlink
+                && meta.as_ref().is_some_and(std::fs::Metadata::is_dir));
+        let stat = meta
+            .as_ref()
+            .map_or(EntryStat::MISSING, EntryStat::from_meta);
+        mix_entry(&mut accum.acc, task.dir_hash, name_bytes, stat);
+        local_added += 1;
+
+        if is_dir {
+            let path = item.path();
+            let recurse = if is_symlink {
+                #[cfg(unix)]
+                {
+                    meta.as_ref().is_some_and(|m| {
+                        seen_symlink_dirs
+                            .lock()
+                            .unwrap()
+                            .insert(dir_identity(m))
+                    })
+                }
+                #[cfg(not(unix))]
+                {
+                    task.depth + 1 < MAX_TREE_DEPTH
+                }
+            } else {
+                true
+            };
+            if recurse {
+                let child_hash = hash_bytes_64(task.dir_hash, name_bytes);
+                out_children.extend(std::iter::once(DirTask {
+                    path,
+                    dir_hash: child_hash,
+                    depth: task.depth + 1,
+                    stat,
+                }));
+            } else {
+                accum.dirs.push(WatchedDir {
+                    path,
+                    stat,
+                    children_hash: 0,
+                    children_count: 0,
+                    hot: false,
+                    files: Vec::new(),
+                });
+            }
+        } else {
+            dir_files.push((name, stat));
+        }
+    }
+    accum.entries += local_added;
+    accum.total_files += dir_files.len();
+    if entry_budget.fetch_add(local_added, Ordering::Relaxed) + local_added
+        > MAX_TREE_ENTRIES
+    {
+        aborted.store(true, Ordering::Relaxed);
+        return false;
+    }
+    dir_files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    accum.dirs.push(WatchedDir {
+        path: task.path,
+        stat: task.stat,
+        children_hash,
+        children_count,
+        hot: is_hot_dir(task.stat, snapshot_now_nanos),
+        files: dir_files,
+    });
+    true
+}
+
+fn build_tree_snapshot(
+    watched_roots: Vec<PathBuf>,
+    search_roots: Vec<PathBuf>,
+    skip_tool_results: bool,
+) -> Option<ProviderTreeSnapshot> {
+    let snapshot_now_nanos = system_time_to_nanos(SystemTime::now());
+    let mut accum = WalkAccum::new();
+    let mut search_root_states = Vec::with_capacity(search_roots.len());
+    let mut watched_file_roots = Vec::new();
+    let mut pending_dirs = VecDeque::new();
+    #[cfg(unix)]
+    let seen_symlink_dirs: Mutex<HashSet<(u64, u64)>> =
+        Mutex::new(HashSet::new());
+
+    for (idx, root) in search_roots.into_iter().enumerate() {
+        let existed = root.exists();
         let bytes = root.as_os_str().as_encoded_bytes();
         let h = hash_bytes_64(
             (idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-                ^ u64::from(root.exists()),
+                ^ u64::from(existed),
             bytes,
         );
-        acc[0] = acc[0].wrapping_add(h);
-        acc[1] ^= mix64(h);
+        accum.acc[0] = accum.acc[0].wrapping_add(h);
+        accum.acc[1] ^= mix64(h);
+        search_root_states.push((root, existed));
     }
 
     for (root_idx, root) in watched_roots.iter().enumerate() {
@@ -269,85 +771,181 @@ fn compute_tree_fingerprint(
             root.as_os_str().as_encoded_bytes(),
         );
         let Ok(root_meta) = std::fs::metadata(root) else {
-            mix_entry(&mut acc, root_seed, b"", (None, None, None));
-            entry_count += 1;
+            mix_entry(&mut accum.acc, root_seed, b"", EntryStat::MISSING);
+            accum.root_files.push(WatchedFile {
+                path: root.clone(),
+                stat: EntryStat::MISSING,
+            });
+            watched_file_roots.push(root.clone());
+            accum.entries += 1;
             continue;
         };
-        let (m, c, s) = metadata_stat(&root_meta);
-        mix_entry(&mut acc, root_seed, b"", (m, c, Some(s)));
-        entry_count += 1;
+        let stat = EntryStat::from_meta(&root_meta);
+        mix_entry(&mut accum.acc, root_seed, b"", stat);
+        accum.entries += 1;
         if root_meta.is_file() {
+            accum.root_files.push(WatchedFile {
+                path: root.clone(),
+                stat,
+            });
+            watched_file_roots.push(root.clone());
             for suffix in ["-wal", "-shm"] {
                 let mut sidecar = root.as_os_str().to_owned();
                 sidecar.push(suffix);
                 let sidecar_path = PathBuf::from(sidecar);
-                let stat = session_cache::stat_path(&sidecar_path);
+                let sidecar_stat = EntryStat::from_path(&sidecar_path);
                 mix_entry(
-                    &mut acc,
+                    &mut accum.acc,
                     root_seed,
                     suffix.as_bytes(),
-                    (stat.0.map(system_time_to_nanos), stat.1, stat.2),
+                    sidecar_stat,
                 );
-                entry_count += 1;
+                accum.root_files.push(WatchedFile {
+                    path: sidecar_path.clone(),
+                    stat: sidecar_stat,
+                });
+                watched_file_roots.push(sidecar_path);
+                accum.entries += 1;
             }
             continue;
         }
         if !root_meta.is_dir() {
+            accum.root_files.push(WatchedFile {
+                path: root.clone(),
+                stat,
+            });
             continue;
         }
-        let mut stack = vec![(root.clone(), root_seed, 0usize)];
-        while let Some((dir, dir_hash, depth)) = stack.pop() {
-            if entry_count > MAX_TREE_ENTRIES || depth >= MAX_TREE_DEPTH {
-                return None;
-            }
-            let read_dir = std::fs::read_dir(&dir).ok()?;
-            for item in read_dir {
-                let item = item.ok()?;
-                let name = item.file_name();
-                let name_bytes = name.as_encoded_bytes();
-                let file_type = item.file_type().ok()?;
-                let is_symlink = file_type.is_symlink();
-                if file_type.is_dir() || (is_symlink && item.path().is_dir()) {
-                    let path = item.path();
-                    let meta = if is_symlink {
-                        std::fs::metadata(&path).ok()
-                    } else {
-                        item.metadata().ok()
-                    };
-                    let stat = meta.as_ref().map_or((None, None, None), |m| {
-                        let (mt, ct, sz) = metadata_stat(m);
-                        (mt, ct, Some(sz))
-                    });
-                    let child_hash = hash_bytes_64(dir_hash, name_bytes);
-                    mix_entry(&mut acc, dir_hash, name_bytes, stat);
-                    entry_count += 1;
-                    if entry_count > MAX_TREE_ENTRIES {
-                        return None;
-                    }
-                    stack.push((path, child_hash, depth + 1));
-                } else {
-                    let meta = if is_symlink {
-                        std::fs::metadata(item.path()).ok()
-                    } else {
-                        item.metadata().ok()
-                    };
-                    let stat = meta.as_ref().map_or((None, None, None), |m| {
-                        let (mt, ct, sz) = metadata_stat(m);
-                        (mt, ct, Some(sz))
-                    });
-                    mix_entry(&mut acc, dir_hash, name_bytes, stat);
-                    entry_count += 1;
-                    if entry_count > MAX_TREE_ENTRIES {
-                        return None;
-                    }
-                }
-            }
+        #[cfg(unix)]
+        {
+            seen_symlink_dirs
+                .lock()
+                .unwrap()
+                .insert(dir_identity(&root_meta));
+        }
+        pending_dirs.push_back(DirTask {
+            path: root.clone(),
+            dir_hash: root_seed,
+            depth: 0,
+            stat,
+        });
+    }
+
+    let entry_budget = AtomicUsize::new(accum.entries);
+    let aborted = AtomicBool::new(false);
+    let workers =
+        std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
+    let fanout_target = workers.saturating_mul(2).max(4);
+
+    while !pending_dirs.is_empty() && pending_dirs.len() < fanout_target {
+        let task = pending_dirs.pop_front().unwrap();
+        if !scan_directory(
+            task,
+            skip_tool_results,
+            snapshot_now_nanos,
+            &entry_budget,
+            &aborted,
+            #[cfg(unix)]
+            &seen_symlink_dirs,
+            &mut accum,
+            &mut pending_dirs,
+        ) {
+            return None;
         }
     }
-    Some(format!(
+
+    if !pending_dirs.is_empty() {
+        let tasks: Vec<DirTask> = pending_dirs.into_iter().collect();
+        let next_idx = AtomicUsize::new(0);
+        #[cfg(target_os = "macos")]
+        let active_workers = workers.min(4).min(tasks.len()).max(1);
+        #[cfg(not(target_os = "macos"))]
+        let active_workers = workers.min(tasks.len()).max(1);
+        let results: Mutex<Vec<WalkAccum>> =
+            Mutex::new(Vec::with_capacity(active_workers));
+        std::thread::scope(|scope| {
+            for _ in 0..active_workers {
+                let tasks = &tasks;
+                let next_idx = &next_idx;
+                let entry_budget = &entry_budget;
+                let aborted = &aborted;
+                #[cfg(unix)]
+                let seen_symlink_dirs = &seen_symlink_dirs;
+                let results = &results;
+                scope.spawn(move || {
+                    let mut local = WalkAccum::new();
+                    let mut stack = Vec::new();
+                    loop {
+                        if aborted.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        let Some(root_task) = tasks.get(idx) else {
+                            break;
+                        };
+                        stack.push(DirTask {
+                            path: root_task.path.clone(),
+                            dir_hash: root_task.dir_hash,
+                            depth: root_task.depth,
+                            stat: root_task.stat,
+                        });
+                        while let Some(task) = stack.pop() {
+                            if !scan_directory(
+                                task,
+                                skip_tool_results,
+                                snapshot_now_nanos,
+                                entry_budget,
+                                aborted,
+                                #[cfg(unix)]
+                                seen_symlink_dirs,
+                                &mut local,
+                                &mut stack,
+                            ) {
+                                return;
+                            }
+                        }
+                    }
+                    results.lock().unwrap().push(local);
+                });
+            }
+        });
+        if aborted.load(Ordering::Relaxed) {
+            return None;
+        }
+        for local in results.into_inner().unwrap() {
+            accum.acc[0] = accum.acc[0].wrapping_add(local.acc[0]);
+            accum.acc[1] ^= local.acc[1];
+            accum.acc[2] = accum.acc[2].wrapping_add(local.acc[2]);
+            accum.entries += local.entries;
+            accum.total_files += local.total_files;
+            accum.dirs.extend(local.dirs);
+            accum.root_files.extend(local.root_files);
+        }
+    }
+
+    if aborted.load(Ordering::Relaxed) || accum.entries > MAX_TREE_ENTRIES {
+        return None;
+    }
+    accum.dirs.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    accum.dirs.dedup_by(|a, b| a.path == b.path);
+    accum
+        .root_files
+        .sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    accum.root_files.dedup_by(|a, b| a.path == b.path);
+    let fingerprint = format!(
         "{:016x}{:016x}{:016x}{:016x}",
-        acc[0], acc[1], acc[2], entry_count as u64
-    ))
+        accum.acc[0], accum.acc[1], accum.acc[2], accum.entries as u64
+    );
+    Some(ProviderTreeSnapshot {
+        watched_roots,
+        watched_file_roots,
+        search_roots: search_root_states,
+        dirs: accum.dirs,
+        root_files: accum.root_files,
+        total_files: accum.total_files,
+        skip_tool_results,
+        fingerprint,
+    })
 }
 
 struct CachedSession {

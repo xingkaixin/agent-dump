@@ -535,7 +535,7 @@ impl Query {
                 .is_ok_and(|p| p.starts_with(scope) || scope.starts_with(p))
     }
 
-    pub(crate) fn includes_path_cached<'a>(
+    pub fn includes_path_cached<'a>(
         &self,
         directory: &'a str,
         cache: &mut HashMap<&'a str, bool>,

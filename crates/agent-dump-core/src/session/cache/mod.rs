@@ -198,9 +198,9 @@ impl std::error::Error for SharedReadError {
 
 type Outcome = std::result::Result<Arc<SessionData>, SharedReadError>;
 
-// Serialized JSON bytes: dozens of ordinary sessions fit, while one
-// oversized transcript stays with its current consumer only.
-pub const DEFAULT_ENTRY_LIMIT: usize = 32;
+// Bounded primarily by `RETAINED_BYTES` so workloads with dozens to hundreds
+// of small/medium sessions (e.g. `locate=true` bursts) avoid LRU thrashing.
+pub const DEFAULT_ENTRY_LIMIT: usize = 1024;
 pub const RETAINED_BYTES: usize = 128 << 20;
 
 struct Load {

@@ -8,8 +8,9 @@ use agent_dump_core::query::scanner::Scan;
 use agent_dump_core::session::timestamp::Timestamp;
 use jiff::civil::Date;
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
+use std::path::Path;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ExtractMode {
@@ -53,12 +54,16 @@ pub fn read_entries(
         .collect();
     // Schedule largest source files first so huge sessions overlap with small ones.
     if candidates.len() > 1 {
+        let mut sizes: HashMap<&Path, u64> = HashMap::new();
         let mut keyed: Vec<(u64, usize, (usize, usize))> = candidates
             .into_iter()
             .enumerate()
             .map(|(order, pos)| {
-                let path = &scan.groups[pos.0].sessions[pos.1].source_path;
-                let size = std::fs::metadata(path).map_or(0, |m| m.len());
+                let path =
+                    scan.groups[pos.0].sessions[pos.1].source_path.as_path();
+                let size = *sizes.entry(path).or_insert_with(|| {
+                    std::fs::metadata(path).map_or(0, |m| m.len())
+                });
                 (size, order, pos)
             })
             .collect();
