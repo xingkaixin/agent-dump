@@ -115,7 +115,6 @@ export default defineConfig({
               const href = link.match(/\bhref="([^"]+)"/)?.[1];
               if (!href) continue;
               if (/\brel="stylesheet"/.test(link)) {
-                if (/MobileDock/i.test(href)) continue;
                 hints.push(`<${href}>; rel=preload; as=style`);
               } else if (/\brel="preload"/.test(link) && /\bas="font"/.test(link)) {
                 hints.push(`<${href}>; rel=preload; as=font; type="font/woff2"; crossorigin`);
