@@ -162,13 +162,18 @@ pub fn from_str(text: &str) -> crate::Result<Value> {
 pub fn from_str_opt(text: &str) -> Option<Value> {
     from_slice_opt(text.as_bytes())
 }
-pub fn number_text(number: &Number) -> String {
+
+pub fn number_str(number: &Number) -> &str {
     match nonfinite(number) {
-        Some(value) if value.is_nan() => "NaN".into(),
-        Some(value) if value.is_sign_negative() => "-Infinity".into(),
-        Some(_) => "Infinity".into(),
-        None => number.to_string(),
+        Some(value) if value.is_nan() => "NaN",
+        Some(value) if value.is_sign_negative() => "-Infinity",
+        Some(_) => "Infinity",
+        None => number.as_str(),
     }
+}
+
+pub fn number_text(number: &Number) -> String {
+    number_str(number).to_owned()
 }
 
 #[derive(Default)]

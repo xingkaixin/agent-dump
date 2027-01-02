@@ -50,10 +50,14 @@ impl WordMatcher {
 
     #[inline]
     fn find_in(&self, text: &str) -> Option<Range<usize>> {
-        if let Some(needle) = &self.ascii_lower
-            && (!self.has_non_ascii_fold || text.is_ascii())
-        {
-            return find_ascii_ci(text.as_bytes(), needle);
+        if let Some(needle) = &self.ascii_lower {
+            // Every ASCII pattern char matches >= 1 UTF-8 byte even under Unicode fold.
+            if text.len() < needle.len() {
+                return None;
+            }
+            if !self.has_non_ascii_fold || text.is_ascii() {
+                return find_ascii_ci(text.as_bytes(), needle);
+            }
         }
         self.pattern.find(text).map(|matched| matched.range())
     }
@@ -362,6 +366,11 @@ impl TextQuery {
             .iter()
             .filter_map(|pattern| pattern.find_in(text))
             .min_by_key(|range| range.start)
+    }
+
+    #[inline]
+    pub fn matches_any_literal(&self, text: &str) -> bool {
+        self.patterns.iter().any(|pattern| pattern.is_match(text))
     }
 }
 

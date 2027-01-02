@@ -452,37 +452,307 @@ pub(crate) fn legacy_texts(message: &Message) -> Vec<String> {
     texts
 }
 
-pub fn search_value(value: &Value) -> String {
+#[inline]
+fn needs_json_escape(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\')
+}
+
+fn push_json_string(out: &mut String, s: &str) {
+    out.push('"');
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let escaped = match b {
+            b'"' => Some("\\\""),
+            b'\\' => Some("\\\\"),
+            0x08 => Some("\\b"),
+            0x0c => Some("\\f"),
+            b'\n' => Some("\\n"),
+            b'\r' => Some("\\r"),
+            b'\t' => Some("\\t"),
+            0x00..=0x1f => None,
+            _ => continue,
+        };
+        if start < i {
+            out.push_str(&s[start..i]);
+        }
+        if let Some(esc) = escaped {
+            out.push_str(esc);
+        } else {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let buf = [
+                b'\\',
+                b'u',
+                b'0',
+                b'0',
+                HEX[usize::from(b >> 4)],
+                HEX[usize::from(b & 0x0f)],
+            ];
+            out.push_str(std::str::from_utf8(&buf).unwrap());
+        }
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
+    }
+    out.push('"');
+}
+
+fn write_json_value(out: &mut String, value: &Value) {
     match value {
-        Value::String(s) => s.clone(),
-        Value::Array(values) => format!(
-            "[{}]",
-            values.iter().map(json_value).collect::<Vec<_>>().join(", ")
-        ),
-        Value::Object(values) => format!(
-            "{{{}}}",
-            values
-                .iter()
-                .map(|(k, v)| format!(
-                    "{}: {}",
-                    serde_json::to_string(k).unwrap(),
-                    json_value(v)
-                ))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        Value::Number(n) => crate::compat::json::number_text(n),
-        _ => value.to_string(),
+        Value::String(s) => push_json_string(out, s),
+        Value::Array(values) => {
+            out.push('[');
+            for (i, v) in values.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_json_value(out, v);
+            }
+            out.push(']');
+        }
+        Value::Object(values) => {
+            out.push('{');
+            for (i, (k, v)) in values.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                push_json_string(out, k);
+                out.push_str(": ");
+                write_json_value(out, v);
+            }
+            out.push('}');
+        }
+        Value::Number(n) => out.push_str(crate::compat::json::number_str(n)),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Null => out.push_str("null"),
     }
 }
 
-fn json_value(value: &Value) -> String {
-    if value.is_string() {
-        serde_json::to_string(value).unwrap()
-    } else {
-        search_value(value)
+fn write_search_value(out: &mut String, value: &Value) {
+    match value {
+        Value::String(s) => out.push_str(s),
+        _ => write_json_value(out, value),
     }
 }
+
+pub fn search_value(value: &Value) -> String {
+    let mut out = String::new();
+    write_search_value(&mut out, value);
+    out
+}
+
+pub(crate) struct MessageMatcher<'a> {
+    text: &'a crate::query::text::TextQuery,
+    has_json_syntax: bool,
+    scratch: String,
+}
+
+impl<'a> MessageMatcher<'a> {
+    pub(crate) fn new(text: &'a crate::query::text::TextQuery) -> Self {
+        debug_assert!(
+            text.literals.iter().all(|lit| !lit.contains(' ')),
+            "MessageMatcher requires single-token Mode::Terms literals"
+        );
+        // Any literal containing JSON punctuation or control bytes (< 0x20)
+        // can span structural tokens or be altered by JSON string escaping.
+        let has_json_syntax = text.literals.iter().any(|lit| {
+            lit.bytes().any(|b| {
+                b < 0x20
+                    || matches!(
+                        b,
+                        b'{' | b'}' | b'[' | b']' | b',' | b':' | b'"' | b'\\'
+                    )
+            })
+        });
+        Self {
+            text,
+            has_json_syntax,
+            scratch: String::new(),
+        }
+    }
+
+    pub(crate) fn matches(&mut self, message: &Message) -> bool {
+        for part in &message.parts {
+            if let Some(content) = part.content()
+                && self.text.matches_any_literal(content)
+            {
+                return true;
+            }
+        }
+        if let Some(content) = message.extra.get("content") {
+            match content {
+                Value::String(text) => {
+                    if self.text.matches_any_literal(text) {
+                        return true;
+                    }
+                }
+                Value::Array(items) => {
+                    for item in items {
+                        if let Some(text) = item.as_str() {
+                            if self.text.matches_any_literal(text) {
+                                return true;
+                            }
+                        } else {
+                            let text = clean(&item["text"]);
+                            if self.text.matches_any_literal(&text) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for part in &message.parts {
+            if let Part::Tool(tool) = part {
+                let output_val =
+                    tool.state.get("output").filter(|v| !v.is_null());
+                let error = tool
+                    .state
+                    .get("error")
+                    .filter(|v| !v.is_null() && Some(*v) != output_val);
+                for value in [
+                    tool.state
+                        .get("arguments")
+                        .or_else(|| tool.state.get("input")),
+                    output_val,
+                    error,
+                ]
+                .into_iter()
+                .flatten()
+                .filter(|v| !v.is_null())
+                {
+                    if self.matches_search_value(value) {
+                        return true;
+                    }
+                }
+                if let Some(prompt) = tool.state.get("prompt") {
+                    if let Some(s) = prompt.as_str() {
+                        if self.text.matches_any_literal(s) {
+                            return true;
+                        }
+                    } else {
+                        let prompt = clean(prompt);
+                        if self.text.matches_any_literal(&prompt) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn matches_search_value(&mut self, value: &Value) -> bool {
+        if let Value::String(s) = value {
+            return self.text.matches_any_literal(s);
+        }
+        if !self.has_json_syntax {
+            return self.matches_json_leaves(value);
+        }
+        self.scratch.clear();
+        if self.matches_json_streaming(value) {
+            return true;
+        }
+        !self.scratch.is_empty() && self.text.matches_any_literal(&self.scratch)
+    }
+
+    #[inline]
+    fn matches_json_string_no_syntax(&mut self, s: &str) -> bool {
+        if !needs_json_escape(s) {
+            return self.text.matches_any_literal(s);
+        }
+        self.scratch.clear();
+        push_json_string(&mut self.scratch, s);
+        self.text.matches_any_literal(&self.scratch)
+    }
+
+    fn matches_json_leaves(&mut self, value: &Value) -> bool {
+        match value {
+            Value::String(s) => self.matches_json_string_no_syntax(s),
+            Value::Number(n) => self
+                .text
+                .matches_any_literal(crate::compat::json::number_str(n)),
+            Value::Bool(b) => {
+                self.text
+                    .matches_any_literal(if *b { "true" } else { "false" })
+            }
+            Value::Null => self.text.matches_any_literal("null"),
+            Value::Array(values) => {
+                values.iter().any(|v| self.matches_json_leaves(v))
+            }
+            Value::Object(values) => values.iter().any(|(k, v)| {
+                self.matches_json_string_no_syntax(k)
+                    || self.matches_json_leaves(v)
+            }),
+        }
+    }
+
+    // Flush the single-token buffer at every structural space (", " and ": ")
+    // since Mode::Terms literals never contain whitespace.
+    fn matches_json_streaming(&mut self, value: &Value) -> bool {
+        match value {
+            Value::String(s) => {
+                push_json_string(&mut self.scratch, s);
+                false
+            }
+            Value::Number(n) => {
+                self.scratch.push_str(crate::compat::json::number_str(n));
+                false
+            }
+            Value::Bool(b) => {
+                self.scratch.push_str(if *b { "true" } else { "false" });
+                false
+            }
+            Value::Null => {
+                self.scratch.push_str("null");
+                false
+            }
+            Value::Array(values) => {
+                self.scratch.push('[');
+                for (i, v) in values.iter().enumerate() {
+                    if i > 0 {
+                        self.scratch.push(',');
+                        if self.text.matches_any_literal(&self.scratch) {
+                            return true;
+                        }
+                        self.scratch.clear();
+                    }
+                    if self.matches_json_streaming(v) {
+                        return true;
+                    }
+                }
+                self.scratch.push(']');
+                false
+            }
+            Value::Object(values) => {
+                self.scratch.push('{');
+                for (i, (k, v)) in values.iter().enumerate() {
+                    if i > 0 {
+                        self.scratch.push(',');
+                        if self.text.matches_any_literal(&self.scratch) {
+                            return true;
+                        }
+                        self.scratch.clear();
+                    }
+                    push_json_string(&mut self.scratch, k);
+                    self.scratch.push(':');
+                    if self.text.matches_any_literal(&self.scratch) {
+                        return true;
+                    }
+                    self.scratch.clear();
+                    if self.matches_json_streaming(v) {
+                        return true;
+                    }
+                }
+                self.scratch.push('}');
+                false
+            }
+        }
+    }
+}
+
 fn push_searchable_piece(output: &mut String, piece: &str) {
     let trimmed = piece.trim();
     if trimmed.is_empty() {
@@ -511,8 +781,14 @@ fn append_tool_state_searchable(
     .flatten()
     .filter(|v| !v.is_null())
     {
-        let rendered = search_value(value);
-        push_searchable_piece(output, &rendered);
+        if let Value::String(s) = value {
+            push_searchable_piece(output, s);
+        } else {
+            if !output.is_empty() {
+                output.push_str("\n\n");
+            }
+            write_json_value(output, value);
+        }
     }
     if let Some(prompt) = state.get("prompt") {
         let prompt = clean(prompt);

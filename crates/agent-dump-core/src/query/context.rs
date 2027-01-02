@@ -1,4 +1,8 @@
-use crate::query::{Query, text::TextQuery, transcript::searchable_message};
+use crate::query::{
+    Query,
+    text::TextQuery,
+    transcript::{MessageMatcher, searchable_message},
+};
 use crate::session::SessionData;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -117,9 +121,27 @@ pub fn locate_with_revision(
 }
 
 pub fn hits(data: &SessionData, query: &Query) -> Vec<usize> {
-    evidence(data, query)
-        .into_iter()
-        .map(|(index, _)| index)
+    let text = TextQuery::new(
+        query.keyword.as_deref().unwrap_or(""),
+        crate::query::text::Mode::Terms,
+    );
+    if text.literals.is_empty() {
+        return Vec::new();
+    }
+    let mut matcher = MessageMatcher::new(&text);
+    data.messages
+        .iter()
+        .enumerate()
+        .filter_map(|(index, message)| {
+            if query
+                .roles
+                .as_ref()
+                .is_some_and(|roles| !roles.contains(&message.role))
+            {
+                return None;
+            }
+            matcher.matches(message).then_some(index)
+        })
         .collect()
 }
 
@@ -136,6 +158,7 @@ fn evidence(data: &SessionData, query: &Query) -> Vec<(usize, String)> {
         .iter()
         .map(|term| TextQuery::new(term, crate::query::text::Mode::Phrase))
         .collect();
+    let mut matcher = MessageMatcher::new(&text);
     data.messages
         .iter()
         .enumerate()
@@ -145,6 +168,9 @@ fn evidence(data: &SessionData, query: &Query) -> Vec<(usize, String)> {
                 .as_ref()
                 .is_some_and(|roles| !roles.contains(&message.role))
             {
+                return None;
+            }
+            if !matcher.matches(message) {
                 return None;
             }
             let content = searchable_message(message);
@@ -322,5 +348,112 @@ mod tests {
             revision_with_message_json(&empty, |_| Ok(())).unwrap();
         assert_eq!(empty_stream_rev, empty_rev);
         assert_eq!(empty_stream_bytes, empty_bytes);
+    }
+
+    #[test]
+    fn hits_matches_searchable_message_across_json_escapes_and_boundaries() {
+        let mut all_ascii = String::new();
+        for b in 0u8..=127 {
+            all_ascii.push(char::from(b));
+        }
+        all_ascii.push_str("中文🎉İı\u{212a}ſ");
+        let escaped_obj = serde_json::json!({ "k": all_ascii });
+        let rendered = crate::query::transcript::search_value(&escaped_obj);
+        let expected_rendered = format!(
+            "{{\"k\": {}}}",
+            serde_json::to_string(&all_ascii).unwrap()
+        );
+        assert_eq!(rendered, expected_rendered);
+
+        let mut msg0 = Message::new("m0".into(), "assistant", 1, Vec::new());
+        msg0.parts = vec![Part::tool(
+            "Bash",
+            "c0",
+            serde_json::json!({
+                "status": "completed",
+                "input": {
+                    "items": [
+                        {"id": 1, "note": "foo\nbar", "ctrl": "a\x01b"},
+                        {"id": 2, "tag": "İtem", "empty": {}, "arr": []}
+                    ],
+                    "nan": crate::compat::json::float(f64::NAN),
+                    "inf": crate::compat::json::float(f64::INFINITY),
+                    "ninf": crate::compat::json::float(f64::NEG_INFINITY),
+                    "flag": true,
+                    "nil": null
+                },
+                "output": "plain output line",
+                "prompt": "run-prompt"
+            }),
+            1,
+        )];
+        let mut msg1 = Message::new("m1".into(), "user", 2, Vec::new());
+        msg1.extra.insert(
+            "content".into(),
+            serde_json::json!(["legacy-one", {"text": "legacy-two"}]),
+        );
+        let data = SessionData {
+            messages: vec![msg0, msg1],
+            ..sample_data()
+        };
+
+        let queries = [
+            "nbar",
+            "u0001",
+            "a\x01b",
+            "a\\u0001b",
+            "foo\\nbar",
+            "[{\"id\":",
+            "2,",
+            "\"tag\":",
+            "\"empty\":",
+            "{},",
+            "[]}]}",
+            "item",
+            "NaN",
+            "Infinity",
+            "-Infinity",
+            "true",
+            "null",
+            "plain",
+            "run-prompt",
+            "legacy-one",
+            "legacy-two",
+            "absent-term legacy-two",
+            "absent-only",
+        ];
+        for keyword in queries {
+            let query = Query {
+                keyword: Some(keyword.into()),
+                ..Query::default()
+            };
+            let actual_hits = hits(&data, &query);
+            let located: Vec<usize> = locate_with_revision(&data, "r", &query)
+                .into_iter()
+                .map(|loc| loc.position - 1)
+                .collect();
+            let text = TextQuery::new(keyword, crate::query::text::Mode::Terms);
+            let terms: Vec<_> = text
+                .literals
+                .iter()
+                .map(|term| {
+                    TextQuery::new(term, crate::query::text::Mode::Phrase)
+                })
+                .collect();
+            let expected: Vec<usize> = data
+                .messages
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, msg)| {
+                    let content = searchable_message(msg);
+                    terms
+                        .iter()
+                        .find_map(|term| term.find(&[&content]))
+                        .map(|_| idx)
+                })
+                .collect();
+            assert_eq!(actual_hits, expected, "hits mismatch for {keyword:?}");
+            assert_eq!(located, expected, "locate mismatch for {keyword:?}");
+        }
     }
 }

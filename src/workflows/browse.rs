@@ -16,7 +16,7 @@ use agent_dump_core::session::{
     Session, SessionData, cache::SessionDataCache, timestamp::Timestamp,
 };
 use agent_dump_core::storage::source_io::path_text;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::Write;
 use std::path::Path;
@@ -321,6 +321,7 @@ fn results_with_cache(
 
     if metadata_only {
         let mut positions: Vec<(usize, usize)> = Vec::new();
+        let mut path_cache = HashMap::new();
         for (g, group) in scan.groups.iter().enumerate() {
             if let Some(names) = query.providers.as_ref()
                 && !names.contains(group.info.name)
@@ -328,7 +329,9 @@ fn results_with_cache(
                 continue;
             }
             for (s, session) in group.sessions.iter().enumerate() {
-                if query.includes_path(&session.directory) {
+                if query
+                    .includes_path_cached(&session.directory, &mut path_cache)
+                {
                     positions.push((g, s));
                 }
             }
