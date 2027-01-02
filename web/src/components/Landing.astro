@@ -40,8 +40,16 @@ const { locale } = Astro.props;
 <script is:inline>
   (function () {
     var els = document.querySelectorAll("[data-reveal]");
-    if (!els.length) return;
-    if (!("IntersectionObserver" in window)) return;
+    if (!els.length || !("IntersectionObserver" in window)) return;
+    if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    var vh = window.innerHeight;
+    var pending = [];
+    for (var i = 0; i < els.length; i++) {
+      if (els[i].getBoundingClientRect().top > vh) {
+        pending.push(els[i]);
+      }
+    }
+    if (!pending.length) return;
     var io = new IntersectionObserver(
       function (entries) {
         entries.forEach(function (entry) {
@@ -53,11 +61,10 @@ const { locale } = Astro.props;
       },
       { rootMargin: "0px 0px -8% 0px", threshold: 0.12 },
     );
-    els.forEach(function (el) {
-      if (el.getBoundingClientRect().top > window.innerHeight)
-        el.classList.add("reveal-pending");
-      io.observe(el);
-    });
+    for (var j = 0; j < pending.length; j++) {
+      pending[j].classList.add("reveal-pending");
+      io.observe(pending[j]);
+    }
   })();
 </script>
 
