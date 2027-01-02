@@ -52,15 +52,15 @@ const agentSteps = [
       <article class="acard dk" data-reveal>
         <h3>{a.agent.title}</h3>
         <p class="bd">{a.agent.body}</p>
-        <ol class="ladder">
+        <ol class="ladder" data-ambient-motion>
           {agentSteps.map((step, index) => (
             <li>
-              <span class="lnum">0{index + 1}</span>
+              <span class="lnum" data-num={`0${index + 1}`}>0{index + 1}</span>
               <div><code>{step.command}</code><span>{step.note}</span></div>
             </li>
           ))}
           <li>
-            <span class="lnum">04</span>
+            <span class="lnum" data-num="04">04</span>
             <div>
               <code>follow cursor <Icon name="refresh" small class="spin" /></code>
               <span>until has_more=false</span>

@@ -14,14 +14,14 @@ const htmlLang = ui[locale].htmlLang;
 <section class="sec bnd" aria-labelledby="boundary-heading" data-surface="dark">
   <div class="wrap">
     <h2 class="h2" id="boundary-heading" data-reveal>{b.heading}</h2>
-    <div class="flow" aria-hidden="true" data-reveal>
+    <div class="flow" aria-hidden="true" data-reveal data-ambient-motion>
       <div class="node">
         <p class="nt">{b.flow.source}</p>
         <ul>{b.flow.sourceItems.map((item) => <li><i></i>{item}</li>)}</ul>
       </div>
       <div class="link">
         <span class="rd2">READ</span>
-        <span class="wire"></span>
+        <span class="wire"><span class="wire-track"></span></span>
         <span class="no"><Icon name="x" small />NO WRITE</span>
       </div>
       <div class="node core">
@@ -30,7 +30,7 @@ const htmlLang = ui[locale].htmlLang;
       </div>
       <div class="link">
         <span class="rd2">WRITE</span>
-        <span class="wire"></span>
+        <span class="wire"><span class="wire-track"></span></span>
         <span class="no ghost">—</span>
       </div>
       <div class="node out">

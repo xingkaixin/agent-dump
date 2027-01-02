@@ -407,38 +407,85 @@ const content = withStepNumbers.replace(
   const tocBox = document.querySelector<HTMLElement>("[data-toc]");
   const tocToggle = document.querySelector<HTMLButtonElement>("[data-toc-toggle]");
   const tocCurrent = document.querySelector<HTMLElement>("[data-toc-current]");
+
+  let maxScroll = 0;
+  let offsets: number[] = [];
+  let lastCurrent = -1;
+  let lastProgress = "";
+  let scrollRafId = 0;
+  let measureRafId = 0;
+
+  const measure = () => {
+    measureRafId = 0;
+    const scrollY = window.scrollY;
+    maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+    offsets = targets.map((target) =>
+      target ? target.getBoundingClientRect().top + scrollY : Infinity,
+    );
+  };
+
+  const update = () => {
+    scrollRafId = 0;
+    const y = window.scrollY;
+    const nextProgress = String(maxScroll > 0 ? Math.min(1, y / maxScroll) : 0);
+    if (progress && nextProgress !== lastProgress) {
+      lastProgress = nextProgress;
+      progress.style.setProperty("--progress", nextProgress);
+    }
+    let current = 0;
+    const threshold = y + 140;
+    for (let i = 0; i < offsets.length; i++) {
+      if (offsets[i] < threshold) current = i;
+    }
+    if (current !== lastCurrent) {
+      if (lastCurrent >= 0) links[lastCurrent]?.removeAttribute("aria-current");
+      const activeLink = links[current];
+      if (activeLink) {
+        activeLink.setAttribute("aria-current", "location");
+        const nextLabel = activeLink.textContent ?? "";
+        if (tocCurrent && tocCurrent.textContent !== nextLabel) {
+          tocCurrent.textContent = nextLabel;
+        }
+      }
+      lastCurrent = current;
+    }
+  };
+
+  const scheduleUpdate = () => {
+    if (!scrollRafId) scrollRafId = window.requestAnimationFrame(update);
+  };
+
+  const scheduleMeasure = () => {
+    if (!measureRafId) {
+      measureRafId = window.requestAnimationFrame(() => {
+        measure();
+        update();
+      });
+    }
+  };
+
   if (tocBox && tocToggle) {
     tocToggle.addEventListener("click", () => {
       const open = tocBox.classList.toggle("is-open");
       tocToggle.setAttribute("aria-expanded", String(open));
+      scheduleMeasure();
     });
     for (const link of links) {
       link.addEventListener("click", () => {
         tocBox.classList.remove("is-open");
         tocToggle.setAttribute("aria-expanded", "false");
+        scheduleMeasure();
       });
     }
   }
-  const update = () => {
-    const max = document.documentElement.scrollHeight - window.innerHeight;
-    progress?.style.setProperty(
-      "--progress",
-      String(max > 0 ? Math.min(1, window.scrollY / max) : 0),
-    );
-    let current = 0;
-    targets.forEach((target, index) => {
-      if (target && target.getBoundingClientRect().top < 140) current = index;
-    });
-    links.forEach((link, index) => {
-      if (index === current) link.setAttribute("aria-current", "location");
-      else link.removeAttribute("aria-current");
-    });
-    if (tocCurrent && links[current]) {
-      tocCurrent.textContent = links[current].textContent ?? "";
-    }
-  };
-  update();
-  window.addEventListener("scroll", update, { passive: true });
+
+  scheduleMeasure();
+  window.addEventListener("scroll", scheduleUpdate, { passive: true });
+  window.addEventListener("resize", scheduleMeasure, { passive: true });
+  if ("ResizeObserver" in window && document.body) {
+    new ResizeObserver(scheduleMeasure).observe(document.body);
+  }
+  document.fonts?.ready.then(scheduleMeasure);
 </script>
 
 <script>

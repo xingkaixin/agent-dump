@@ -46,7 +46,10 @@ export const createMotionController = (
   let active = false;
 
   const syncDom = () => {
-    root.dataset.motionState = playing ? "playing" : "paused";
+    const nextState = playing && inView ? "playing" : "paused";
+    if (root.dataset.motionState !== nextState) {
+      root.dataset.motionState = nextState;
+    }
     if (playing && userOverride) {
       root.dataset.motionOverride = "user";
     } else {
@@ -108,8 +111,10 @@ export const createMotionController = (
   if (observeVisibility && "IntersectionObserver" in window) {
     const io = new IntersectionObserver(
       (entries) => {
-        const visible = Boolean(entries[0]?.isIntersecting);
+        const visible = Boolean(entries[entries.length - 1]?.isIntersecting);
+        if (visible === inView) return;
         inView = visible;
+        syncDom();
         syncActive(visible ? "pause" : "hidden");
       },
       { threshold },
@@ -117,6 +122,7 @@ export const createMotionController = (
     io.observe(root);
   } else {
     inView = true;
+    syncDom();
     syncActive("pause");
   }
 
@@ -127,4 +133,28 @@ export const createMotionController = (
     pause,
     toggle,
   };
+};
+
+export const observeAmbientMotion = (
+  selector = "[data-ambient-motion]",
+): void => {
+  if (prefersReducedMotion() || !("IntersectionObserver" in window)) return;
+  const targets = document.querySelectorAll<HTMLElement>(selector);
+  if (!targets.length) return;
+  for (const el of targets) {
+    el.dataset.ambientMotion = "paused";
+  }
+  const io = new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        const el = entry.target as HTMLElement;
+        const next = entry.isIntersecting ? "running" : "paused";
+        if (el.dataset.ambientMotion !== next) {
+          el.dataset.ambientMotion = next;
+        }
+      }
+    },
+    { threshold: 0 },
+  );
+  for (const el of targets) io.observe(el);
 };

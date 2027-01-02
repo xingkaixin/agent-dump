@@ -142,6 +142,9 @@
     transform: scaleX(0);
   }
 }
+html:not(.js) .guide-filters {
+  display: none;
+}
 .bar {
   position: sticky;
   top: 68px;

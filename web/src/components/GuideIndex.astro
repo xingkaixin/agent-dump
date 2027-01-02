@@ -112,7 +112,7 @@ const most = Math.max(...categories.map((category) => category.count));
       </div>
     </section>
 
-    <div class="bar guide-filters" data-guide-filters hidden>
+    <div class="bar guide-filters" data-guide-filters>
       <div class="wrap bar-in">
         <div role="group" aria-label={t.filter} class="fbtns">
           <button type="button" class="fbtn" data-category="all" aria-pressed="true">
@@ -186,7 +186,6 @@ const most = Math.max(...categories.map((category) => category.count));
 <script>
   const filters = document.querySelector<HTMLElement>("[data-guide-filters]");
   if (filters) {
-    filters.hidden = false;
     const input = filters.querySelector<HTMLInputElement>("input")!;
     const buttons = [
       ...filters.querySelectorAll<HTMLButtonElement>("button[data-category]"),

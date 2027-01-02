@@ -6,6 +6,8 @@ interface BarRefs {
   bar: HTMLDivElement;
   thumb: HTMLDivElement;
   fadeTimer: number;
+  hasOverflow: boolean;
+  isScrolling: boolean;
 }
 
 interface AxisMetrics {
@@ -13,12 +15,59 @@ interface AxisMetrics {
   maxPos: number;
 }
 
+interface AxisSnapshot {
+  client: number;
+  scroll: number;
+  pos: number;
+  trackLen: number;
+  overflow: boolean;
+  maxScroll: number;
+}
+
+interface UpdateTask {
+  read: () => void;
+  write: () => boolean;
+  readCorner: () => void;
+  writeThumb: () => void;
+}
+
 const MIN_THUMB_PX = 32;
 const MAX_THUMB_RATIO = 0.4;
 const OVERLAY_FADE_MS = 800;
+const RESIZE_MODE_DEBOUNCE_MS = 180;
 
 let cachedMode: ScrollMode | null = null;
+let resizeModeTimer = 0;
 const activeRoots = new Set<HTMLElement>();
+
+const pendingTasks = new Set<UpdateTask>();
+let batchRafId = 0;
+
+const flushUpdates = () => {
+  batchRafId = 0;
+  const batch = Array.from(pendingTasks);
+  pendingTasks.clear();
+
+  for (const task of batch) task.read();
+
+  let needCornerRead = false;
+  for (const task of batch) {
+    if (task.write()) needCornerRead = true;
+  }
+
+  if (needCornerRead) {
+    for (const task of batch) task.readCorner();
+  }
+
+  for (const task of batch) task.writeThumb();
+};
+
+const enqueueUpdate = (task: UpdateTask) => {
+  pendingTasks.add(task);
+  if (!batchRafId) {
+    batchRafId = window.requestAnimationFrame(flushUpdates);
+  }
+};
 
 const detectSystemScrollbarMode = (): ScrollMode => {
   const probe = document.createElement("div");
@@ -35,8 +84,15 @@ const syncAllModes = () => {
   if (next === cachedMode) return;
   cachedMode = next;
   for (const root of activeRoots) {
-    root.dataset.sbMode = next;
+    if (root.dataset.sbMode !== next) {
+      root.dataset.sbMode = next;
+    }
   }
+};
+
+const scheduleSyncAllModes = () => {
+  window.clearTimeout(resizeModeTimer);
+  resizeModeTimer = window.setTimeout(syncAllModes, RESIZE_MODE_DEBOUNCE_MS);
 };
 
 const isTouchOnly = (): boolean =>
@@ -45,7 +101,7 @@ const isTouchOnly = (): boolean =>
 const prefersReducedMotion = (): boolean =>
   window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-const mountOne = (root: HTMLElement) => {
+const mountOne = (root: HTMLElement, touchOnly: boolean) => {
   if (root.dataset.saMounted === "1") return;
   const viewport = root.querySelector<HTMLElement>(".sa-viewport");
   if (!viewport) return;
@@ -54,12 +110,8 @@ const mountOne = (root: HTMLElement) => {
   const axes = (root.dataset.scrollAxes as ScrollAxes | undefined) ?? "both";
   const useX = axes === "x" || axes === "both";
   const useY = axes === "y" || axes === "both";
-  const touchOnly = isTouchOnly();
 
-  if (cachedMode === null) {
-    cachedMode = detectSystemScrollbarMode();
-  }
-  root.dataset.sbMode = cachedMode;
+  root.dataset.sbMode = cachedMode!;
   activeRoots.add(root);
 
   const makeBar = (axis: ScrollAxis): BarRefs => {
@@ -72,7 +124,7 @@ const mountOne = (root: HTMLElement) => {
     thumb.className = "sa-thumb";
     bar.append(track, thumb);
     root.append(bar);
-    return { bar, thumb, fadeTimer: 0 };
+    return { bar, thumb, fadeTimer: 0, hasOverflow: false, isScrolling: false };
   };
 
   const barY = !touchOnly && useY ? makeBar("y") : null;
@@ -82,92 +134,178 @@ const mountOne = (root: HTMLElement) => {
     y: { maxScroll: 0, maxPos: 0 },
   };
 
-  const syncAxis = (axis: ScrollAxis, ui: BarRefs | null) => {
-    const isY = axis === "y";
-    const client = isY ? viewport.clientHeight : viewport.clientWidth;
-    const scroll = isY ? viewport.scrollHeight : viewport.scrollWidth;
-    const pos = isY ? viewport.scrollTop : viewport.scrollLeft;
-    const overflow = client > 0 && scroll - client > 1.5;
+  const snapY: AxisSnapshot = { client: 0, scroll: 0, pos: 0, trackLen: 0, overflow: false, maxScroll: 0 };
+  const snapX: AxisSnapshot = { client: 0, scroll: 0, pos: 0, trackLen: 0, overflow: false, maxScroll: 0 };
 
-    root.dataset[isY ? "hasY" : "hasX"] = overflow ? "1" : "0";
-    ui?.bar.classList.toggle("has-overflow", overflow);
-
-    if (!overflow) {
-      metrics[axis].maxScroll = 0;
-      metrics[axis].maxPos = 0;
-      if (isY) {
-        root.dataset.canTop = "0";
-        root.dataset.canBottom = "0";
-      } else {
-        root.dataset.canLeft = "0";
-        root.dataset.canRight = "0";
-      }
-      return;
-    }
-
-    const maxScroll = Math.max(1, scroll - client);
-    if (isY) {
-      root.dataset.canTop = pos > 2 ? "1" : "0";
-      root.dataset.canBottom = pos < maxScroll - 2 ? "1" : "0";
-    } else {
-      root.dataset.canLeft = pos > 2 ? "1" : "0";
-      root.dataset.canRight = pos < maxScroll - 2 ? "1" : "0";
-    }
-
-    if (!ui) return;
-    const trackLen = isY ? ui.bar.clientHeight : ui.bar.clientWidth;
-    if (trackLen <= 0) return;
-
-    const rawThumb = (client / scroll) * trackLen;
-    const maxThumb = Math.max(MIN_THUMB_PX, Math.floor(trackLen * MAX_THUMB_RATIO));
-    const thumbLen = Math.max(MIN_THUMB_PX, Math.min(maxThumb, Math.round(rawThumb)));
-    const maxPos = Math.max(0, trackLen - thumbLen);
-    const ratio = Math.max(0, Math.min(1, pos / maxScroll));
-    const offset = Math.round(ratio * maxPos);
-
-    metrics[axis].maxScroll = maxScroll;
-    metrics[axis].maxPos = maxPos;
-
-    if (isY) {
-      ui.thumb.style.height = `${thumbLen}px`;
-      ui.thumb.style.transform = `translateY(${offset}px)`;
-    } else {
-      ui.thumb.style.width = `${thumbLen}px`;
-      ui.thumb.style.transform = `translateX(${offset}px)`;
-    }
-  };
-
-  let rafId = 0;
-  const update = () => {
-    rafId = 0;
-    if (useY) syncAxis("y", barY);
-    if (useX) syncAxis("x", barX);
-    // Re-sync once when both axes exist so corner clearance reflects updated hasX/hasY flags.
-    if (barY && barX) {
-      syncAxis("y", barY);
-      syncAxis("x", barX);
-    }
-  };
-
-  const scheduleUpdate = () => {
-    if (!rafId) rafId = window.requestAnimationFrame(update);
-  };
+  let prevHasY = "";
+  let prevHasX = "";
+  let prevCanTop = "";
+  let prevCanBottom = "";
+  let prevCanLeft = "";
+  let prevCanRight = "";
+  let prevThumbH = -1;
+  let prevThumbW = -1;
+  let prevOffsetY = -1;
+  let prevOffsetX = -1;
+  let cornerDirtyY = false;
+  let cornerDirtyX = false;
+  let needsWake = false;
 
   const wake = (ui: BarRefs | null) => {
-    if (!ui || !ui.bar.classList.contains("has-overflow")) return;
-    ui.bar.classList.add("is-scrolling");
+    if (!ui || !ui.hasOverflow) return;
+    if (!ui.isScrolling) {
+      ui.isScrolling = true;
+      ui.bar.classList.add("is-scrolling");
+    }
     window.clearTimeout(ui.fadeTimer);
     ui.fadeTimer = window.setTimeout(() => {
+      ui.isScrolling = false;
       ui.bar.classList.remove("is-scrolling");
     }, OVERLAY_FADE_MS);
   };
 
+  const readAxis = (isY: boolean, ui: BarRefs | null, out: AxisSnapshot) => {
+    const client = isY ? viewport.clientHeight : viewport.clientWidth;
+    const scroll = isY ? viewport.scrollHeight : viewport.scrollWidth;
+    const pos = isY ? viewport.scrollTop : viewport.scrollLeft;
+    const overflow = client > 0 && scroll - client > 1.5;
+    out.client = client;
+    out.scroll = scroll;
+    out.pos = pos;
+    out.overflow = overflow;
+    out.maxScroll = overflow ? Math.max(1, scroll - client) : 0;
+    out.trackLen = overflow && ui ? (isY ? ui.bar.clientHeight : ui.bar.clientWidth) : 0;
+  };
+
+  const writeThumbAxis = (isY: boolean, ui: BarRefs | null, snap: AxisSnapshot) => {
+    if (!ui || !snap.overflow || snap.trackLen <= 0) return;
+    const rawThumb = (snap.client / snap.scroll) * snap.trackLen;
+    const maxThumb = Math.max(MIN_THUMB_PX, Math.floor(snap.trackLen * MAX_THUMB_RATIO));
+    const thumbLen = Math.max(MIN_THUMB_PX, Math.min(maxThumb, Math.round(rawThumb)));
+    const maxPos = Math.max(0, snap.trackLen - thumbLen);
+    const ratio = Math.max(0, Math.min(1, snap.pos / snap.maxScroll));
+    const offset = Math.round(ratio * maxPos);
+
+    const axis: ScrollAxis = isY ? "y" : "x";
+    metrics[axis].maxScroll = snap.maxScroll;
+    metrics[axis].maxPos = maxPos;
+
+    if (isY) {
+      if (thumbLen !== prevThumbH) {
+        prevThumbH = thumbLen;
+        ui.thumb.style.height = `${thumbLen}px`;
+      }
+      if (offset !== prevOffsetY) {
+        prevOffsetY = offset;
+        ui.thumb.style.transform = `translateY(${offset}px)`;
+      }
+    } else {
+      if (thumbLen !== prevThumbW) {
+        prevThumbW = thumbLen;
+        ui.thumb.style.width = `${thumbLen}px`;
+      }
+      if (offset !== prevOffsetX) {
+        prevOffsetX = offset;
+        ui.thumb.style.transform = `translateX(${offset}px)`;
+      }
+    }
+  };
+
+  const task: UpdateTask = {
+    read: () => {
+      if (useY) readAxis(true, barY, snapY);
+      if (useX) readAxis(false, barX, snapX);
+    },
+    write: () => {
+      const prevHasYWas1 = prevHasY === "1";
+      const prevHasXWas1 = prevHasX === "1";
+
+      if (useY) {
+        const nextHasY = snapY.overflow ? "1" : "0";
+        if (nextHasY !== prevHasY) {
+          prevHasY = nextHasY;
+          root.dataset.hasY = nextHasY;
+          if (barY) {
+            barY.hasOverflow = snapY.overflow;
+            barY.bar.classList.toggle("has-overflow", snapY.overflow);
+          }
+        }
+        const nextCanTop = snapY.overflow && snapY.pos > 2 ? "1" : "0";
+        const nextCanBottom = snapY.overflow && snapY.pos < snapY.maxScroll - 2 ? "1" : "0";
+        if (nextCanTop !== prevCanTop) {
+          prevCanTop = nextCanTop;
+          root.dataset.canTop = nextCanTop;
+        }
+        if (nextCanBottom !== prevCanBottom) {
+          prevCanBottom = nextCanBottom;
+          root.dataset.canBottom = nextCanBottom;
+        }
+        if (!snapY.overflow) {
+          metrics.y.maxScroll = 0;
+          metrics.y.maxPos = 0;
+        }
+      }
+
+      if (useX) {
+        const nextHasX = snapX.overflow ? "1" : "0";
+        if (nextHasX !== prevHasX) {
+          prevHasX = nextHasX;
+          root.dataset.hasX = nextHasX;
+          if (barX) {
+            barX.hasOverflow = snapX.overflow;
+            barX.bar.classList.toggle("has-overflow", snapX.overflow);
+          }
+        }
+        const nextCanLeft = snapX.overflow && snapX.pos > 2 ? "1" : "0";
+        const nextCanRight = snapX.overflow && snapX.pos < snapX.maxScroll - 2 ? "1" : "0";
+        if (nextCanLeft !== prevCanLeft) {
+          prevCanLeft = nextCanLeft;
+          root.dataset.canLeft = nextCanLeft;
+        }
+        if (nextCanRight !== prevCanRight) {
+          prevCanRight = nextCanRight;
+          root.dataset.canRight = nextCanRight;
+        }
+        if (!snapX.overflow) {
+          metrics.x.maxScroll = 0;
+          metrics.x.maxPos = 0;
+        }
+      }
+
+      if (needsWake) {
+        needsWake = false;
+        wake(barY);
+        wake(barX);
+      }
+
+      // Corner clearance rules shrink the perpendicular bar only when the other axis toggles overflow.
+      cornerDirtyY = Boolean(barY && barX && snapY.overflow && prevHasXWas1 !== (prevHasX === "1"));
+      cornerDirtyX = Boolean(barY && barX && snapX.overflow && prevHasYWas1 !== (prevHasY === "1"));
+      return cornerDirtyY || cornerDirtyX;
+    },
+    readCorner: () => {
+      if (cornerDirtyY && barY) {
+        snapY.trackLen = barY.bar.clientHeight;
+        cornerDirtyY = false;
+      }
+      if (cornerDirtyX && barX) {
+        snapX.trackLen = barX.bar.clientWidth;
+        cornerDirtyX = false;
+      }
+    },
+    writeThumb: () => {
+      if (useY) writeThumbAxis(true, barY, snapY);
+      if (useX) writeThumbAxis(false, barX, snapX);
+    },
+  };
+
+  const scheduleUpdate = () => enqueueUpdate(task);
+
   viewport.addEventListener(
     "scroll",
     () => {
-      update();
-      wake(barY);
-      wake(barX);
+      needsWake = true;
+      scheduleUpdate();
     },
     { passive: true },
   );
@@ -255,13 +393,17 @@ let globalListenersBound = false;
 export const initScrollAreas = () => {
   const roots = document.querySelectorAll<HTMLElement>("[data-scroll-area]");
   if (!roots.length) return;
+  if (cachedMode === null) {
+    cachedMode = detectSystemScrollbarMode();
+  }
+  const touchOnly = isTouchOnly();
   for (const root of roots) {
-    mountOne(root);
+    mountOne(root, touchOnly);
   }
   if (!globalListenersBound) {
     globalListenersBound = true;
     // Re-probe scrollbar mode on focus/resize so macOS users plugging in a mouse stay in sync.
     window.addEventListener("focus", syncAllModes, { passive: true });
-    window.addEventListener("resize", syncAllModes, { passive: true });
+    window.addEventListener("resize", scheduleSyncAllModes, { passive: true });
   }
 };
