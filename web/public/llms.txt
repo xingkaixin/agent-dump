@@ -1,6 +1,6 @@
 # Agent Dump
 
-> Agent Dump is a local command-line tool and read-only stdio MCP server (`agent-dump mcp`) for finding, reading, auditing, exporting, and reusing AI coding conversations. Sources remain read-only. Supported tools include Codex, Claude Code, Qoder, Qoder CN, ZCode, Kimi, Kimi-Code, OpenCode, Cursor, Droid, Grok, Pi, Pi Roam, oh-my-pi, Gemini CLI, DSH, DeepChat, Cherry Studio, MiniMax Code, and Antigravity CLI. Formats vary by provider.
+> Agent Dump is a local command-line tool and read-only stdio MCP server (`agent-dump mcp`) for finding, reading, auditing, exporting, and reusing AI coding conversations. Sources remain read-only. Supported tools include Codex, Claude Code, Qoder, Qoder CN, ZCode, Kimi, Kimi-Code, OpenCode, Cursor, Droid, Grok, Pi, Pi Roam, oh-my-pi, Gemini CLI, DSH, Dim, DeepChat, Cherry Studio, MiniMax Code, and Antigravity CLI. Formats vary by provider.
 
 ## Key capabilities
 
@@ -43,7 +43,7 @@
 - [Gemini CLI セッションを Markdown・HTML・JSON に出力](https://agent-dump.xingkaixin.me/ja/guides/export-gemini-cli-sessions/): ローカル ~/.gemini/tmp から Gemini CLI の対話とサブエージェント履歴を出力する手順。
 - [OpenCode セッションを Markdown・HTML・JSON にエクスポート（1.x / 2.x 対応）](https://agent-dump.xingkaixin.me/ja/guides/export-opencode-sessions/): OpenCode 1.x / 2.x の opencode.db を読み取り専用で開き、Markdown・オフライン HTML・JSON に出力する手順。
 - [Claude Code・Codex 履歴の全文検索とビューアー](https://agent-dump.xingkaixin.me/ja/guides/search-ai-coding-history/): SQLite FTS5 横断検索、ファイル・エラー絞り込み、ターミナル閲覧とオフライン HTML ビューアー。
-- [Claude Code・Codex・Cursor のトークンとコストを集計](https://agent-dump.xingkaixin.me/ja/guides/ai-coding-token-cost-stats/): 20 ツールのトークン数・キャッシュ読み取り・記録済み USD コストをローカル集計。
+- [Claude Code・Codex・Cursor のトークンとコストを集計](https://agent-dump.xingkaixin.me/ja/guides/ai-coding-token-cost-stats/): 21 ツールのトークン数・キャッシュ読み取り・記録済み USD コストをローカル集計。
 - [AI Agent に過去の会話コンテキストを引き継ぐ（MCP 対応）](https://agent-dump.xingkaixin.me/ja/guides/handoff-context-to-ai-agent/): ローカル読み取り専用 MCP サーバー（`agent-dump mcp`）、読み取りプロンプト、カーソル付き JSON ページング。
 
 ## Behavior boundaries
