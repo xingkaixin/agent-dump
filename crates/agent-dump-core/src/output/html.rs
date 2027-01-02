@@ -1,3 +1,4 @@
+use crate::output::dim_tools::{self, DiffLineKind, DimToolBody, MediaItem};
 use crate::output::render;
 use crate::session::timestamp::Timestamp;
 use crate::session::{
@@ -161,6 +162,8 @@ fn write_document(
         excerpt,
     )?;
 
+    let base_dir = session.working_directory();
+    let base_dir_opt = (!base_dir.is_empty()).then_some(base_dir.as_str());
     out.write_all(b"<section class=\"transcript\" aria-label=\"Messages\">\n")?;
     if slice_range.is_empty() {
         out.write_all(
@@ -168,7 +171,14 @@ fn write_document(
         )?;
     } else {
         for idx in slice_range {
-            write_message(out, idx + 1, &data.messages[idx], &tz)?;
+            write_message(
+                out,
+                provider_name,
+                base_dir_opt,
+                idx + 1,
+                &data.messages[idx],
+                &tz,
+            )?;
         }
     }
     out.write_all(b"</section>\n")?;
@@ -298,6 +308,8 @@ fn write_stat(
 
 fn write_message(
     out: &mut impl Write,
+    provider_name: &str,
+    base_dir: Option<&str>,
     turn_num: usize,
     message: &Message,
     tz: &jiff::tz::TimeZone,
@@ -333,7 +345,7 @@ fn write_message(
         out.write_all(b"<p class=\"muted\">(empty message)</p>\n")?;
     } else {
         for part in &message.parts {
-            write_part(out, part)?;
+            write_part(out, provider_name, base_dir, part)?;
         }
     }
     out.write_all(b"</div>\n</article>\n")
@@ -343,7 +355,12 @@ fn has_visible_chars(text: &str) -> bool {
     text.chars().any(|c| !c.is_whitespace())
 }
 
-fn write_part(out: &mut impl Write, part: &Part) -> io::Result<()> {
+fn write_part(
+    out: &mut impl Write,
+    provider_name: &str,
+    base_dir: Option<&str>,
+    part: &Part,
+) -> io::Result<()> {
     match part {
         Part::Text(text) => {
             if has_visible_chars(&text.text) {
@@ -371,7 +388,13 @@ fn write_part(out: &mut impl Write, part: &Part) -> io::Result<()> {
             Ok(())
         }
         Part::Plan(plan) => write_plan_part(out, plan),
-        Part::Tool(tool) => write_tool_part(out, tool),
+        Part::Tool(tool) => {
+            if provider_name == "dim" {
+                write_dim_tool_part(out, tool, base_dir)
+            } else {
+                write_tool_part(out, tool)
+            }
+        }
         Part::Image(image) => write_image_part(out, image),
         Part::StepStart(step) => write_step_part(out, "Step start", step),
         Part::StepFinish(step) => write_step_part(out, "Step finish", step),
@@ -420,6 +443,376 @@ impl serde::Serialize for FilteredState<'_> {
         }
         map.end()
     }
+}
+
+fn write_dim_media_items(
+    out: &mut impl Write,
+    images: &[MediaItem],
+) -> io::Result<()> {
+    for item in images {
+        let image = ImagePart {
+            mime_type: item.mime_type.clone(),
+            data: item.data.as_ref().map_or(serde_json::Value::Null, |d| {
+                serde_json::Value::String(d.clone())
+            }),
+            time_created: 0,
+        };
+        write_image_part(out, &image)?;
+    }
+    Ok(())
+}
+
+fn write_code_block(
+    out: &mut impl Write,
+    language: Option<&str>,
+    code: &str,
+) -> io::Result<()> {
+    out.write_all(b"<div class=\"code-wrap\">")?;
+    if let Some(lang) = language
+        && !lang.is_empty()
+    {
+        out.write_all(b"<div class=\"code-lang\">")?;
+        write_escaped(out, lang)?;
+        out.write_all(b"</div>")?;
+    }
+    out.write_all(b"<pre class=\"code-block\"><code>")?;
+    write_safe_escaped(out, code)?;
+    out.write_all(b"</code></pre></div>\n")
+}
+
+fn write_dim_output_block(
+    out: &mut impl Write,
+    output: Option<&str>,
+    is_error: bool,
+) -> io::Result<()> {
+    let Some(text) = output.filter(|t| !t.is_empty()) else {
+        return Ok(());
+    };
+    out.write_all(if is_error {
+        b"<div class=\"kv-label\">Error</div>\n"
+    } else {
+        b"<div class=\"kv-label\">Output</div>\n"
+    })?;
+    write_code_block(out, None, text)
+}
+
+fn write_dim_diff_blocks(
+    out: &mut impl Write,
+    blocks: &[dim_tools::DiffBlock],
+) -> io::Result<()> {
+    for block in blocks {
+        out.write_all(b"<div class=\"diff-block\">\n")?;
+        if !block.label.is_empty() {
+            out.write_all(b"<div class=\"diff-header\">")?;
+            write_escaped(out, &render::safe_line(&block.label))?;
+            out.write_all(b"</div>\n")?;
+        }
+        out.write_all(b"<pre class=\"diff-pre\">")?;
+        for line in &block.lines {
+            let (cls, prefix) = match line.kind {
+                DiffLineKind::Add => ("diff-line diff-add", "+"),
+                DiffLineKind::Remove => ("diff-line diff-del", "-"),
+                DiffLineKind::Context => ("diff-line diff-ctx", " "),
+            };
+            write!(out, "<span class=\"{cls}\">{prefix}")?;
+            write_safe_escaped(out, &line.text)?;
+            out.write_all(b"</span>\n")?;
+        }
+        out.write_all(b"</pre>\n</div>\n")?;
+    }
+    Ok(())
+}
+
+fn write_dim_question_list(
+    out: &mut impl Write,
+    questions: &[dim_tools::QuestionItem],
+) -> io::Result<()> {
+    out.write_all(b"<div class=\"ask-list\">\n")?;
+    for q in questions {
+        out.write_all(b"<div class=\"ask-card\">\n")?;
+        if let Some(header) = &q.header {
+            out.write_all(b"<div class=\"ask-header\">")?;
+            write_escaped(out, &render::safe_line(header))?;
+            out.write_all(b"</div>\n")?;
+        }
+        out.write_all(b"<div class=\"ask-question\">")?;
+        write_escaped(out, &render::safe_line(&q.question))?;
+        out.write_all(b"</div>\n")?;
+        if !q.options.is_empty() {
+            out.write_all(b"<ul class=\"ask-options\">\n")?;
+            for opt in &q.options {
+                let chosen = q.answers.iter().any(|a| a == &opt.label);
+                out.write_all(if chosen {
+                    b"<li class=\"ask-opt ask-opt-chosen\">"
+                } else {
+                    b"<li class=\"ask-opt\">"
+                })?;
+                out.write_all(b"<span class=\"ask-opt-label\">")?;
+                write_escaped(out, &render::safe_line(&opt.label))?;
+                out.write_all(b"</span>")?;
+                if opt.recommended {
+                    out.write_all(
+                        b" <span class=\"tool-badge\">Recommended</span>",
+                    )?;
+                }
+                if let Some(desc) = &opt.description {
+                    out.write_all(b"<div class=\"ask-opt-desc\">")?;
+                    write_escaped(out, &render::safe_line(desc))?;
+                    out.write_all(b"</div>")?;
+                }
+                out.write_all(b"</li>\n")?;
+            }
+            out.write_all(b"</ul>\n")?;
+        }
+        if !q.answers.is_empty() {
+            out.write_all(
+                b"<div class=\"ask-answer\"><strong>Answer:</strong> ",
+            )?;
+            write_escaped(out, &render::safe_line(&q.answers.join(", ")))?;
+            out.write_all(b"</div>\n")?;
+        } else if let Some(label) = q.unanswered_label {
+            out.write_all(b"<div class=\"ask-answer muted\">")?;
+            write_escaped(out, label)?;
+            out.write_all(b"</div>\n")?;
+        }
+        out.write_all(b"</div>\n")?;
+    }
+    out.write_all(b"</div>\n")
+}
+
+fn write_dim_task_list(
+    out: &mut impl Write,
+    items: &[dim_tools::TaskItem],
+) -> io::Result<()> {
+    out.write_all(b"<ul class=\"todo-list\">\n")?;
+    for item in items {
+        write!(
+            out,
+            "<li class=\"todo-item todo-{}\"><span class=\"todo-icon\">{}</span>",
+            item.status.as_str(),
+            item.status.icon()
+        )?;
+        out.write_all(b"<span class=\"todo-label\">")?;
+        write_escaped(out, &render::safe_line(&item.label))?;
+        out.write_all(b"</span>")?;
+        if let Some(detail) = &item.detail {
+            out.write_all(b"<span class=\"tool-badge\">")?;
+            write_escaped(out, &render::safe_line(detail))?;
+            out.write_all(b"</span>")?;
+        }
+        out.write_all(b"</li>\n")?;
+    }
+    out.write_all(b"</ul>\n")
+}
+
+fn write_dim_tool_body(
+    out: &mut impl Write,
+    tool: &ToolPart,
+    body: &DimToolBody,
+) -> io::Result<()> {
+    match body {
+        DimToolBody::Exec {
+            command,
+            output,
+            is_error,
+        } => {
+            if !command.is_empty() {
+                out.write_all(b"<div class=\"kv-label\">Command</div>\n")?;
+                write_code_block(out, Some("bash"), &format!("$ {command}"))?;
+            }
+            write_dim_output_block(out, output.as_deref(), *is_error)
+        }
+        DimToolBody::FileRead {
+            language,
+            content,
+            images,
+            is_error,
+        } => {
+            if !images.is_empty() {
+                write_dim_media_items(out, images)?;
+            }
+            if let Some(text) = content.as_deref().filter(|t| !t.is_empty()) {
+                if *is_error {
+                    out.write_all(b"<div class=\"kv-label\">Error</div>\n")?;
+                }
+                write_code_block(
+                    out,
+                    if *is_error { None } else { *language },
+                    text,
+                )?;
+            }
+            Ok(())
+        }
+        DimToolBody::Diff {
+            blocks,
+            fallback,
+            is_error,
+        } => {
+            if blocks.is_empty() {
+                write_dim_output_block(out, fallback.as_deref(), *is_error)
+            } else {
+                write_dim_diff_blocks(out, blocks)
+            }
+        }
+        DimToolBody::FileWrite {
+            language,
+            content,
+            output,
+            is_error,
+        } => {
+            if let Some(text) = content.as_deref().filter(|t| !t.is_empty()) {
+                out.write_all(b"<div class=\"kv-label\">Content</div>\n")?;
+                write_code_block(out, *language, text)?;
+            }
+            write_dim_output_block(out, output.as_deref(), *is_error)
+        }
+        DimToolBody::CodeExecution {
+            language,
+            code,
+            output,
+            is_error,
+        } => {
+            if !code.is_empty() {
+                out.write_all(b"<div class=\"kv-label\">Code</div>\n")?;
+                write_code_block(out, Some(language), code)?;
+            }
+            write_dim_output_block(out, output.as_deref(), *is_error)
+        }
+        DimToolBody::QuestionList { questions } => {
+            write_dim_question_list(out, questions)
+        }
+        DimToolBody::TaskList { items } => write_dim_task_list(out, items),
+        DimToolBody::Media {
+            prompt,
+            images,
+            fallback,
+            is_error,
+        } => {
+            if let Some(prompt) = prompt.as_deref().filter(|p| !p.is_empty()) {
+                out.write_all(b"<div class=\"kv-label\">Prompt</div>\n")?;
+                write_code_block(out, None, prompt)?;
+            }
+            if !images.is_empty() {
+                write_dim_media_items(out, images)?;
+            }
+            write_dim_output_block(out, fallback.as_deref(), *is_error)
+        }
+        DimToolBody::Standard => {
+            if has_visible_chars(&tool.call_id) {
+                out.write_all(
+                    b"<div class=\"tool-meta-line\">Call ID: <code>",
+                )?;
+                write_escaped(out, &render::safe_line(&tool.call_id))?;
+                out.write_all(b"</code></div>\n")?;
+            }
+            write_tool_state_sections(out, &tool.state)
+        }
+    }
+}
+
+fn write_dim_tool_part(
+    out: &mut impl Write,
+    tool: &ToolPart,
+    base_dir: Option<&str>,
+) -> io::Result<()> {
+    let view = dim_tools::build_view(tool, base_dir);
+    let status = tool
+        .state
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    out.write_all(if view.is_error {
+        b"<details class=\"collapsible part-tool tool-error\">\n"
+    } else {
+        b"<details class=\"collapsible part-tool\">\n"
+    })?;
+    out.write_all(b"<summary><span class=\"summary-tag\">Tool</span>")?;
+    out.write_all(b"<code class=\"tool-name\">")?;
+    write_escaped(out, &render::safe_line(&view.title))?;
+    out.write_all(b"</code>")?;
+    if let Some(secondary) = &view.secondary
+        && has_visible_chars(secondary)
+    {
+        out.write_all(b"<span class=\"summary-title\">")?;
+        write_escaped(out, &render::safe_line(secondary))?;
+        out.write_all(b"</span>")?;
+    }
+    for badge in &view.summary_badges {
+        if has_visible_chars(badge) {
+            out.write_all(b"<span class=\"tool-badge\">")?;
+            write_escaped(out, &render::safe_line(badge))?;
+            out.write_all(b"</span>")?;
+        }
+    }
+    if view.is_error {
+        out.write_all(
+            b"<span class=\"status-pill status-error\">error</span>",
+        )?;
+    } else if !status.is_empty() {
+        out.write_all(b"<span class=\"status-pill\">")?;
+        write_escaped(out, &render::safe_line(status))?;
+        out.write_all(b"</span>")?;
+    }
+    out.write_all(b"</summary>\n<div class=\"details-body\">\n")?;
+
+    if !view.details.is_empty() {
+        out.write_all(b"<div class=\"tool-chips\">\n")?;
+        for (label, value) in &view.details {
+            out.write_all(
+                b"<span class=\"tool-chip\"><span class=\"chip-k\">",
+            )?;
+            write_escaped(out, label)?;
+            out.write_all(b"</span> <span class=\"chip-v\">")?;
+            write_escaped(out, &render::safe_line(value))?;
+            out.write_all(b"</span></span>\n")?;
+        }
+        out.write_all(b"</div>\n")?;
+    }
+
+    write_dim_tool_body(out, tool, &view.body)?;
+    out.write_all(b"</div>\n</details>\n")
+}
+
+fn write_tool_state_sections(
+    out: &mut impl Write,
+    state: &serde_json::Map<String, serde_json::Value>,
+) -> io::Result<()> {
+    let mut handled_keys: Vec<&'static str> = Vec::with_capacity(6);
+    for (label, key) in [
+        ("Input", "input"),
+        ("Arguments", "arguments"),
+        ("Prompt", "prompt"),
+        ("Output", "output"),
+        ("Result", "result"),
+        ("Error", "error"),
+    ] {
+        if let Some(val) = state.get(key)
+            && !val.is_null()
+        {
+            handled_keys.push(key);
+            out.write_all(b"<div class=\"kv-label\">")?;
+            out.write_all(label.as_bytes())?;
+            out.write_all(b"</div>\n")?;
+            write_json_value(out, val)?;
+        }
+    }
+
+    let has_remaining = state.iter().any(|(k, v)| {
+        !handled_keys.contains(&k.as_str())
+            && k.as_str() != "status"
+            && !v.is_null()
+    });
+    if has_remaining {
+        out.write_all(b"<div class=\"kv-label\">State</div>\n")?;
+        write_json_serializable(
+            out,
+            &FilteredState {
+                state,
+                handled: &handled_keys,
+            },
+        )?;
+    }
+    Ok(())
 }
 
 fn write_tool_part(out: &mut impl Write, tool: &ToolPart) -> io::Result<()> {
@@ -479,41 +872,7 @@ fn write_tool_part(out: &mut impl Write, tool: &ToolPart) -> io::Result<()> {
         out.write_all(b"</code></div>\n")?;
     }
 
-    let mut handled_keys: Vec<&'static str> = Vec::with_capacity(6);
-    for (label, key) in [
-        ("Input", "input"),
-        ("Arguments", "arguments"),
-        ("Prompt", "prompt"),
-        ("Output", "output"),
-        ("Result", "result"),
-        ("Error", "error"),
-    ] {
-        if let Some(val) = tool.state.get(key)
-            && !val.is_null()
-        {
-            handled_keys.push(key);
-            out.write_all(b"<div class=\"kv-label\">")?;
-            out.write_all(label.as_bytes())?;
-            out.write_all(b"</div>\n")?;
-            write_json_value(out, val)?;
-        }
-    }
-
-    let has_remaining = tool.state.iter().any(|(k, v)| {
-        !handled_keys.contains(&k.as_str())
-            && k.as_str() != "status"
-            && !v.is_null()
-    });
-    if has_remaining {
-        out.write_all(b"<div class=\"kv-label\">State</div>\n")?;
-        write_json_serializable(
-            out,
-            &FilteredState {
-                state: &tool.state,
-                handled: &handled_keys,
-            },
-        )?;
-    }
+    write_tool_state_sections(out, &tool.state)?;
 
     out.write_all(b"</div>\n</details>\n")
 }
@@ -1284,6 +1643,10 @@ const STYLESHEET: &str = r#":root {
   --error-bg: #fff1f0;
   --error-border: #f5b5b0;
   --error-text: #b42318;
+  --diff-add-bg: #dafbe1;
+  --diff-add-text: #116329;
+  --diff-del-bg: #ffebe9;
+  --diff-del-text: #82071e;
   --radius: 10px;
   --shadow: 0 1px 2px rgba(16, 24, 40, 0.05);
 }
@@ -1306,6 +1669,10 @@ const STYLESHEET: &str = r#":root {
     --error-bg: #2a1417;
     --error-border: #6e2a30;
     --error-text: #ff7b72;
+    --diff-add-bg: #12261e;
+    --diff-add-text: #7ee787;
+    --diff-del-bg: #2d1418;
+    --diff-del-text: #ffa198;
     --shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
   }
 }
@@ -1327,6 +1694,10 @@ const STYLESHEET: &str = r#":root {
   --error-bg: #2a1417;
   --error-border: #6e2a30;
   --error-text: #ff7b72;
+  --diff-add-bg: #12261e;
+  --diff-add-text: #7ee787;
+  --diff-del-bg: #2d1418;
+  --diff-del-text: #ffa198;
   --shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
 }
 
@@ -1769,6 +2140,179 @@ pre {
   color: var(--muted);
 }
 
+.tool-badge {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.tool-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.tool-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  font-size: 12px;
+}
+
+.chip-k {
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.chip-v {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.diff-block {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--code-bg);
+}
+
+.diff-header {
+  padding: 4px 10px;
+  font-size: 11.5px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  color: var(--muted);
+  background: var(--surface-alt);
+  border-bottom: 1px solid var(--border);
+}
+
+.diff-pre {
+  margin: 0;
+  padding: 6px 0;
+  overflow-x: auto;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.diff-line {
+  display: block;
+  padding: 0 12px;
+  white-space: pre;
+}
+
+.diff-add {
+  background: var(--diff-add-bg);
+  color: var(--diff-add-text);
+}
+
+.diff-del {
+  background: var(--diff-del-bg);
+  color: var(--diff-del-text);
+}
+
+.diff-ctx {
+  color: var(--text);
+}
+
+.ask-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ask-card {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ask-header {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+
+.ask-question {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.ask-options {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ask-opt {
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+}
+
+.ask-opt-chosen {
+  border-color: var(--accent);
+  background: var(--user-bg);
+}
+
+.ask-opt-desc {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.ask-answer {
+  font-size: 12.5px;
+}
+
+.todo-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.todo-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.todo-icon {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  color: var(--muted);
+}
+
+.todo-completed .todo-icon {
+  color: var(--diff-add-text);
+}
+
+.todo-error .todo-icon {
+  color: var(--error-text);
+}
+
+.todo-in_progress .todo-icon {
+  color: var(--accent);
+}
+
 .image-figure {
   margin: 0;
 }
@@ -2136,5 +2680,87 @@ mod tests {
             writer.finish().unwrap();
         }
         assert_eq!(byte_by_byte, one_shot);
+    }
+
+    #[test]
+    fn renders_dim_tools_with_diff_questions_todos_and_xss_safety() {
+        let session = sample_session("Dim Tool Visualization");
+        let msg = Message::new(
+            "m1".into(),
+            "assistant",
+            1_768_478_400_000,
+            vec![
+                Part::tool(
+                    "exec",
+                    "c-exec",
+                    serde_json::json!({
+                        "status": "completed",
+                        "input": { "command": "git status", "title": "Git status" },
+                        "output": "clean",
+                        "metadata": { "exitCode": 0, "wallTimeMs": 42 }
+                    }),
+                    0,
+                ),
+                Part::tool(
+                    "edit",
+                    "c-edit",
+                    serde_json::json!({
+                        "status": "completed",
+                        "input": { "path": "/work/demo/src/main.rs" },
+                        "metadata": {
+                            "fileChange": {
+                                "hunks": "@@ -1,1 +1,1 @@\n-<script>old</script>\n+new_ok"
+                            }
+                        }
+                    }),
+                    0,
+                ),
+                Part::tool(
+                    "ask_user",
+                    "c-ask",
+                    serde_json::json!({
+                        "status": "completed",
+                        "input": {
+                            "questions": [{
+                                "id": "q1",
+                                "header": "Deploy",
+                                "question": "Proceed?",
+                                "options": [{ "label": "Yes (Recommended)" }, { "label": "No" }]
+                            }]
+                        },
+                        "metadata": { "answers": { "q1": "Yes" } }
+                    }),
+                    0,
+                ),
+                Part::tool(
+                    "todo_write",
+                    "c-todo",
+                    serde_json::json!({
+                        "status": "completed",
+                        "input": {
+                            "todos": [
+                                { "content": "Build provider", "status": "completed" },
+                                { "content": "Run checks", "status": "in_progress" }
+                            ]
+                        }
+                    }),
+                    0,
+                ),
+            ],
+        );
+        let data = sample_data(&session, vec![msg]);
+        let html = render_session("dim://sess-1", "dim", &session, &data);
+        assert!(html.contains("exit 0"));
+        assert!(html.contains("42 ms"));
+        assert!(html.contains("diff-add"));
+        assert!(html.contains("diff-del"));
+        assert!(html.contains("&lt;script&gt;old&lt;/script&gt;"));
+        assert!(!html.contains("<script>old</script>"));
+        assert!(html.contains("ask-card"));
+        assert!(html.contains("ask-opt-chosen"));
+        assert!(html.contains("todo-list"));
+        assert!(html.contains("1 completed · 1 in_progress"));
+        assert!(!html.contains("http://"));
+        assert!(!html.contains("https://"));
     }
 }

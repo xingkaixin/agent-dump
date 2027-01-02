@@ -2435,8 +2435,44 @@ fn part_trimmed_str(
         .map_or("", str::trim)
 }
 
+fn format_tool_body(
+    provider: &str,
+    data: &SessionData,
+    tool: &ToolPart,
+) -> String {
+    if provider == "dim" {
+        let base_dir = data.directory.as_str().filter(|s| !s.trim().is_empty());
+        let view =
+            agent_dump_core::output::dim_tools::build_view(tool, base_dir);
+        if let Some(rendered) = view.render_terminal_body() {
+            return rendered;
+        }
+    }
+    serde_json::to_string_pretty(&tool.state).unwrap_or_default()
+}
+
+fn format_tool_heading_text(
+    provider: &str,
+    base_dir: Option<&str>,
+    tool: &ToolPart,
+) -> String {
+    if provider == "dim" {
+        let view =
+            agent_dump_core::output::dim_tools::build_view(tool, base_dir);
+        return view.terminal_header();
+    }
+    let name = render::safe_line(&tool.tool);
+    let target = tool_target(tool);
+    if target.is_empty() {
+        name
+    } else {
+        format!("{name} {target}")
+    }
+}
+
 fn make_detailed_tool_segments(
     provider: &str,
+    base_dir: Option<&str>,
     msg_index: usize,
     message: &Message,
     width: usize,
@@ -2445,13 +2481,8 @@ fn make_detailed_tool_segments(
     for (part_index, part) in message.parts.iter().enumerate() {
         if let Part::Tool(tool) = part {
             let status = tool_status(provider, tool);
-            let name = render::safe_line(&tool.tool);
-            let target = tool_target(tool);
-            let header = if target.is_empty() {
-                format!("▾ {} {name}", status.icon())
-            } else {
-                format!("▾ {} {name} {target}", status.icon())
-            };
+            let label = format_tool_heading_text(provider, base_dir, tool);
+            let header = format!("▾ {} {label}", status.icon());
             let header = if width > 0 {
                 fit(&header, width)
             } else {
@@ -2534,6 +2565,7 @@ impl LazyChunk {
     }
 
     fn ensure_tool_json_in(
+        provider: &str,
         data: &SessionData,
         lru: &mut Vec<ToolJsonKey>,
         bytes_used: &mut usize,
@@ -2560,9 +2592,7 @@ impl LazyChunk {
             return;
         }
         let rendered = match &data.messages[*msg_index].parts[*part_index] {
-            Part::Tool(tool) => {
-                serde_json::to_string_pretty(&tool.state).unwrap_or_default()
-            }
+            Part::Tool(tool) => format_tool_body(provider, data, tool),
             _ => String::new(),
         };
         *bytes_used += rendered.len();
@@ -2635,8 +2665,10 @@ impl LazyChunk {
                 kind,
                 label,
             )])];
+            let base_dir =
+                data.directory.as_str().filter(|s| !s.trim().is_empty());
             inner.extend(make_detailed_tool_segments(
-                provider, *msg_index, message, width,
+                provider, base_dir, *msg_index, message, width,
             ));
             *built = Some(inner);
         }
@@ -2687,6 +2719,7 @@ impl LazyChunk {
                     }
                     let key = (si, None);
                     Self::ensure_tool_json_in(
+                        provider,
                         data,
                         &mut self.tool_json_lru,
                         &mut self.tool_json_bytes,
@@ -2769,6 +2802,7 @@ impl LazyChunk {
                                     } else {
                                         touched_tool_json = true;
                                         Self::ensure_tool_json_in(
+                                            provider,
                                             data,
                                             &mut self.tool_json_lru,
                                             &mut self.tool_json_bytes,
@@ -2872,6 +2906,7 @@ impl LazyChunk {
                     }
                     let key = (si, None);
                     Self::ensure_tool_json_in(
+                        provider,
                         data,
                         &mut self.tool_json_lru,
                         &mut self.tool_json_bytes,
@@ -2955,6 +2990,7 @@ impl LazyChunk {
                                     } else {
                                         touched_tool_json = true;
                                         Self::ensure_tool_json_in(
+                                            provider,
                                             data,
                                             &mut self.tool_json_lru,
                                             &mut self.tool_json_bytes,
@@ -3033,6 +3069,7 @@ impl LazyChunk {
                     }
                     let key = (si, None);
                     Self::ensure_tool_json_in(
+                        provider,
                         data,
                         &mut self.tool_json_lru,
                         &mut self.tool_json_bytes,
@@ -3093,6 +3130,7 @@ impl LazyChunk {
                                     } else {
                                         touched_tool_json = true;
                                         Self::ensure_tool_json_in(
+                                            provider,
                                             data,
                                             &mut self.tool_json_lru,
                                             &mut self.tool_json_bytes,
@@ -3187,6 +3225,7 @@ impl LazyChunk {
                 LazySegment::ToolJson { .. } => {
                     let key = (si, None);
                     Self::ensure_tool_json_in(
+                        provider,
                         data,
                         &mut self.tool_json_lru,
                         &mut self.tool_json_bytes,
@@ -3258,6 +3297,7 @@ impl LazyChunk {
                                 LazySegment::ToolJson { .. } => {
                                     touched_tool_json = true;
                                     Self::ensure_tool_json_in(
+                                        provider,
                                         data,
                                         &mut self.tool_json_lru,
                                         &mut self.tool_json_bytes,
@@ -3387,9 +3427,11 @@ fn build_chunk_rows(
             });
         }
     }
+    let base_dir = data.directory.as_str().filter(|s| !s.trim().is_empty());
     if chunk.detailed {
         segments.extend(make_detailed_tool_segments(
             provider,
+            base_dir,
             chunk.first,
             message,
             width,
@@ -3397,6 +3439,7 @@ fn build_chunk_rows(
     } else {
         let collapsed = collapsed_tool_rows(
             provider,
+            base_dir,
             "",
             &data.messages[chunk.first..=chunk.last],
             width,
@@ -3421,12 +3464,14 @@ fn chunk_rows(
     width: usize,
     zh: bool,
 ) -> Vec<Row> {
+    let base_dir = data.directory.as_str().filter(|s| !s.trim().is_empty());
     let gutter = format!("#{}", chunk.first + 1);
     let messages = &data.messages[chunk.first..=chunk.last];
     let mut rows = Vec::new();
     if chunk.folded && !chunk.detailed {
-        let tool_rows =
-            collapsed_tool_rows(provider, &gutter, messages, width, zh);
+        let tool_rows = collapsed_tool_rows(
+            provider, base_dir, &gutter, messages, width, zh,
+        );
         if tool_rows.is_empty() {
             rows.push(Row::new(
                 gutter,
@@ -3444,7 +3489,7 @@ fn chunk_rows(
                 kind,
                 label,
             ));
-            append_detailed_tools(provider, &mut rows, message, width);
+            append_detailed_tools(provider, data, &mut rows, message, width);
         }
     } else {
         let message = &messages[0];
@@ -3459,9 +3504,11 @@ fn chunk_rows(
             );
         }
         if chunk.detailed {
-            append_detailed_tools(provider, &mut rows, message, width);
+            append_detailed_tools(provider, data, &mut rows, message, width);
         } else {
-            rows.extend(collapsed_tool_rows(provider, "", messages, width, zh));
+            rows.extend(collapsed_tool_rows(
+                provider, base_dir, "", messages, width, zh,
+            ));
         }
     }
     rows.push(Row::new(String::new(), Kind::Blank, String::new()));
@@ -3935,23 +3982,20 @@ fn tool_target(tool: &ToolPart) -> String {
 
 fn format_tool_summary(
     provider: &str,
+    base_dir: Option<&str>,
     tool: &ToolPart,
     width: usize,
 ) -> (Kind, String) {
     let status = tool_status(provider, tool);
-    let name = render::safe_line(&tool.tool);
-    let target = tool_target(tool);
-    let raw = if target.is_empty() {
-        format!("{} {name}", status.icon())
-    } else {
-        format!("{} {name} {target}", status.icon())
-    };
+    let label = format_tool_heading_text(provider, base_dir, tool);
+    let raw = format!("{} {label}", status.icon());
     let text = if width > 0 { fit(&raw, width) } else { raw };
     (status.kind(), text)
 }
 
 fn collapsed_tool_rows(
     provider: &str,
+    base_dir: Option<&str>,
     gutter: &str,
     messages: &[Message],
     width: usize,
@@ -3971,7 +4015,7 @@ fn collapsed_tool_rows(
     let mut rows = Vec::new();
     let shown = parts.len().min(MAX_COLLAPSED_TOOLS);
     for (index, tool) in parts.iter().take(shown).enumerate() {
-        let (kind, text) = format_tool_summary(provider, tool, width);
+        let (kind, text) = format_tool_summary(provider, base_dir, tool, width);
         rows.push(Row::new(
             if index == 0 {
                 gutter.to_owned()
@@ -4020,20 +4064,17 @@ fn collapsed_tool_rows(
 
 fn append_detailed_tools(
     provider: &str,
+    data: &SessionData,
     rows: &mut Vec<Row>,
     message: &Message,
     width: usize,
 ) {
+    let base_dir = data.directory.as_str().filter(|s| !s.trim().is_empty());
     for part in &message.parts {
         if let Part::Tool(tool) = part {
             let status = tool_status(provider, tool);
-            let name = render::safe_line(&tool.tool);
-            let target = tool_target(tool);
-            let header = if target.is_empty() {
-                format!("▾ {} {name}", status.icon())
-            } else {
-                format!("▾ {} {name} {target}", status.icon())
-            };
+            let label = format_tool_heading_text(provider, base_dir, tool);
+            let header = format!("▾ {} {label}", status.icon());
             let header = if width > 0 {
                 fit(&header, width)
             } else {
@@ -4048,10 +4089,9 @@ fn append_detailed_tools(
                 },
                 header,
             ));
-            let state =
-                serde_json::to_string_pretty(&tool.state).unwrap_or_default();
+            let body = format_tool_body(provider, data, tool);
             rows.extend(
-                wrap(&render::safe_body(&state), width)
+                wrap(&render::safe_body(&body), width)
                     .into_iter()
                     .map(Row::text),
             );
@@ -6621,5 +6661,121 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn dim_tool_visualization_formats_collapsed_and_expanded_views() {
+        let mut msg = Message::new(
+            "a1".into(),
+            "assistant",
+            1_000,
+            vec![
+                Part::tool(
+                    "exec",
+                    "c1",
+                    serde_json::json!({
+                        "status": "completed",
+                        "input": { "command": "git status", "title": "Git status" },
+                        "output": "clean",
+                        "metadata": { "exitCode": 0, "wallTimeMs": 42 }
+                    }),
+                    1_000,
+                ),
+                Part::tool(
+                    "edit",
+                    "c2",
+                    serde_json::json!({
+                        "status": "completed",
+                        "input": { "path": "/repo/src/main.rs" },
+                        "metadata": {
+                            "fileChange": { "hunks": "@@ -1 +1 @@\n-old\n+new" }
+                        }
+                    }),
+                    1_000,
+                ),
+                Part::tool(
+                    "todo_write",
+                    "c3",
+                    serde_json::json!({
+                        "status": "completed",
+                        "input": {
+                            "todos": [
+                                { "content": "Ship Dim", "status": "completed" }
+                            ]
+                        }
+                    }),
+                    1_000,
+                ),
+            ],
+        );
+        msg.agent = Some("dim".into());
+        let session = Session {
+            directory: "/repo".into(),
+            ..Session::new(
+                "s1".into(),
+                "Dim demo".into(),
+                std::path::PathBuf::from("/tmp/dimcode.sqlite"),
+                "2026-01-15T12:00:00Z".parse().unwrap(),
+                "2026-01-15T12:00:00Z".parse().unwrap(),
+            )
+        };
+        let data = session.payload(vec![msg], Stats::default());
+
+        let collapsed = chunk_rows(
+            "dim",
+            &data,
+            Chunk {
+                first: 0,
+                last: 0,
+                folded: true,
+                detailed: false,
+            },
+            100,
+            false,
+        );
+        let collapsed_text: Vec<&str> =
+            collapsed.iter().map(|r| r.text.as_str()).collect();
+        assert!(
+            collapsed_text
+                .iter()
+                .any(|t| t.contains("exec Git status [exit 0 · 42 ms]")),
+            "{collapsed_text:?}"
+        );
+        assert!(
+            collapsed_text
+                .iter()
+                .any(|t| t.contains("edit src/main.rs")),
+            "{collapsed_text:?}"
+        );
+        assert!(
+            collapsed_text
+                .iter()
+                .any(|t| t.contains("todo_write 1 completed")),
+            "{collapsed_text:?}"
+        );
+
+        let expanded = chunk_rows(
+            "dim",
+            &data,
+            Chunk {
+                first: 0,
+                last: 0,
+                folded: true,
+                detailed: true,
+            },
+            100,
+            false,
+        );
+        let joined = expanded
+            .iter()
+            .map(|r| r.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("$ git status"), "{joined}");
+        assert!(
+            joined.contains("-old") && joined.contains("+new"),
+            "{joined}"
+        );
+        assert!(joined.contains("✓ Ship Dim"), "{joined}");
     }
 }
