@@ -5,6 +5,7 @@ use agent_dump_core::compat::json as compat_json;
 use agent_dump_core::query::text as query_text;
 use serde_json::{Value, json};
 use std::collections::HashSet;
+use std::time::Duration;
 
 pub fn normalize(payload: &Value, mode: Mode) -> crate::Result<Summary> {
     let fields = mode.fields();
@@ -153,6 +154,150 @@ pub struct Context<'a> {
     pub chunks: Option<usize>,
 }
 
+pub struct RequestState {
+    original_prompt: String,
+    current_prompt: String,
+    parse_attempt: usize,
+    transport_attempt: usize,
+}
+
+impl RequestState {
+    pub fn new(prompt: impl Into<String>) -> Self {
+        let prompt = prompt.into();
+        Self {
+            current_prompt: prompt.clone(),
+            original_prompt: prompt,
+            parse_attempt: 0,
+            transport_attempt: 0,
+        }
+    }
+}
+
+pub enum StepOutcome {
+    Done(Summary),
+    Retry {
+        delay: Duration,
+        state: RequestState,
+    },
+}
+
+pub fn step(
+    client: &Client<'_>,
+    mut state: RequestState,
+    mode: Mode,
+    context: &Context<'_>,
+    logger: &Logger,
+) -> crate::Result<StepOutcome> {
+    let config = client.config;
+    if state.current_prompt.chars().count() > 64_000 {
+        return Err(format!(
+            "{}: summary input exceeds 64000 characters",
+            context.label
+        )
+        .into());
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut fields = json!({
+        "request_id": id,
+        "provider": config.provider,
+        "model": config.model,
+        "phase": context.phase,
+        "context": context.label,
+        "session_uri": context.uri,
+        "chunk_index": context.chunk,
+        "chunk_total": context.chunks,
+        "parse_attempt": state.parse_attempt + 1,
+        "parse_attempt_limit": 2,
+        "transport_attempt": state.transport_attempt + 1,
+        "transport_attempt_limit": crate::collect::llm::TRANSPORT_ATTEMPT_LIMIT
+    });
+    fields["prompt_chars"] = state.current_prompt.chars().count().into();
+    logger.log("llm_request", fields.clone());
+    fields.as_object_mut().unwrap().remove("prompt_chars");
+    let response = match client.request(&state.current_prompt, Some(mode)) {
+        Ok(response) => response,
+        Err(error) => {
+            let retry = error.retryable
+                && state.transport_attempt + 1
+                    < crate::collect::llm::TRANSPORT_ATTEMPT_LIMIT;
+            let delay = retry.then(|| {
+                client.retry_delay(state.transport_attempt, error.retry_after)
+            });
+            fields["error"] = error.to_string().into();
+            fields["retryable"] = error.retryable.into();
+            fields["will_retry"] = retry.into();
+            fields["retry_kind"] = if retry {
+                "transport".into()
+            } else {
+                Value::Null
+            };
+            logger.log("llm_request_error", fields);
+            if let Some(delay) = delay {
+                state.transport_attempt += 1;
+                return Ok(StepOutcome::Retry { delay, state });
+            }
+            return Err(format!(
+                "{}: structured summary request failed: {error}",
+                context.label
+            )
+            .into());
+        }
+    };
+    fields["response_chars"] = response.chars().count().into();
+    logger.log("llm_response", fields.clone());
+    match extract(&response).and_then(|v| normalize(&v, mode)) {
+        Ok(summary) => Ok(StepOutcome::Done(summary)),
+        Err(error) => {
+            let retry = state.parse_attempt < 1;
+            fields["error"] = error.to_string().into();
+            fields["will_retry"] = retry.into();
+            fields["retry_kind"] = if retry {
+                "parse_correction".into()
+            } else {
+                Value::Null
+            };
+            fields["response_preview"] =
+                crate::collect::prompts::preview(&response, 400).into();
+            let normalized = response.trim();
+            fields["response_tail_preview"] =
+                if normalized.chars().count() > 400 {
+                    format!(
+                        "...{}",
+                        normalized
+                            .chars()
+                            .skip(normalized.chars().count() - 397)
+                            .collect::<String>()
+                            .trim_start()
+                    )
+                } else {
+                    normalized.into()
+                }
+                .into();
+            logger.log("llm_parse_error", fields);
+            if !retry {
+                return Err(format!(
+                    "{}: invalid structured summary response: {error}",
+                    context.label
+                )
+                .into());
+            }
+            state.parse_attempt += 1;
+            state.transport_attempt = 0;
+            state.current_prompt = crate::collect::prompts::retry(
+                &state.original_prompt,
+                &response,
+                mode,
+                &format!("{}://request/{id}", context.phase),
+            );
+            Ok(StepOutcome::Retry {
+                delay: Duration::ZERO,
+                state,
+            })
+        }
+    }
+}
+
+#[cfg(test)]
 pub fn request(
     client: &Client<'_>,
     prompt: &str,
@@ -160,114 +305,15 @@ pub fn request(
     context: &Context<'_>,
     logger: &Logger,
 ) -> crate::Result<Summary> {
-    let config = client.config;
-    let mut current = prompt.to_owned();
-    let mut parse_attempt = 0;
-    let mut transport_attempt = 0;
+    let mut state = RequestState::new(prompt);
     loop {
-        if current.chars().count() > 64_000 {
-            return Err(format!(
-                "{}: summary input exceeds 64000 characters",
-                context.label
-            )
-            .into());
-        }
-        let id = uuid::Uuid::new_v4().to_string();
-        let mut fields = json!({
-            "request_id": id,
-            "provider": config.provider,
-            "model": config.model,
-            "phase": context.phase,
-            "context": context.label,
-            "session_uri": context.uri,
-            "chunk_index": context.chunk,
-            "chunk_total": context.chunks,
-            "parse_attempt": parse_attempt + 1,
-            "parse_attempt_limit": 2,
-            "transport_attempt": transport_attempt + 1,
-            "transport_attempt_limit": crate::collect::llm::TRANSPORT_ATTEMPT_LIMIT
-        });
-        fields["prompt_chars"] = current.chars().count().into();
-        logger.log("llm_request", fields.clone());
-        fields.as_object_mut().unwrap().remove("prompt_chars");
-        let response = match client.request(&current, Some(mode)) {
-            Ok(response) => response,
-            Err(error) => {
-                let retry = error.retryable
-                    && transport_attempt + 1
-                        < crate::collect::llm::TRANSPORT_ATTEMPT_LIMIT;
-                let delay = retry.then(|| {
-                    client.retry_delay(transport_attempt, error.retry_after)
-                });
-                fields["error"] = error.to_string().into();
-                fields["retryable"] = error.retryable.into();
-                fields["will_retry"] = retry.into();
-                fields["retry_kind"] = if retry {
-                    "transport".into()
-                } else {
-                    Value::Null
-                };
-                logger.log("llm_request_error", fields);
-                if let Some(delay) = delay {
-                    if !delay.is_zero() {
-                        std::thread::sleep(delay);
-                    }
-                    transport_attempt += 1;
-                    continue;
+        match step(client, state, mode, context, logger)? {
+            StepOutcome::Done(summary) => return Ok(summary),
+            StepOutcome::Retry { delay, state: next } => {
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
                 }
-                return Err(format!(
-                    "{}: structured summary request failed: {error}",
-                    context.label
-                )
-                .into());
-            }
-        };
-        fields["response_chars"] = response.chars().count().into();
-        logger.log("llm_response", fields.clone());
-        match extract(&response).and_then(|v| normalize(&v, mode)) {
-            Ok(summary) => return Ok(summary),
-            Err(error) => {
-                let retry = parse_attempt < 1;
-                fields["error"] = error.to_string().into();
-                fields["will_retry"] = retry.into();
-                fields["retry_kind"] = if retry {
-                    "parse_correction".into()
-                } else {
-                    Value::Null
-                };
-                fields["response_preview"] =
-                    crate::collect::prompts::preview(&response, 400).into();
-                let normalized = response.trim();
-                fields["response_tail_preview"] =
-                    if normalized.chars().count() > 400 {
-                        format!(
-                            "...{}",
-                            normalized
-                                .chars()
-                                .skip(normalized.chars().count() - 397)
-                                .collect::<String>()
-                                .trim_start()
-                        )
-                    } else {
-                        normalized.into()
-                    }
-                    .into();
-                logger.log("llm_parse_error", fields);
-                if !retry {
-                    return Err(format!(
-                        "{}: invalid structured summary response: {error}",
-                        context.label
-                    )
-                    .into());
-                }
-                parse_attempt += 1;
-                transport_attempt = 0;
-                current = crate::collect::prompts::retry(
-                    prompt,
-                    &response,
-                    mode,
-                    &format!("{}://request/{id}", context.phase),
-                );
+                state = next;
             }
         }
     }

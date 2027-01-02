@@ -6,12 +6,24 @@ use agent_dump_core::output::render;
 use serde_json::{Value, json};
 use std::fmt;
 use std::io::Read;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::Duration;
 
 pub const TRANSPORT_ATTEMPT_LIMIT: usize = 5;
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
 const BACKOFF_BASE_MS: [u64; 4] = [150, 350, 800, 1800];
+const REJECTED_ENABLE_THINKING: u8 = 1 << 0;
+const REJECTED_TEMPERATURE: u8 = 1 << 1;
+const REJECTED_MAX_TOKENS: u8 = 1 << 2;
+
+fn rejected_bit(param: &str) -> u8 {
+    match param {
+        "enable_thinking" => REJECTED_ENABLE_THINKING,
+        "temperature" => REJECTED_TEMPERATURE,
+        "max_tokens" => REJECTED_MAX_TOKENS,
+        _ => 0,
+    }
+}
 
 #[derive(Debug)]
 pub struct RequestError {
@@ -140,6 +152,8 @@ pub struct Client<'a> {
     pub config: &'a AiConfig,
     timeout: Duration,
     agent: ureq::Agent,
+    // Remembers OpenAI params already rejected with HTTP 4xx across workers.
+    rejected_params: AtomicU8,
 }
 
 impl<'a> Client<'a> {
@@ -149,6 +163,7 @@ impl<'a> Client<'a> {
         Self {
             config,
             timeout: global,
+            rejected_params: AtomicU8::new(0),
             agent: ureq::Agent::new_with_config(
                 ureq::Agent::config_builder()
                     .timeout_global(Some(global))
@@ -235,11 +250,27 @@ fn respond(
     }
     merge(&mut payload, &config.extra_body);
     loop {
+        if openai {
+            apply_rejected_mask(
+                &mut payload,
+                &config.extra_body,
+                client.rejected_params.load(Ordering::Relaxed),
+            );
+        }
         let result = post(client, &payload);
         let retry = match &result {
             Err(error) if openai => error.rejected.is_some_and(|param| {
-                config.extra_body.get(param).is_none()
-                    && drop_rejected(&mut payload, param)
+                if config.extra_body.get(param).is_some() {
+                    return false;
+                }
+                let dropped = drop_rejected(&mut payload, param);
+                if dropped {
+                    let bit = rejected_bit(param);
+                    if bit != 0 {
+                        client.rejected_params.fetch_or(bit, Ordering::Relaxed);
+                    }
+                }
+                dropped
             }),
             _ => false,
         };
@@ -260,6 +291,21 @@ fn merge(target: &mut Value, source: &Value) {
                     target.insert(key.clone(), value.clone());
                 }
             }
+        }
+    }
+}
+
+fn apply_rejected_mask(payload: &mut Value, extra_body: &Value, mask: u8) {
+    if mask == 0 {
+        return;
+    }
+    for (bit, param) in [
+        (REJECTED_ENABLE_THINKING, "enable_thinking"),
+        (REJECTED_TEMPERATURE, "temperature"),
+        (REJECTED_MAX_TOKENS, "max_tokens"),
+    ] {
+        if (mask & bit) != 0 && extra_body.get(param).is_none() {
+            drop_rejected(payload, param);
         }
     }
 }
@@ -720,5 +766,94 @@ mod tests {
         server.join().unwrap();
 
         assert_eq!(result, "# Unstuck");
+    }
+
+    #[test]
+    fn client_caches_rejected_openai_params_across_requests() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let bad_requests = Arc::new(AtomicUsize::new(0));
+        let total_requests = Arc::new(AtomicUsize::new(0));
+        let srv_bad = Arc::clone(&bad_requests);
+        let srv_total = Arc::clone(&total_requests);
+
+        let server = std::thread::spawn(move || {
+            // 3 initial 400 rejections + 3 successful calls (one per client.request)
+            for _ in 0..6 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let mut data = Vec::new();
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                while let Ok(n) = stream.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    data.extend_from_slice(&buf[..n]);
+                    if let Some(pos) =
+                        data.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let headers = String::from_utf8_lossy(&data[..pos]);
+                        let content_len = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (k, v) = line.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if data.len() >= pos + 4 + content_len {
+                            break;
+                        }
+                    }
+                }
+                srv_total.fetch_add(1, Ordering::SeqCst);
+                let pos =
+                    data.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+                let body: Value =
+                    serde_json::from_slice(&data[pos + 4..]).unwrap();
+                let rejected = ["enable_thinking", "temperature", "max_tokens"]
+                    .into_iter()
+                    .find(|p| body.get(*p).is_some());
+                if let Some(param) = rejected {
+                    srv_bad.fetch_add(1, Ordering::SeqCst);
+                    let err = json!({
+                        "error": {
+                            "param": param,
+                            "message": format!("Unsupported parameter: {param}")
+                        }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}",
+                        err.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    assert!(body.get("max_completion_tokens").is_some());
+                    let ok = json!({
+                        "choices": [{"message": {"content": r#"{"requests":["ok"]}"#}}]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok}",
+                        ok.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let mut config = test_config(format!("http://{addr}/v1"));
+        config.reasoning = "off".into();
+        let client = Client::new(&config, 5, 2);
+        for _ in 0..3 {
+            let out = client.request("hi", Some(Mode::Pm)).unwrap();
+            assert!(out.contains("ok"));
+        }
+        server.join().unwrap();
+
+        assert_eq!(bad_requests.load(Ordering::SeqCst), 3);
+        assert_eq!(total_requests.load(Ordering::SeqCst), 6);
     }
 }
