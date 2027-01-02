@@ -722,6 +722,54 @@ impl Provider for Grok {
         Ok(data)
     }
 
+    fn read_usages_bulk(
+        &self,
+        sessions: &[&Session],
+        _zh: bool,
+        diagnostics: &mut crate::providers::contract::DiagnosticSink<'_>,
+    ) -> Option<Vec<crate::Result<crate::session::usage::SessionUsage>>> {
+        if sessions.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut results = Vec::with_capacity(sessions.len());
+        let outcome = crate::parallel::ordered(
+            sessions,
+            |&session| {
+                let mut diags = Vec::new();
+                let path = session.source_path.join(UPDATES);
+                let res = if path.is_file() {
+                    transcript::read_usage(
+                        &path,
+                        session,
+                        model(session),
+                        &mut |diag| {
+                            diags.push(diag);
+                            Ok(())
+                        },
+                    )
+                } else {
+                    self.missing("session source file is missing", &path)
+                        .and_then(Err)
+                };
+                (res, diags)
+            },
+            |(res, diags)| {
+                for diag in diags {
+                    diagnostics(diag)?;
+                }
+                results.push(res);
+                Ok(())
+            },
+        );
+        match outcome {
+            Ok(()) => Some(results),
+            Err(error) => {
+                let msg = error.to_string();
+                Some(sessions.iter().map(|_| Err(msg.clone().into())).collect())
+            }
+        }
+    }
+
     fn search_roots(&self) -> crate::Result<Vec<(&'static str, PathBuf)>> {
         self.roots.search_roots()
     }
@@ -1285,5 +1333,114 @@ mod tests {
         }
         // Scanned once for project dir and once for sessions root across all 8 orphans.
         assert_eq!(provider.spawn_scans.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn read_usages_bulk_matches_full_read_and_skips_spawn_scan() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("sessions/project-u");
+        write_grok_session(
+            &project,
+            "single",
+            &json!({"current_model_id": "grok-3", "session_kind": "subagent"}),
+            &[
+                update_record(
+                    1,
+                    "p1",
+                    "user_message_chunk",
+                    json!({"content": {"type": "text", "text": "Hi"}}),
+                ),
+                update_record(
+                    2,
+                    "p1",
+                    "agent_message_chunk",
+                    json!({"content": {"type": "text", "text": "Hello"}}),
+                ),
+                update_record(
+                    3,
+                    "p1",
+                    "turn_completed",
+                    json!({
+                        "usage": {
+                            "inputTokens": 300,
+                            "outputTokens": 70,
+                            "reasoningTokens": 20,
+                            "cachedReadTokens": 100,
+                            "cacheCreationTokens": 10,
+                            "totalTokens": 370,
+                            "costUsdTicks": 250_000_000_i64
+                        }
+                    }),
+                ),
+            ],
+        );
+        write_grok_session(
+            &project,
+            "multi",
+            &json!({"current_model_id": "grok-3"}),
+            &[
+                update_record(
+                    1,
+                    "p1",
+                    "user_message_chunk",
+                    json!({"content": {"type": "text", "text": "One"}}),
+                ),
+                update_record(
+                    2,
+                    "p1",
+                    "agent_message_chunk",
+                    json!({"content": {"type": "text", "text": "A1"}}),
+                ),
+                update_record(
+                    3,
+                    "p1",
+                    "turn_completed",
+                    json!({"usage": {"inputTokens": 100, "outputTokens": 20, "totalTokens": 120}}),
+                ),
+                update_record(
+                    4,
+                    "p2",
+                    "model_auto_switched",
+                    json!({"new_model_id": "grok-4"}),
+                ),
+                update_record(
+                    5,
+                    "p2",
+                    "user_message_chunk",
+                    json!({"content": {"type": "text", "text": "Two"}}),
+                ),
+                update_record(
+                    6,
+                    "p2",
+                    "agent_message_chunk",
+                    json!({"content": {"type": "text", "text": "A2"}}),
+                ),
+                update_record(
+                    7,
+                    "p2",
+                    "turn_completed",
+                    json!({"usage": {"inputTokens": 200, "outputTokens": 40, "totalTokens": 240}}),
+                ),
+            ],
+        );
+        let mut provider = provider_at(root.path());
+        let sessions = provider
+            .discover(Window::All, &mut |_| Ok(()))
+            .unwrap()
+            .sessions;
+        let refs: Vec<&Session> = sessions.iter().collect();
+        let bulk = provider
+            .read_usages_bulk(&refs, false, &mut |_| Ok(()))
+            .unwrap();
+        assert_eq!(provider.spawn_scans.load(Ordering::Relaxed), 0);
+        for (session, bulk_res) in sessions.iter().zip(bulk) {
+            let full = provider.read(session, false, &mut |_| Ok(())).unwrap();
+            let expected =
+                crate::session::usage::SessionUsage::from_session_data(
+                    &full,
+                    &session.model,
+                );
+            assert_eq!(bulk_res.unwrap(), expected, "grok {}", session.id);
+        }
     }
 }

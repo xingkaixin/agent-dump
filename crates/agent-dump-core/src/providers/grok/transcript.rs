@@ -2444,6 +2444,156 @@ pub fn read(
     Ok(finalize_transcript(builder, stats_acc.finish(0)))
 }
 
+pub fn read_usage(
+    path: &Path,
+    session: &crate::session::Session,
+    initial_model: Option<String>,
+    diagnostics: &mut crate::providers::contract::DiagnosticSink<'_>,
+) -> crate::Result<crate::session::usage::SessionUsage> {
+    use std::io::BufRead;
+
+    let fallback = session.created_at.as_millisecond();
+    let mut reader = std::io::BufReader::with_capacity(
+        64 * 1024,
+        crate::storage::source_io::open(path)?,
+    );
+    let mut line = Vec::new();
+    let mut stats_acc = StatsAccumulator::default();
+    let mut distinct_models: HashSet<String> = HashSet::new();
+    if let Some(m) = initial_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        distinct_models.insert(m.to_owned());
+    }
+    let session_model = session.model.trim();
+    if !session_model.is_empty() {
+        distinct_models.insert(session_model.to_owned());
+    }
+    let mut number = 0usize;
+    let mut skipped = Vec::new();
+    let mut skipped_count = 0usize;
+
+    loop {
+        line.clear();
+        if crate::storage::source_io::at(
+            path,
+            reader.read_until(b'\n', &mut line),
+        )? == 0
+        {
+            break;
+        }
+        number += 1;
+        let start = line
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .unwrap_or(line.len());
+        if start == line.len() {
+            continue;
+        }
+        let end = line
+            .iter()
+            .rposition(|b| !b.is_ascii_whitespace())
+            .map_or(start, |idx| idx + 1);
+        let trimmed = &line[start..end];
+        let terminated = matches!(line.last(), Some(b'\n' | b'\r'));
+        if trimmed.first() != Some(&b'{') || trimmed.last() != Some(&b'}') {
+            if terminated {
+                skipped_count += 1;
+                if skipped.len() < 5 {
+                    skipped.push(number);
+                }
+            }
+            continue;
+        }
+        let want =
+            crate::compat::json::contains_bytes(trimmed, b"turn_completed")
+                || crate::compat::json::contains_bytes(
+                    trimmed,
+                    b"model_changed",
+                )
+                || crate::compat::json::contains_bytes(
+                    trimmed,
+                    b"model_auto_switched",
+                );
+        if !want {
+            continue;
+        }
+        let Some(record) = crate::compat::json::from_slice_opt(trimmed)
+            .filter(Value::is_object)
+        else {
+            if terminated {
+                skipped_count += 1;
+                if skipped.len() < 5 {
+                    skipped.push(number);
+                }
+            }
+            continue;
+        };
+        let Some(event) = unpack(&record, fallback) else {
+            continue;
+        };
+        if !event.xai {
+            continue;
+        }
+        match text(&event.update["sessionUpdate"]) {
+            "turn_completed" => {
+                stats_acc.visit_event(&event);
+                if let Some(u) = usage(event.update)
+                    && let [single] = u.models.as_slice()
+                {
+                    let trimmed = single.trim();
+                    if !trimmed.is_empty() {
+                        distinct_models.insert(trimmed.to_owned());
+                    }
+                }
+            }
+            "model_changed" => {
+                if let Some(m) = string(&event.update["model_id"]) {
+                    distinct_models.insert(m);
+                }
+            }
+            "model_auto_switched" => {
+                if let Some(m) = string(&event.update["new_model_id"]) {
+                    distinct_models.insert(m);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let single_model_matches = distinct_models.len() <= 1
+        && distinct_models
+            .iter()
+            .next()
+            .is_none_or(|m| m == session_model);
+    if !single_model_matches {
+        // Multi-model sessions need per-assistant attribution from the transcript.
+        let transcript =
+            read(path, &session.id, fallback, initial_model, diagnostics)?;
+        return Ok(crate::session::usage::SessionUsage::from_session_data(
+            &session.payload(transcript.messages, transcript.stats),
+            &session.model,
+        ));
+    }
+
+    if skipped_count > 0 {
+        diagnostics(
+            crate::providers::contract::RecoverableDiagnostic::JsonlRecordsSkipped {
+                path: path.to_owned(),
+                count: skipped_count,
+                lines: skipped,
+            },
+        )?;
+    }
+    let stats = stats_acc.finish(session.message_count.unwrap_or(0));
+    Ok(crate::session::usage::SessionUsage::from_session_data(
+        &session.payload(Vec::new(), stats),
+        &session.model,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

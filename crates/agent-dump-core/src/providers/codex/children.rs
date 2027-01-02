@@ -25,6 +25,42 @@ pub struct References {
 }
 
 impl References {
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub const fn ids_mut(&mut self) -> &mut HashSet<String> {
+        &mut self.ids
+    }
+
+    pub fn visit_spawns(&mut self, record: &Value) {
+        let Some(time) = time(record) else {
+            return;
+        };
+        self.last = self.last.max(time);
+        let payload = &record["payload"];
+        if record["type"] != "response_item" {
+            return;
+        }
+        let call = text(&payload["call_id"]);
+        match text(&payload["type"]) {
+            "function_call"
+                if matches!(
+                    text(&payload["name"]),
+                    "spawn_agent" | "spawn_agents_on_csv"
+                ) =>
+            {
+                self.pending.insert(call.to_owned(), time);
+            }
+            "function_call_output" => {
+                if let Some(start) = self.pending.remove(call) {
+                    self.spawns.push((start, time));
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub fn visit(&mut self, record: &Value) {
         mentions(record, &mut self.ids);
         let Some(time) = time(record) else {
@@ -57,6 +93,49 @@ impl References {
 
 const fn is_lower_hex(b: u8) -> bool {
     matches!(b, b'0'..=b'9' | b'a'..=b'f')
+}
+
+pub(super) fn scan_uuids_matching(
+    bytes: &[u8],
+    index: &RolloutIndex,
+    ids: &mut HashSet<String>,
+) {
+    let len = bytes.len();
+    if len < 36 || index.by_id.is_empty() {
+        return;
+    }
+    let mut pos = 8;
+    let limit = len - 27;
+    while pos < limit {
+        let Some(offset) = bytes[pos..limit].iter().position(|&b| b == b'-')
+        else {
+            break;
+        };
+        let dash = pos + offset;
+        if bytes[dash + 5] == b'-'
+            && bytes[dash + 10] == b'-'
+            && bytes[dash + 15] == b'-'
+        {
+            let start = dash - 8;
+            let end = start + 36;
+            if bytes[start..dash].iter().all(|&b| is_lower_hex(b))
+                && bytes[dash + 1..dash + 5].iter().all(|&b| is_lower_hex(b))
+                && bytes[dash + 6..dash + 10].iter().all(|&b| is_lower_hex(b))
+                && bytes[dash + 11..dash + 15].iter().all(|&b| is_lower_hex(b))
+                && bytes[dash + 16..end].iter().all(|&b| is_lower_hex(b))
+                && let Ok(candidate) = std::str::from_utf8(&bytes[start..end])
+            {
+                if index.by_id.contains_key(candidate)
+                    && !ids.contains(candidate)
+                {
+                    ids.insert(candidate.to_owned());
+                }
+                pos = end + 8;
+                continue;
+            }
+        }
+        pos = dash + 1;
+    }
 }
 
 pub(super) fn scan_uuids(text: &str, ids: &mut HashSet<String>) {
@@ -281,6 +360,41 @@ fn time(record: &Value) -> Option<i64> {
         .into_iter()
         .find_map(|value| parse_timestamp(text(value).trim()))
         .map(crate::session::timestamp::Timestamp::as_millisecond)
+}
+
+pub fn usage_only(path: &Path) -> crate::Result<Totals> {
+    let mut usage = Usage::default();
+    let mut meta_seen = false;
+    rollout::lines(path, |_, line, _| {
+        let want = (!meta_seen
+            && crate::compat::json::contains_bytes(line, b"session_meta"))
+            || crate::compat::json::contains_bytes(line, b"turn_context")
+            || crate::compat::json::contains_bytes(line, b"token_count")
+            || crate::compat::json::contains_bytes(line, b"token_usage_record")
+            || crate::compat::json::contains_bytes(line, b"compacted");
+        if !want {
+            return Ok(true);
+        }
+        let Some(record) = rollout::object(line) else {
+            return Ok(true);
+        };
+        let payload = &record["payload"];
+        match text(&record["type"]) {
+            "session_meta" if !meta_seen => {
+                meta_seen = true;
+                usage = Usage::new(payload);
+            }
+            "turn_context" => usage.turn(payload),
+            "event_msg" if payload["type"] == "token_count" => {
+                usage.consume(payload);
+            }
+            "token_usage_record" => usage.record(payload),
+            "compacted" => usage.compacted(payload),
+            _ => {}
+        }
+        Ok(true)
+    })?;
+    Ok(usage.totals())
 }
 
 fn summary(path: &Path) -> crate::Result<Child> {

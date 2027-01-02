@@ -729,3 +729,101 @@ fn scan_counts_user_visibility_after_prompt_window_without_changing_counts() {
     assert_eq!(session.title, "First prompt title");
     assert_eq!(session.message_count, Some(26));
 }
+
+#[test]
+fn read_usages_bulk_matches_full_read_for_multi_model_and_advisor_iterations() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("claude-cfg");
+    let path = cfg.join("projects/-work/s-bulk.jsonl");
+    write_jsonl(
+        &path,
+        &[
+            user_record("u1", "Analyze code"),
+            assistant_record(
+                "a1-part1",
+                "req-1",
+                "claude-sonnet-4-6",
+                Some("Thinking..."),
+                &json!({
+                    "input_tokens": 100,
+                    "output_tokens": 10,
+                    "cache_read_input_tokens": 50,
+                    "cache_creation": {
+                        "ephemeral_5m_input_tokens": 20,
+                        "ephemeral_1h_input_tokens": 10
+                    }
+                }),
+            ),
+            // Same requestId updates usage (deduplicated).
+            assistant_record(
+                "a1-part2",
+                "req-1",
+                "claude-sonnet-4-6",
+                Some("Done part 1"),
+                &json!({
+                    "input_tokens": 100,
+                    "output_tokens": 40,
+                    "cache_read_input_tokens": 200,
+                    "cache_creation": {
+                        "ephemeral_5m_input_tokens": 30,
+                        "ephemeral_1h_input_tokens": 20
+                    },
+                    "iterations": [
+                        {
+                            "type": "advisor_message",
+                            "model": "claude-opus-4-6",
+                            "input_tokens": 500,
+                            "output_tokens": 80,
+                            "cache_read_input_tokens": 1000,
+                            "cache_creation_input_tokens": 60
+                        }
+                    ]
+                }),
+            ),
+            assistant_record(
+                "a-syn",
+                "req-syn",
+                "<synthetic>",
+                None,
+                &json!({"input_tokens": 0, "output_tokens": 0}),
+            ),
+            assistant_record(
+                "a2",
+                "req-2",
+                "claude-haiku-4-5",
+                Some("Summary"),
+                &json!({
+                    "input_tokens": 50,
+                    "output_tokens": 15,
+                    "cache_read_input_tokens": 25,
+                    "cache_creation_input_tokens": 5
+                }),
+            ),
+        ],
+    );
+    let mut env = base_env(dir.path());
+    env.config_dir = Some(cfg.into_os_string());
+    let mut provider = Claude::open_claude(move || env.clone());
+    let sessions = discover_map(&mut provider);
+    let session = &sessions["s-bulk"];
+    let bulk = provider
+        .read_usages_bulk(&[session], false, &mut |_| Ok(()))
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap();
+    let full = provider.read(session, false, &mut |_| Ok(())).unwrap();
+    let expected = SessionUsage::from_session_data(&full, &session.model);
+    assert_eq!(bulk.totals.input_tokens, expected.totals.input_tokens);
+    assert_eq!(bulk.totals.output_tokens, expected.totals.output_tokens);
+    assert_eq!(
+        bulk.totals.cache_read_tokens,
+        expected.totals.cache_read_tokens
+    );
+    assert_eq!(
+        bulk.totals.cache_write_tokens,
+        expected.totals.cache_write_tokens
+    );
+    assert_eq!(bulk.totals.total_tokens, expected.totals.total_tokens);
+    assert_eq!(bulk.by_model, expected.by_model);
+}

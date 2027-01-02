@@ -1404,3 +1404,103 @@ pub fn read(
     data.directory = session.source_metadata["cwd"].clone();
     Ok(data)
 }
+
+fn apply_usage_record(usage: &mut Option<Usage>, record: &Value) {
+    let payload = record.get("payload").unwrap_or(&Value::Null);
+    let usage = usage.get_or_insert_with(|| Usage::new(payload));
+    match text(&record["type"]) {
+        "turn_context" => usage.turn(payload),
+        "event_msg" if payload["type"] == "token_count" => {
+            usage.consume(payload);
+        }
+        "token_usage_record" => usage.record(payload),
+        "compacted" => usage.compacted(payload),
+        _ => {}
+    }
+}
+
+pub fn read_usage(
+    session: &Session,
+    rollouts: &[PathBuf],
+    rollout_index: &OnceLock<children::RolloutIndex>,
+    diagnostics: &mut crate::providers::contract::DiagnosticSink<'_>,
+) -> crate::Result<crate::session::usage::SessionUsage> {
+    let mut usage: Option<Usage> = None;
+    let mut references = children::References::default();
+    let check_children = rollouts.len() > 1;
+    let index = check_children.then(|| {
+        rollout_index.get_or_init(|| children::RolloutIndex::new(rollouts))
+    });
+
+    rollout::scan_lines(&session.source_path, diagnostics, |line, _| {
+        let start = line
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .unwrap_or(line.len());
+        let end = line
+            .iter()
+            .rposition(|b| !b.is_ascii_whitespace())
+            .map_or(start, |idx| idx + 1);
+        let trimmed = &line[start..end];
+        if trimmed.first() != Some(&b'{') || trimmed.last() != Some(&b'}') {
+            return Ok(false);
+        }
+        if let Some(index) = index {
+            children::scan_uuids_matching(trimmed, index, references.ids_mut());
+        }
+        let need_first = usage.is_none();
+        let need_usage =
+            crate::compat::json::contains_bytes(trimmed, b"turn_context")
+                || crate::compat::json::contains_bytes(trimmed, b"token_count")
+                || crate::compat::json::contains_bytes(
+                    trimmed,
+                    b"token_usage_record",
+                )
+                || crate::compat::json::contains_bytes(trimmed, b"compacted");
+        let need_spawn = check_children
+            && (crate::compat::json::contains_bytes(trimmed, b"spawn_agent")
+                || references.has_pending());
+        if !need_first && !need_usage && !need_spawn {
+            return Ok(true);
+        }
+        let Some(record) = rollout::object(trimmed) else {
+            return Ok(false);
+        };
+        if need_first || need_usage {
+            apply_usage_record(&mut usage, &record);
+        }
+        if need_spawn || need_first {
+            references.visit_spawns(&record);
+        }
+        Ok(true)
+    })?;
+
+    let mut totals = usage.as_ref().map(Usage::totals).unwrap_or_default();
+    if check_children {
+        for path in
+            children::resolve(&session.id, references, rollouts, rollout_index)
+        {
+            match children::usage_only(&path) {
+                Ok(child_totals) => totals += child_totals,
+                Err(error) => {
+                    diagnostics(RecoverableDiagnostic::MessageConvertFailed(
+                        error.to_string(),
+                    ))?;
+                }
+            }
+        }
+    }
+    let mut stats = Stats {
+        message_count: session.message_count.unwrap_or(0),
+        ..Stats::default()
+    };
+    stats.add_tokens(&totals.input.into(), &totals.output.into())?;
+    if totals.cache_read > 0 {
+        stats.total_cache_read_tokens =
+            u64::try_from(totals.cache_read).unwrap_or(0);
+    }
+    Ok(crate::session::usage::SessionUsage::from_session_data(
+        &session.payload(Vec::new(), stats),
+        &session.model,
+    ))
+}

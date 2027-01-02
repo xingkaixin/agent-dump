@@ -1758,6 +1758,68 @@ impl Provider for Claude {
         )
     }
 
+    fn read_usages_bulk(
+        &self,
+        sessions: &[&Session],
+        _zh: bool,
+        diagnostics: &mut DiagnosticSink<'_>,
+    ) -> Option<Vec<crate::Result<crate::session::usage::SessionUsage>>> {
+        if sessions.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut results = Vec::with_capacity(sessions.len());
+        let outcome = crate::parallel::ordered(
+            sessions,
+            |&session| {
+                let mut diags = Vec::new();
+                let res = if session.source_path.exists() {
+                    crate::providers::claude::transcript::read_usage(
+                        session,
+                        &mut |diag| {
+                            diags.push(diag);
+                            Ok(())
+                        },
+                    )
+                } else {
+                    crate::providers::contract::source_roots(self).and_then(
+                        |roots| {
+                            Err(crate::providers::error::ProviderError::missing(
+                                ["session source file is missing"; 2],
+                                &session.source_path,
+                                Vec::new(),
+                                roots,
+                                vec![
+                                    self.kind.location_hint(),
+                                    [
+                                        "Re-run `agent-dump --list` to confirm the session \
+                                         still exists.",
+                                        "重新运行 `agent-dump --list` 确认该会话是否仍存在。",
+                                    ],
+                                ],
+                            )
+                            .into())
+                        },
+                    )
+                };
+                (res, diags)
+            },
+            |(res, diags)| {
+                for diag in diags {
+                    diagnostics(diag)?;
+                }
+                results.push(res);
+                Ok(())
+            },
+        );
+        match outcome {
+            Ok(()) => Some(results),
+            Err(error) => {
+                let msg = error.to_string();
+                Some(sessions.iter().map(|_| Err(msg.clone().into())).collect())
+            }
+        }
+    }
+
     fn search_roots(&self) -> crate::Result<Vec<(&'static str, PathBuf)>> {
         match &self.roots {
             Roots::Single(roots) => roots.search_roots(),

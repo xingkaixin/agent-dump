@@ -10,6 +10,7 @@ use crate::providers::files::{
 };
 use crate::providers::title::normalize_title;
 use crate::session::timestamp::Timestamp;
+use crate::session::usage::SessionUsage;
 use crate::session::{
     Session, SessionData, Stats, epoch_seconds, parse_timestamp,
 };
@@ -372,6 +373,217 @@ fn scan_wire_usage(
     Ok(())
 }
 
+fn scan_context_total_tokens(
+    path: &Path,
+    diagnostics: &mut DiagnosticSink<'_>,
+) -> crate::Result<Option<serde_json::Number>> {
+    let mut reader = std::io::BufReader::with_capacity(
+        64 * 1024,
+        crate::storage::source_io::open(path)?,
+    );
+    let mut line = Vec::new();
+    let mut total_tokens = None;
+    let mut number = 0usize;
+    let mut skipped = Vec::new();
+    let mut count = 0usize;
+    loop {
+        line.clear();
+        if crate::storage::source_io::at(
+            path,
+            reader.read_until(b'\n', &mut line),
+        )? == 0
+        {
+            break;
+        }
+        number += 1;
+        let start = line
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .unwrap_or(line.len());
+        if start == line.len() {
+            continue;
+        }
+        let end = line
+            .iter()
+            .rposition(|b| !b.is_ascii_whitespace())
+            .map_or(start, |idx| idx + 1);
+        let trimmed = &line[start..end];
+        let terminated = matches!(line.last(), Some(b'\n' | b'\r'));
+        if trimmed.first() != Some(&b'{') || trimmed.last() != Some(&b'}') {
+            if terminated {
+                count += 1;
+                if skipped.len() < 5 {
+                    skipped.push(number);
+                }
+            }
+            continue;
+        }
+        if !crate::compat::json::contains_bytes(trimmed, b"_usage") {
+            continue;
+        }
+        if let Some(record) = crate::compat::json::from_slice_opt(trimmed)
+            .filter(Value::is_object)
+        {
+            if record["role"] == "_usage" && record["token_count"].is_number() {
+                total_tokens = Some(crate::compat::value::integer_number(
+                    &record["token_count"],
+                ));
+            }
+        } else if terminated {
+            count += 1;
+            if skipped.len() < 5 {
+                skipped.push(number);
+            }
+        }
+    }
+    if count > 0 {
+        diagnostics(RecoverableDiagnostic::JsonlRecordsSkipped {
+            path: path.to_owned(),
+            count,
+            lines: skipped,
+        })?;
+    }
+    Ok(total_tokens)
+}
+
+fn scan_wire_only_usage(
+    path: &Path,
+    stats: &mut Stats,
+    diagnostics: &mut DiagnosticSink<'_>,
+) -> crate::Result<()> {
+    let mut reader = std::io::BufReader::with_capacity(
+        64 * 1024,
+        crate::storage::source_io::open(path)?,
+    );
+    let mut line = Vec::new();
+    let mut has_assistant = false;
+    let mut number = 0usize;
+    let mut skipped = Vec::new();
+    let mut count = 0usize;
+    loop {
+        line.clear();
+        if crate::storage::source_io::at(
+            path,
+            reader.read_until(b'\n', &mut line),
+        )? == 0
+        {
+            break;
+        }
+        number += 1;
+        let start = line
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .unwrap_or(line.len());
+        if start == line.len() {
+            continue;
+        }
+        let end = line
+            .iter()
+            .rposition(|b| !b.is_ascii_whitespace())
+            .map_or(start, |idx| idx + 1);
+        let trimmed = &line[start..end];
+        let terminated = matches!(line.last(), Some(b'\n' | b'\r'));
+        if trimmed.first() != Some(&b'{') || trimmed.last() != Some(&b'}') {
+            if terminated {
+                count += 1;
+                if skipped.len() < 5 {
+                    skipped.push(number);
+                }
+            }
+            continue;
+        }
+        let maybe_usage =
+            (crate::compat::json::contains_bytes(trimmed, b"StatusUpdate")
+                && crate::compat::json::contains_bytes(
+                    trimmed,
+                    b"token_usage",
+                ))
+                || crate::compat::json::contains_bytes(trimmed, b"_usage");
+        let maybe_assistant = !has_assistant
+            && (crate::compat::json::contains_bytes(trimmed, b"ContentPart")
+                || (crate::compat::json::contains_bytes(trimmed, b"ToolCall")
+                    && !crate::compat::json::contains_bytes(
+                        trimmed,
+                        b"ToolCallPart",
+                    )));
+        if !maybe_usage && !maybe_assistant {
+            continue;
+        }
+        let Some(record) = crate::compat::json::from_slice_opt(trimmed)
+            .filter(Value::is_object)
+        else {
+            if terminated {
+                count += 1;
+                if skipped.len() < 5 {
+                    skipped.push(number);
+                }
+            }
+            continue;
+        };
+        if record["role"] == "_usage" && record["token_count"].is_number() {
+            stats.total_tokens = Some(crate::compat::value::integer_number(
+                &record["token_count"],
+            ));
+        }
+        if let Some(usage) = crate::providers::kimi::wire::usage(&record) {
+            stats.add_tokens(&usage.input.into(), &usage.output.into())?;
+            if has_assistant && (usage.input != 0 || usage.output != 0) {
+                stats.total_cache_read_tokens =
+                    stats.total_cache_read_tokens.saturating_add(
+                        u64::try_from(usage.cache_read).unwrap_or(0),
+                    );
+                stats.total_cache_write_tokens =
+                    stats.total_cache_write_tokens.saturating_add(
+                        u64::try_from(usage.cache_write).unwrap_or(0),
+                    );
+            }
+        }
+        if !has_assistant {
+            let message = &record["message"];
+            let payload = &message["payload"];
+            if payload.is_object() {
+                match text(&message["type"]) {
+                    "ContentPart" => {
+                        let reasoning = payload["type"] == "think";
+                        if reasoning || payload["type"] == "text" {
+                            let body = field(
+                                payload,
+                                if reasoning { "think" } else { "text" },
+                            );
+                            if !body.trim().is_empty() {
+                                has_assistant = true;
+                            }
+                        }
+                    }
+                    "ToolCall" => {
+                        let function = &payload["function"];
+                        let name = field(function, "name");
+                        let name = name.trim();
+                        let call_id = field(payload, "id");
+                        let call_id = call_id.trim();
+                        if function.is_object()
+                            && !name.is_empty()
+                            && !call_id.is_empty()
+                            && name != "SetTodoList"
+                        {
+                            has_assistant = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if count > 0 {
+        diagnostics(RecoverableDiagnostic::JsonlRecordsSkipped {
+            path: path.to_owned(),
+            count,
+            lines: skipped,
+        })?;
+    }
+    Ok(())
+}
+
 impl Kimi {
     pub fn open() -> Self {
         Self {
@@ -641,6 +853,95 @@ impl Provider for Kimi {
             scan_wire_usage(&path, &mut stats, diagnostics)?;
         }
         Ok(session.payload(messages, stats))
+    }
+
+    fn read_usages_bulk(
+        &self,
+        sessions: &[&Session],
+        _zh: bool,
+        diagnostics: &mut DiagnosticSink<'_>,
+    ) -> Option<Vec<crate::Result<SessionUsage>>> {
+        if sessions.is_empty() {
+            return Some(Vec::new());
+        }
+        let read_one = |session: &Session,
+                        diags: &mut DiagnosticSink<'_>|
+         -> crate::Result<SessionUsage> {
+            let context = session.source_path.join("context.jsonl");
+            let wire = session.source_path.join("wire.jsonl");
+            let mut stats = Stats {
+                message_count: session.message_count.unwrap_or(0),
+                total_tokens: Some(0.into()),
+                ..Stats::default()
+            };
+            if context.exists() {
+                if let Some(total) = scan_context_total_tokens(&context, diags)?
+                {
+                    stats.total_tokens = Some(total);
+                }
+                if wire.exists() {
+                    scan_wire_usage(&wire, &mut stats, diags)?;
+                }
+            } else if wire.exists() {
+                scan_wire_only_usage(&wire, &mut stats, diags)?;
+            } else {
+                return Err(crate::providers::error::ProviderError::missing(
+                        ["wire.jsonl is missing for this Kimi session"; 2],
+                        &wire,
+                        Vec::new(),
+                        vec![
+                            crate::storage::source_io::path_text(&context),
+                            crate::storage::source_io::path_text(&wire),
+                        ],
+                        vec![
+                            [
+                                "Confirm `wire.jsonl` in the session directory \
+                                 has not been cleaned up.",
+                                "确认会话目录中的 `wire.jsonl` 未被清理。",
+                            ],
+                            [
+                                "If only `context.jsonl` exists, use the context \
+                                 export path.",
+                                "如果只有 `context.jsonl`，请改走 context 导出路径。",
+                            ],
+                        ],
+                    )
+                    .into());
+            }
+            for path in subagent_wires(&session.source_path) {
+                scan_wire_usage(&path, &mut stats, diags)?;
+            }
+            Ok(SessionUsage::from_session_data(
+                &session.payload(Vec::new(), stats),
+                &session.model,
+            ))
+        };
+        let mut results = Vec::with_capacity(sessions.len());
+        let outcome = crate::parallel::ordered(
+            sessions,
+            |&session| {
+                let mut diags = Vec::new();
+                let res = read_one(session, &mut |diag| {
+                    diags.push(diag);
+                    Ok(())
+                });
+                (res, diags)
+            },
+            |(res, diags)| {
+                for diag in diags {
+                    diagnostics(diag)?;
+                }
+                results.push(res);
+                Ok(())
+            },
+        );
+        match outcome {
+            Ok(()) => Some(results),
+            Err(error) => {
+                let msg = error.to_string();
+                Some(sessions.iter().map(|_| Err(msg.clone().into())).collect())
+            }
+        }
     }
 
     fn search_roots(&self) -> crate::Result<Vec<(&'static str, PathBuf)>> {
@@ -947,5 +1248,127 @@ mod tests {
             panic!("expected second tool part");
         };
         assert_eq!(prim.state["arguments"], json!(true));
+    }
+
+    #[test]
+    fn read_usages_bulk_matches_full_read_for_context_and_wire_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("sessions/proj");
+
+        let ctx_dir = proj.join("s-ctx");
+        std::fs::create_dir_all(&ctx_dir).unwrap();
+        std::fs::write(
+            ctx_dir.join("state.json"),
+            json!({"session_id": "s-ctx", "createdAt": 1_768_478_400_000_i64})
+                .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            ctx_dir.join("context.jsonl"),
+            format!(
+                "{}\n{}\n{}\n",
+                json!({"role": "user", "content": "Hello"}),
+                json!({"role": "assistant", "content": "World"}),
+                json!({"role": "_usage", "token_count": 999}),
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            ctx_dir.join("wire.jsonl"),
+            format!(
+                "{}\n",
+                json!({
+                    "timestamp": 1_768_478_400.0,
+                    "message": {
+                        "type": "StatusUpdate",
+                        "payload": {
+                            "token_usage": {
+                                "input_other": 100,
+                                "output": 25,
+                                "input_cache_read": 50,
+                                "input_cache_creation": 10
+                            }
+                        }
+                    }
+                })
+            ),
+        )
+        .unwrap();
+
+        let wire_dir = proj.join("s-wire");
+        std::fs::create_dir_all(wire_dir.join("subagents/sub1")).unwrap();
+        std::fs::write(
+            wire_dir.join("metadata.json"),
+            json!({"session_id": "s-wire", "createdAt": 1_768_478_400_000_i64})
+                .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            wire_dir.join("wire.jsonl"),
+            format!(
+                "{}\n{}\n{}\n",
+                json!({"timestamp": 1_768_478_400.0, "message": {"type": "TurnBegin", "payload": {"user_input": [{"text": "Start"}]}}}),
+                json!({"timestamp": 1_768_478_401.0, "message": {"type": "ContentPart", "payload": {"type": "text", "text": "Reply"}}}),
+                json!({"timestamp": 1_768_478_402.0, "message": {"type": "StatusUpdate", "payload": {"token_usage": {"input_other": 20, "output": 8, "input_cache_read": 5, "input_cache_creation": 2}}}}),
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            wire_dir.join("subagents/sub1/wire.jsonl"),
+            format!(
+                "{}\n",
+                json!({"timestamp": 1_768_478_403.0, "message": {"type": "StatusUpdate", "payload": {"token_usage": {"input_other": 30, "output": 6, "input_cache_read": 10}}}})
+            ),
+        )
+        .unwrap();
+
+        let mut provider = Kimi {
+            roots: SourceRoots::fixed(
+                dir.path().to_owned(),
+                "sessions",
+                dir.path().join("fallback"),
+                "KIMI_SHARE_DIR/sessions",
+            ),
+            settings: None,
+        };
+        let sessions = provider
+            .discover(Window::All, &mut |_| Ok(()))
+            .unwrap()
+            .sessions;
+        assert_eq!(sessions.len(), 2);
+        let refs: Vec<&Session> = sessions.iter().collect();
+        let bulk = provider
+            .read_usages_bulk(&refs, false, &mut |_| Ok(()))
+            .unwrap();
+        for (session, bulk_res) in sessions.iter().zip(bulk) {
+            let full = provider.read(session, false, &mut |_| Ok(())).unwrap();
+            let expected =
+                SessionUsage::from_session_data(&full, &session.model);
+            let actual = bulk_res.unwrap();
+            assert_eq!(
+                actual.totals.input_tokens,
+                expected.totals.input_tokens
+            );
+            assert_eq!(
+                actual.totals.output_tokens,
+                expected.totals.output_tokens
+            );
+            assert_eq!(
+                actual.totals.cache_read_tokens,
+                expected.totals.cache_read_tokens
+            );
+            assert_eq!(
+                actual.totals.cache_write_tokens,
+                expected.totals.cache_write_tokens
+            );
+            assert_eq!(
+                actual.totals.total_tokens,
+                expected.totals.total_tokens
+            );
+            assert_eq!(
+                actual.by_model.keys().collect::<Vec<_>>(),
+                expected.by_model.keys().collect::<Vec<_>>()
+            );
+        }
     }
 }

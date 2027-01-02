@@ -1318,6 +1318,76 @@ impl Provider for Codex {
         )
     }
 
+    fn read_usages_bulk(
+        &self,
+        sessions: &[&Session],
+        _zh: bool,
+        diagnostics: &mut crate::providers::contract::DiagnosticSink<'_>,
+    ) -> Option<Vec<crate::Result<crate::session::usage::SessionUsage>>> {
+        if sessions.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut results = Vec::with_capacity(sessions.len());
+        let outcome = crate::parallel::ordered(
+            sessions,
+            |&session| {
+                let mut diags = Vec::new();
+                let res = if session.source_path.exists() {
+                    transcript::read_usage(
+                        session,
+                        &self.paths,
+                        &self.rollout_index,
+                        &mut |diag| {
+                            diags.push(diag);
+                            Ok(())
+                        },
+                    )
+                } else {
+                    crate::providers::contract::source_roots(self).and_then(
+                        |roots| {
+                            Err(crate::providers::error::ProviderError::missing(
+                                ["session source file is missing"; 2],
+                                &session.source_path,
+                                Vec::new(),
+                                roots,
+                                vec![
+                                    [
+                                        "Confirm the Codex session file is still under \
+                                         `CODEX_HOME/sessions` or the local development \
+                                         data directory.",
+                                        "确认 Codex 会话文件仍在 `CODEX_HOME/sessions` \
+                                         或本地开发数据目录。",
+                                    ],
+                                    [
+                                        "Re-run `agent-dump --list` to confirm the session \
+                                         id still exists.",
+                                        "重新运行 `agent-dump --list` 确认会话 ID 是否仍存在。",
+                                    ],
+                                ],
+                            )
+                            .into())
+                        },
+                    )
+                };
+                (res, diags)
+            },
+            |(res, diags)| {
+                for diag in diags {
+                    diagnostics(diag)?;
+                }
+                results.push(res);
+                Ok(())
+            },
+        );
+        match outcome {
+            Ok(()) => Some(results),
+            Err(error) => {
+                let msg = error.to_string();
+                Some(sessions.iter().map(|_| Err(msg.clone().into())).collect())
+            }
+        }
+    }
+
     fn json_payload(&self, data: &SessionData) -> serde_json::Value {
         serde_json::to_value(enrichment::json_payload(data).as_ref()).unwrap()
     }
@@ -2842,5 +2912,95 @@ mod tests {
             .collect();
         assert!(texts.contains(&"id reply"));
         assert!(texts.contains(&"spawn reply"));
+    }
+
+    #[test]
+    fn read_usages_bulk_matches_full_read_with_subagents_and_fork() {
+        let directory = tempfile::tempdir().unwrap();
+        let sessions = directory.path().join("sessions");
+        let parent = "019e0000-0000-7000-8000-000000000001";
+        let child = "019f0000-0000-7000-8000-000000000010";
+        let token_event = |input: i64, cached: i64, output: i64| {
+            serde_json::json!({
+                "type": "event_msg",
+                "timestamp": "2026-01-15T00:00:02Z",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "total_token_usage": {
+                            "input_tokens": input,
+                            "cached_input_tokens": cached,
+                            "output_tokens": output,
+                            "total_tokens": input + output
+                        }
+                    }
+                }
+            })
+        };
+        write(
+            &sessions
+                .join(format!("rollout-2026-01-15T00-00-00-{parent}.jsonl")),
+            &[
+                meta(parent, serde_json::json!({"model": "gpt-5-codex"})),
+                said(
+                    "2026-01-15T00:00:01Z",
+                    "user",
+                    &format!("delegate {child}"),
+                ),
+                token_event(500, 120, 80),
+                said("2026-01-15T00:00:03Z", "assistant", "Done"),
+            ],
+        );
+        write(
+            &sessions
+                .join(format!("rollout-2026-01-15T00-00-00-{child}.jsonl")),
+            &[
+                meta(
+                    child,
+                    serde_json::json!({
+                        "thread_source": "subagent",
+                        "parent_thread_id": parent,
+                        "model": "gpt-5-codex"
+                    }),
+                ),
+                token_event(200, 40, 30),
+                said("2026-01-15T00:00:03Z", "assistant", "Sub done"),
+            ],
+        );
+        let mut provider = fixed(directory.path());
+        let found = provider.discover(Window::All, &mut |_| Ok(())).unwrap();
+        let refs: Vec<&Session> = found.sessions.iter().collect();
+        let bulk = provider
+            .read_usages_bulk(&refs, false, &mut |_| Ok(()))
+            .unwrap();
+        for (session, bulk_res) in found.sessions.iter().zip(bulk) {
+            let full = provider.read(session, false, &mut |_| Ok(())).unwrap();
+            let expected =
+                crate::session::usage::SessionUsage::from_session_data(
+                    &full,
+                    &session.model,
+                );
+            let actual = bulk_res.unwrap();
+            assert_eq!(
+                actual.totals.input_tokens,
+                expected.totals.input_tokens
+            );
+            assert_eq!(
+                actual.totals.output_tokens,
+                expected.totals.output_tokens
+            );
+            assert_eq!(
+                actual.totals.cache_read_tokens,
+                expected.totals.cache_read_tokens
+            );
+            assert_eq!(
+                actual.totals.total_tokens,
+                expected.totals.total_tokens
+            );
+            assert_eq!(
+                actual.by_model.keys().collect::<Vec<_>>(),
+                expected.by_model.keys().collect::<Vec<_>>()
+            );
+        }
     }
 }
