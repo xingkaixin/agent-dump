@@ -88,15 +88,18 @@ fn tool_has_subagent(tool: &ToolPart) -> bool {
     {
         return true;
     }
-    if matches!(tool.tool.as_str(), "task" | "subagent")
+    if (matches!(tool.tool.as_str(), "task" | "subagent")
+        || tool.tool.eq_ignore_ascii_case("agent"))
         && let Some(metadata) = tool.state.get("metadata")
     {
-        return ["sessionId", "sessionID"].into_iter().any(|key| {
-            metadata
-                .get(key)
-                .and_then(Value::as_str)
-                .is_some_and(|id| !id.trim().is_empty())
-        });
+        return ["sessionId", "sessionID", "memberSessionId"]
+            .into_iter()
+            .any(|key| {
+                metadata
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !id.trim().is_empty())
+            });
     }
     false
 }
