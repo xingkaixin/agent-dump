@@ -425,25 +425,29 @@ pub fn visible_segments(
     segments
 }
 
-fn legacy_texts(message: &Message) -> Vec<String> {
-    let mut texts = Vec::new();
-    if let Some(content) = message.extra.get("content") {
-        match content {
-            Value::String(text) if !text.trim().is_empty() => {
-                texts.push(text.clone());
-            }
-            Value::Array(items) => {
-                for item in items {
-                    let text = item
-                        .as_str()
-                        .map_or_else(|| clean(&item["text"]), str::to_owned);
-                    if !text.trim().is_empty() {
-                        texts.push(text);
-                    }
+fn push_legacy_content(content: &Value, mut emit: impl FnMut(String)) {
+    match content {
+        Value::String(text) if !text.trim().is_empty() => {
+            emit(text.clone());
+        }
+        Value::Array(items) => {
+            for item in items {
+                let text = item
+                    .as_str()
+                    .map_or_else(|| clean(&item["text"]), str::to_owned);
+                if !text.trim().is_empty() {
+                    emit(text);
                 }
             }
-            _ => {}
         }
+        _ => {}
+    }
+}
+
+pub(crate) fn legacy_texts(message: &Message) -> Vec<String> {
+    let mut texts = Vec::new();
+    if let Some(content) = message.extra.get("content") {
+        push_legacy_content(content, |text| texts.push(text));
     }
     texts
 }
@@ -479,54 +483,210 @@ fn json_value(value: &Value) -> String {
         search_value(value)
     }
 }
+fn push_searchable_piece(output: &mut String, piece: &str) {
+    let trimmed = piece.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if !output.is_empty() {
+        output.push_str("\n\n");
+    }
+    output.push_str(trimmed);
+}
+
+fn append_tool_state_searchable(
+    output: &mut String,
+    state: &serde_json::Map<String, Value>,
+) {
+    let output_val = state.get("output").filter(|v| !v.is_null());
+    let error = state
+        .get("error")
+        .filter(|v| !v.is_null() && Some(*v) != output_val);
+    for value in [
+        state.get("arguments").or_else(|| state.get("input")),
+        output_val,
+        error,
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|v| !v.is_null())
+    {
+        let rendered = search_value(value);
+        push_searchable_piece(output, &rendered);
+    }
+    if let Some(prompt) = state.get("prompt") {
+        let prompt = clean(prompt);
+        push_searchable_piece(output, &prompt);
+    }
+}
+
 fn append_searchable_message(output: &mut String, message: &Message) {
-    let mut push_piece = |piece: &str| {
-        let trimmed = piece.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        if !output.is_empty() {
-            output.push_str("\n\n");
-        }
-        output.push_str(trimmed);
-    };
     for part in &message.parts {
         if let Some(content) = part.content() {
-            push_piece(content);
+            push_searchable_piece(output, content);
         }
     }
-    if message.extra.contains_key("content") {
-        for text in legacy_texts(message) {
-            push_piece(&text);
-        }
+    if let Some(content) = message.extra.get("content") {
+        push_legacy_content(content, |text| {
+            push_searchable_piece(output, &text);
+        });
     }
     for part in &message.parts {
         if let Part::Tool(tool) = part {
-            let output_val = tool.state.get("output").filter(|v| !v.is_null());
-            let error = tool
-                .state
-                .get("error")
-                .filter(|v| !v.is_null() && Some(*v) != output_val);
-            for value in [
-                tool.state
-                    .get("arguments")
-                    .or_else(|| tool.state.get("input")),
-                output_val,
-                error,
-            ]
-            .into_iter()
-            .flatten()
-            .filter(|v| !v.is_null())
-            {
-                let rendered = search_value(value);
-                push_piece(&rendered);
-            }
-            if let Some(prompt) = tool.state.get("prompt") {
-                let prompt = clean(prompt);
-                push_piece(&prompt);
-            }
+            append_tool_state_searchable(output, &tool.state);
         }
     }
+}
+
+struct CachedPart {
+    kind: Option<String>,
+    text: Option<String>,
+    input: Option<String>,
+    state: Option<serde_json::Map<String, Value>>,
+}
+
+impl<'de> serde::Deserialize<'de> for CachedPart {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = CachedPart;
+
+            fn expecting(
+                &self,
+                formatter: &mut std::fmt::Formatter<'_>,
+            ) -> std::fmt::Result {
+                formatter.write_str("a serialized message part object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut kind = None;
+                let mut text = None;
+                let mut input = None;
+                let mut state = None;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "type" => kind = Some(map.next_value()?),
+                        "text" => text = Some(map.next_value()?),
+                        "input" => input = Some(map.next_value()?),
+                        "state" => state = Some(map.next_value()?),
+                        _ => {
+                            let _ =
+                                map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(CachedPart {
+                    kind,
+                    text,
+                    input,
+                    state,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+struct CachedContextMessage {
+    role: String,
+    parts: Vec<CachedPart>,
+    content: Option<Value>,
+}
+
+impl<'de> serde::Deserialize<'de> for CachedContextMessage {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = CachedContextMessage;
+
+            fn expecting(
+                &self,
+                formatter: &mut std::fmt::Formatter<'_>,
+            ) -> std::fmt::Result {
+                formatter.write_str("a serialized message object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut role = None;
+                let mut parts = None;
+                let mut content = None;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    // Flattened `extra` serializes before struct fields, so
+                    // last-wins preserves `Message.role` and `Message.parts`.
+                    match key.as_ref() {
+                        "role" => role = Some(map.next_value()?),
+                        "parts" => parts = Some(map.next_value()?),
+                        "content" => content = Some(map.next_value()?),
+                        _ => {
+                            let _ =
+                                map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(CachedContextMessage {
+                    role: role.ok_or_else(|| {
+                        serde::de::Error::missing_field("role")
+                    })?,
+                    parts: parts.ok_or_else(|| {
+                        serde::de::Error::missing_field("parts")
+                    })?,
+                    content,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+/// Extracts `(role, searchable_message)` directly from a cached serialized
+/// `Message` JSON payload without deserializing full session metadata.
+pub fn cached_context_message(raw_json: &[u8]) -> Option<(String, String)> {
+    let parsed: CachedContextMessage = serde_json::from_slice(raw_json).ok()?;
+    let mut output = String::new();
+    for part in &parsed.parts {
+        match part.kind.as_deref() {
+            Some("text" | "reasoning") => {
+                if let Some(text) = part.text.as_deref() {
+                    push_searchable_piece(&mut output, text);
+                }
+            }
+            Some("plan") => {
+                if let Some(input) = part.input.as_deref() {
+                    push_searchable_piece(&mut output, input);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(content) = &parsed.content {
+        push_legacy_content(content, |text| {
+            push_searchable_piece(&mut output, &text);
+        });
+    }
+    for part in &parsed.parts {
+        if part.kind.as_deref() == Some("tool")
+            && let Some(state) = &part.state
+        {
+            append_tool_state_searchable(&mut output, state);
+        }
+    }
+    Some((parsed.role, output))
 }
 
 pub fn searchable_message(message: &Message) -> String {
@@ -802,5 +962,64 @@ mod tests {
         assert!(facets.has_subagent);
         assert!(facets.models.is_empty());
         assert_eq!(facets.files, vec!["readme.md".to_owned()]);
+    }
+
+    #[test]
+    fn cached_context_message_matches_searchable_message_across_variants() {
+        use crate::session::{ImagePart, PlanPart, StepPart, TextPart};
+
+        let mut msg = Message::new(
+            "m1".into(),
+            "assistant",
+            10,
+            vec![
+                Part::text("  hello 中文  ".into(), 10),
+                Part::Reasoning(TextPart {
+                    text: "  reason  ".into(),
+                    time_created: 11,
+                }),
+                Part::Plan(PlanPart {
+                    input: "  plan-step  ".into(),
+                    output: json!("ignored"),
+                    approval_status: "ok".into(),
+                    time_created: 12,
+                }),
+                Part::Image(ImagePart {
+                    mime_type: Some("image/png".into()),
+                    data: json!("abc"),
+                    time_created: 13,
+                }),
+                Part::StepStart(StepPart {
+                    time_created: 14,
+                    reason: Value::Null,
+                    tokens: Value::Null,
+                    cost: Value::Null,
+                }),
+                Part::event("custom".into(), json!({"k": 1}), 15),
+                Part::tool(
+                    "bash",
+                    "c1",
+                    json!({
+                        "arguments": {"b": 1, "a": 2},
+                        "output": "out-val",
+                        "error": "err-val",
+                        "prompt": "  sub prompt  "
+                    }),
+                    16,
+                ),
+            ],
+        );
+        msg.extra.insert(
+            "content".into(),
+            json!(["legacy-one", {"text": "legacy-two"}]),
+        );
+        msg.extra.insert("role".into(), json!("shadowed-role"));
+
+        let raw = serde_json::to_vec(&msg).unwrap();
+        let (role, body) = cached_context_message(&raw).unwrap();
+        assert_eq!(role, msg.role);
+        assert_eq!(body, searchable_message(&msg));
+        assert!(cached_context_message(b"{invalid").is_none());
+        assert!(cached_context_message(br#"{"role":"user"}"#).is_none());
     }
 }
