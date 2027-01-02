@@ -75,6 +75,7 @@ def isolated_environment(root: Path) -> dict[str, str]:
         "PI_ROAM_DATA_DIR": "sources/pi-roam",
         "GEMINI_CLI_HOME": "sources/gemini-cli",
         "DSH_HOME": "sources/dsh",
+        "DIMCODE_HOME": "sources/dim",
         "AGY_CONVERSATIONS_DIR": "sources/antigravity-cli/conversations",
         "DEEPCHAT_USER_DATA_DIR": "sources/deepchat",
         "CHERRY_STUDIO_USER_DATA_DIR": "sources/cherry",

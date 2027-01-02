@@ -2,7 +2,7 @@
 
 # Agent Dump
 
-A local AI session tool for individual developers and AI Agents. Find, read, export, and reuse conversations from 20 supported coding tools without modifying their source data.
+A local AI session tool for individual developers and AI Agents. Find, read, export, and reuse conversations from 21 supported coding tools without modifying their source data.
 
 [Usage guides](https://agent-dump.xingkaixin.me/guides/): export Codex or Claude Code sessions, search past decisions, hand context to an agent, create work reports, and save conversations to Obsidian. · [中文说明](README_zh.md)
 
@@ -69,6 +69,7 @@ Run `agent-dump providers --json` to check detected roots and supported formats 
 | **oh-my-pi** | `omp://<id>` | `XDG_DATA_HOME/omp/sessions` / `~/.omp/agent/sessions` | [Rules](docs/providers/README.md#pi-and-oh-my-pi) |
 | **Gemini CLI** | `gemini-cli://<id>` | `GEMINI_CLI_HOME/.gemini/tmp` / `~/.gemini/tmp` | [Guide](https://agent-dump.xingkaixin.me/guides/export-gemini-cli-sessions/) |
 | **DSH** | `dsh://<id>` | `DSH_HOME` / `~/.dsh` | [Rules](docs/providers/README.md#dsh) |
+| **Dim** | `dim://<id>` | `DIMCODE_HOME` / `~/.dimcode`, `~/.dimcode-alpha`, `~/.dimcode-nightly` (`rust/dimcode.sqlite`) | [Rules](docs/providers/dim.md) |
 | **DeepChat** | `deepchat://<id>` | `DEEPCHAT_USER_DATA_DIR` / DeepChat `app_db/agent.db` (unencrypted) | [Rules](docs/providers/README.md#deepchat) |
 | **Cherry Studio** | `cherry://topic-<id>`, `cherry://session-<id>` | `CHERRYSTUDIO_USER_DATA_DIR` / CherryStudio 2.x `Data/cherrystudio.sqlite` | [Guide](https://agent-dump.xingkaixin.me/guides/export-cherry-studio-conversations/) |
 | **MiniMax Code** | `minimax://<id>` | `MINIMAX_DATA_DIR` / `~/.minimax` (`v2/sqlite/runtime-state.sqlite`) | [Rules](docs/providers/minimax.md) |

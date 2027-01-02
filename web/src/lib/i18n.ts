@@ -57,6 +57,7 @@ export const providers = [
   { name: "oh-my-pi", example: "omp://019a0000-7000" },
   { name: "Gemini CLI", example: "gemini-cli://3f9a2c41" },
   { name: "DSH", example: "dsh://d5f0a2c1" },
+  { name: "Dim", example: "dim://7acac3c1-d916" },
   { name: "DeepChat", example: "deepchat://session-123" },
   { name: "Cherry Studio", example: "cherry://topic-123" },
   { name: "MiniMax Code", example: "minimax://session-123" },
@@ -477,7 +478,7 @@ export const ui: Record<Locale, UiStrings> = {
     ogLocale: "zh_CN",
     dir: "ltr",
     title: "Codex、Claude Code、Cursor 会话导出与搜索 | Agent Dump",
-    description: "免费开源、本地只读 CLI：将 Codex、Claude Code、Cursor、Gemini CLI 等 20 款 AI 编码工具的对话导出为 Markdown 或 JSON，支持全文搜索与上下文交接。",
+    description: "免费开源、本地只读 CLI：将 Codex、Claude Code、Cursor、Gemini CLI 等 21 款 AI 编码工具的对话导出为 Markdown 或 JSON，支持全文搜索与上下文交接。",
     softwareDescription: "面向个人开发者与 AI Agent 的本地会话 CLI。查找编码历史、读取对话、导出带来源的上下文并生成汇总报告。",
     websiteDescription: "使用 Agent Dump 查找、读取、导出和复用本地 AI 编码会话。",
     keywords:
@@ -780,7 +781,7 @@ export const ui: Record<Locale, UiStrings> = {
     ogLocale: "ja_JP",
     dir: "ltr",
     title: "Codex・Claude Codeの会話をエクスポート | Agent Dump",
-    description: "CodexやClaude Codeの対話をMarkdown・JSONにエクスポート。ローカルのAI履歴を検索し、文脈を再利用できる無料のオープンソースCLI。20種類のツールに対応し、元の記録は変更しません。",
+    description: "CodexやClaude Codeの対話をMarkdown・JSONにエクスポート。ローカルのAI履歴を検索し、文脈を再利用できる無料のオープンソースCLI。21種類のツールに対応し、元の記録は変更しません。",
     softwareDescription: "個人開発者と AI Agent のためのローカルセッション CLI。履歴の検索、対話の閲覧、出典付きの文脈のエクスポート、レポート作成に対応します。",
     websiteDescription: "Agent Dump でローカルの AI コーディング履歴を検索・閲覧・エクスポートして再利用。",
     keywords:

@@ -200,6 +200,16 @@ static REGISTRATIONS: &[Registration] = &[
     },
     Registration {
         info: ProviderInfo {
+            name: "dim",
+            display_name: "Dim",
+            scheme: "dim",
+            identifier_label: "<session_id>",
+            uri_prefixes: &[],
+        },
+        open: || Box::new(crate::providers::dim::Dim::open()),
+    },
+    Registration {
+        info: ProviderInfo {
             name: "deepchat",
             display_name: "DeepChat",
             scheme: "deepchat",
@@ -381,6 +391,7 @@ const ROOT_ENV_VARS: &[&str] = &[
     "PI_ROAM_DATA_DIR",
     "GEMINI_CLI_HOME",
     "DSH_HOME",
+    "DIMCODE_HOME",
     "DEEPCHAT_USER_DATA_DIR",
     "CHERRYSTUDIO_USER_DATA_DIR",
     "CHERRY_STUDIO_USER_DATA_DIR",

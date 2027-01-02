@@ -2,7 +2,7 @@
 
 # Agent Dump
 
-面向个人开发者与 AI Agent 的本地 AI 会话工具。查找、读取、导出和复用 20 款已支持编码工具的历史对话，严格只读，不修改会话源数据。
+面向个人开发者与 AI Agent 的本地 AI 会话工具。查找、读取、导出和复用 21 款已支持编码工具的历史对话，严格只读，不修改会话源数据。
 
 [使用说明](https://agent-dump.xingkaixin.me/zh/guides/)：导出 Codex 或 Claude Code 会话、搜索历史决策、交接 Agent 上下文、生成工作报告，以及保存到 Obsidian。 · [English README](README.md)
 
@@ -69,6 +69,7 @@ agent-dump mcp
 | **oh-my-pi** | `omp://<id>` | `XDG_DATA_HOME/omp/sessions` / `~/.omp/agent/sessions` | [读取规则](docs/providers/README.md#pi-与-oh-my-pi) |
 | **Gemini CLI** | `gemini-cli://<id>` | `GEMINI_CLI_HOME/.gemini/tmp` / `~/.gemini/tmp` | [导出指南](https://agent-dump.xingkaixin.me/zh/guides/export-gemini-cli-sessions/) |
 | **DSH** | `dsh://<id>` | `DSH_HOME` / `~/.dsh` | [读取规则](docs/providers/README.md#dsh-1) |
+| **Dim** | `dim://<id>` | `DIMCODE_HOME` / `~/.dimcode`、`~/.dimcode-alpha`、`~/.dimcode-nightly`（`rust/dimcode.sqlite`） | [读取规则](docs/providers/dim.md) |
 | **DeepChat** | `deepchat://<id>` | `DEEPCHAT_USER_DATA_DIR` / DeepChat `app_db/agent.db`（未加密库） | [读取规则](docs/providers/README.md#deepchat-1) |
 | **Cherry Studio** | `cherry://topic-<id>`、`cherry://session-<id>` | `CHERRYSTUDIO_USER_DATA_DIR` / CherryStudio 2.x `Data/cherrystudio.sqlite` | [导出指南](https://agent-dump.xingkaixin.me/zh/guides/export-cherry-studio-conversations/) |
 | **MiniMax Code** | `minimax://<id>` | `MINIMAX_DATA_DIR` / `~/.minimax`（`v2/sqlite/runtime-state.sqlite`） | [读取规则](docs/providers/minimax.md) |

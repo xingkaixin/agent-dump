@@ -84,6 +84,7 @@ def build_isolated_environment(root: Path, codex_home: Path) -> dict[str, str]:
         "PI_HOME": root / "pi",
         "GEMINI_CLI_HOME": root / "gemini-cli",
         "DSH_HOME": root / "dsh",
+        "DIMCODE_HOME": root / "dim",
         "AGY_CONVERSATIONS_DIR": root / "antigravity-cli" / "conversations",
     }
     for path in locations.values():
