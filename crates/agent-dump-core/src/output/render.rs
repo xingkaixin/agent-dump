@@ -38,9 +38,53 @@ pub(crate) fn unsafe_byte_len(bytes: &[u8], i: usize) -> usize {
     }
 }
 
+#[inline]
+const fn zero_lanes(v: u64) -> u64 {
+    const LO7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    !(((v & LO7) + LO7) | v) & HI
+}
+
+#[inline]
+pub(crate) fn chunk_has_unsafe(bytes: &[u8], base: usize, word: u64) -> bool {
+    const TOP3: u64 = 0xE0E0_E0E0_E0E0_E0E0;
+    const LF: u64 = 0x0A0A_0A0A_0A0A_0A0A;
+    const TAB: u64 = 0x0909_0909_0909_0909;
+    const DEL: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    const C2: u64 = 0xC2C2_C2C2_C2C2_C2C2;
+    const D8: u64 = 0xD8D8_D8D8_D8D8_D8D8;
+    const E2: u64 = 0xE2E2_E2E2_E2E2_E2E2;
+
+    // UTF-8 continuation bytes (0x80..=0xBF) never equal any unsafe trigger
+    // byte, so lane-exact 8-byte scans stay valid across arbitrary UTF-8.
+    let ctrl = zero_lanes(word & TOP3)
+        & !zero_lanes(word ^ LF)
+        & !zero_lanes(word ^ TAB);
+    if (ctrl | zero_lanes(word ^ DEL)) != 0 {
+        return true;
+    }
+    let mut multi =
+        zero_lanes(word ^ C2) | zero_lanes(word ^ D8) | zero_lanes(word ^ E2);
+    while multi != 0 {
+        let lane = (multi.trailing_zeros() / 8) as usize;
+        if unsafe_byte_len(bytes, base + lane) != 0 {
+            return true;
+        }
+        multi &= multi - 1;
+    }
+    false
+}
+
 pub(crate) fn has_unsafe_body_char(text: &str) -> bool {
     let bytes = text.as_bytes();
     let mut i = 0;
+    while i + 8 <= bytes.len() {
+        let word = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        if chunk_has_unsafe(bytes, i, word) {
+            return true;
+        }
+        i += 8;
+    }
     while i < bytes.len() {
         if unsafe_byte_len(bytes, i) != 0 {
             return true;
@@ -59,6 +103,12 @@ fn visit_safe_body<E>(
     text: &str,
     mut emit: impl FnMut(&str) -> Result<(), E>,
 ) -> Result<(), E> {
+    if !has_unsafe_body_char(text) {
+        if !text.is_empty() {
+            emit(text)?;
+        }
+        return Ok(());
+    }
     let bytes = text.as_bytes();
     let len = bytes.len();
     let mut start = 0;
@@ -215,32 +265,79 @@ pub fn head(
     output
 }
 
+fn write_reader_message_raw(
+    message: &crate::session::Message,
+    expanded: bool,
+    out: &mut Vec<u8>,
+) {
+    out.clear();
+    let mut wrote_text = false;
+    for part in &message.parts {
+        if let Some(content) = part.content() {
+            let trimmed = content.trim();
+            if !trimmed.is_empty() {
+                if wrote_text {
+                    out.extend_from_slice(b"\n\n");
+                }
+                out.extend_from_slice(trimmed.as_bytes());
+                wrote_text = true;
+            }
+        }
+    }
+    if message.extra.contains_key("content") {
+        for text in crate::query::transcript::legacy_texts(message) {
+            if wrote_text {
+                out.extend_from_slice(b"\n\n");
+            }
+            out.extend_from_slice(text.as_bytes());
+            wrote_text = true;
+        }
+    }
+    for part in &message.parts {
+        if let Part::Tool(tool) = part {
+            out.extend_from_slice(b"\n\n[");
+            out.extend_from_slice(tool.tool.as_bytes());
+            if !expanded {
+                out.extend_from_slice(" …".as_bytes());
+            }
+            out.push(b']');
+            if expanded {
+                out.push(b'\n');
+                serde_json::to_writer_pretty(&mut *out, &tool.state).unwrap();
+            }
+        }
+    }
+}
+
+pub fn reader_message_with_scratch<'a>(
+    message: &crate::session::Message,
+    expanded: bool,
+    raw_buf: &'a mut Vec<u8>,
+    safe_buf: &'a mut String,
+) -> &'a str {
+    write_reader_message_raw(message, expanded, raw_buf);
+    let raw =
+        std::str::from_utf8(raw_buf).expect("reader_message emits valid UTF-8");
+    if !has_unsafe_body_char(raw) {
+        return raw;
+    }
+    safe_buf.clear();
+    push_safe_body(safe_buf, raw);
+    safe_buf.as_str()
+}
+
 pub fn reader_message(
     message: &crate::session::Message,
     expanded: bool,
 ) -> String {
-    let mut body =
-        crate::query::transcript::message_texts(message).join("\n\n");
-    for part in &message.parts {
-        if let Part::Tool(tool) = part {
-            write!(
-                body,
-                "\n\n[{}{}]",
-                tool.tool,
-                if expanded { "" } else { " …" }
-            )
-            .unwrap();
-            if expanded {
-                write!(
-                    body,
-                    "\n{}",
-                    serde_json::to_string_pretty(&tool.state).unwrap()
-                )
-                .unwrap();
-            }
-        }
+    let mut raw_buf = Vec::new();
+    write_reader_message_raw(message, expanded, &mut raw_buf);
+    let raw =
+        String::from_utf8(raw_buf).expect("reader_message emits valid UTF-8");
+    if !has_unsafe_body_char(&raw) {
+        return raw;
     }
-    safe_body(&body)
+    safe_body(&raw)
 }
 
 pub fn context(
@@ -251,6 +348,16 @@ pub fn context(
     let mut output =
         format!("# Session Context\n\n- URI: `{}`\n\n", safe_line(uri));
     context_messages(&mut output, data, range);
+    output
+}
+
+pub fn context_entries(uri: &str, entries: &[(usize, &str, &str)]) -> String {
+    let mut output =
+        format!("# Session Context\n\n- URI: `{}`\n\n", safe_line(uri));
+    for &(position, role, searchable) in entries {
+        writeln!(output, "## {position}. {}\n", safe_line(role)).unwrap();
+        writeln!(output, "{}\n", safe_body(searchable)).unwrap();
+    }
     output
 }
 
@@ -1074,5 +1181,107 @@ mod tests {
         assert!(output.contains("## 4. Assistant\n\nfrom arguments message\n"));
         assert!(output.contains("## 5. Assistant\n\n{\n  \"task\": \"inspect\",\n  \"depth\": 2\n}\n"));
         assert!(output.ends_with("## 6. Assistant\n\nstring fallbackprompt\n"));
+    }
+
+    #[test]
+    fn swar_has_unsafe_matches_unsafe_char_across_all_unicode_and_offsets() {
+        let mut buf = [0u8; 4];
+        for cp in 0u32..=0x10_FFFF {
+            let Some(ch) = char::from_u32(cp) else {
+                continue;
+            };
+            let encoded = ch.encode_utf8(&mut buf);
+            assert_eq!(
+                has_unsafe_body_char(encoded),
+                unsafe_char(ch),
+                "mismatch at U+{cp:04X}"
+            );
+        }
+        for pad in 0..16 {
+            let prefix_ascii = "a".repeat(pad);
+            let prefix_cjk = "中".repeat(pad);
+            for (sample, expected) in [
+                ("\n\x0b", true),
+                ("\t\x08", true),
+                ("\n\x00", true),
+                ("\x7e\x7f", true),
+                ("\u{00a0}\u{009f}", true),
+                ("\u{00a0}中文😺—…\n\t", false),
+                ("\u{2028}\u{2029}\u{feff}", false),
+                ("\u{202e}", true),
+                ("\u{061c}", true),
+                ("\u{2066}", true),
+            ] {
+                let s1 = format!("{prefix_ascii}{sample}tail");
+                let s2 = format!("{prefix_cjk}{sample}尾");
+                assert_eq!(
+                    has_unsafe_body_char(&s1),
+                    expected,
+                    "ascii pad={pad} sample={sample:?}"
+                );
+                assert_eq!(
+                    has_unsafe_body_char(&s2),
+                    expected,
+                    "cjk pad={pad} sample={sample:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reader_message_and_scratch_preserve_exact_output_with_tools_and_legacy()
+    {
+        use crate::session::{Message, PlanPart, TextPart};
+
+        let mut msg = Message::new(
+            "m1".into(),
+            "assistant",
+            1,
+            vec![
+                Part::text("  hello\x00world  ".into(), 1),
+                Part::Reasoning(TextPart {
+                    text: "  think\u{202e}ing  ".into(),
+                    time_created: 2,
+                }),
+                Part::Plan(PlanPart {
+                    input: "  step 1  ".into(),
+                    output: serde_json::Value::Null,
+                    approval_status: "approved".into(),
+                    time_created: 3,
+                }),
+                Part::tool(
+                    "bash",
+                    "c1",
+                    serde_json::json!({"cmd": "ls", "out": "ok\x07"}),
+                    4,
+                ),
+            ],
+        );
+        msg.extra
+            .insert("content".into(), serde_json::json!("legacy\tline"));
+
+        let mut raw_buf = Vec::new();
+        let mut safe_buf = String::new();
+        for expanded in [false, true] {
+            let owned = reader_message(&msg, expanded);
+            let borrowed = reader_message_with_scratch(
+                &msg,
+                expanded,
+                &mut raw_buf,
+                &mut safe_buf,
+            );
+            assert_eq!(owned, borrowed);
+            assert!(owned.contains("helloworld\n\nthinking\n\nstep 1"));
+            assert!(owned.contains("legacy\tline"));
+            assert!(!has_unsafe_body_char(&owned));
+        }
+
+        let tool_only = Message::new(
+            "m2".into(),
+            "assistant",
+            1,
+            vec![Part::tool("read", "c2", serde_json::json!({"p": "a"}), 1)],
+        );
+        assert!(reader_message(&tool_only, true).starts_with("\n\n[read]\n{"));
     }
 }
