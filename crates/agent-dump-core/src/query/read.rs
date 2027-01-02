@@ -3,12 +3,14 @@ use crate::query::{context, text, transcript};
 use crate::session::{Message, Part, SessionData, timestamp::Timestamp};
 use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write;
 
 const CACHE_MIN_BYTES: usize = 4096;
-const CHECKPOINT_MIN_BYTES: usize = 32_768;
-const CHECKPOINT_STRIDE: usize = 16_384;
+pub const CHECKPOINT_MIN_BYTES: usize = 32_768;
+pub const CHECKPOINT_STRIDE: usize = 4_096;
+const DETAILS_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const DETAILS_CACHE_SINGLE_MAX_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -178,7 +180,14 @@ struct SegmentInfo {
     safe_chars: usize,
     all_safe_ascii: bool,
     has_unsafe: bool,
-    checkpoints: Vec<(usize, usize)>,
+    // Byte offset of safe char `(idx + 1) * CHECKPOINT_STRIDE`.
+    checkpoints: Vec<usize>,
+}
+
+struct CachedDetailsBody {
+    body: String,
+    info: SegmentInfo,
+    bytes: usize,
 }
 
 /// Reusable per-session index of segment lengths and UTF-8 checkpoints so
@@ -187,6 +196,9 @@ struct SegmentInfo {
 pub struct ReadCache {
     visible: HashMap<usize, Vec<SegmentInfo>>,
     details_plain: HashMap<usize, Vec<SegmentInfo>>,
+    details_rendered: HashMap<usize, CachedDetailsBody>,
+    details_rendered_order: VecDeque<usize>,
+    details_rendered_bytes: usize,
     // Per-message cleanliness state for unfiltered visible segments:
     // 0 = unknown, 1 = clean (no unsafe bytes), 2 = contains unsafe bytes.
     visible_clean: Vec<u8>,
@@ -210,22 +222,234 @@ impl ReadCache {
             *slot = if clean { 1 } else { 2 };
         }
     }
+
+    fn get_details_rendered(
+        &mut self,
+        msg_idx: usize,
+    ) -> Option<&CachedDetailsBody> {
+        if !self.details_rendered.contains_key(&msg_idx) {
+            return None;
+        }
+        if self.details_rendered_order.back() != Some(&msg_idx)
+            && let Some(pos) = self
+                .details_rendered_order
+                .iter()
+                .position(|&idx| idx == msg_idx)
+        {
+            self.details_rendered_order.remove(pos);
+            self.details_rendered_order.push_back(msg_idx);
+        }
+        self.details_rendered.get(&msg_idx)
+    }
+
+    fn insert_details_rendered(
+        &mut self,
+        msg_idx: usize,
+        body: String,
+        info: SegmentInfo,
+    ) -> Result<&CachedDetailsBody, (String, SegmentInfo)> {
+        let bytes = body.len().saturating_add(
+            info.checkpoints.len() * std::mem::size_of::<usize>(),
+        );
+        if bytes > DETAILS_CACHE_SINGLE_MAX_BYTES {
+            return Err((body, info));
+        }
+        if let Some(old) = self.details_rendered.remove(&msg_idx) {
+            self.details_rendered_bytes =
+                self.details_rendered_bytes.saturating_sub(old.bytes);
+            if let Some(pos) = self
+                .details_rendered_order
+                .iter()
+                .position(|&idx| idx == msg_idx)
+            {
+                self.details_rendered_order.remove(pos);
+            }
+        }
+        if bytes > DETAILS_CACHE_MAX_BYTES {
+            // Retain at most one oversized rendered tool message so sequential
+            // pagination does not thrash while keeping memory bounded.
+            self.details_rendered.clear();
+            self.details_rendered_order.clear();
+            self.details_rendered_bytes = 0;
+        } else {
+            while !self.details_rendered_order.is_empty()
+                && self.details_rendered_bytes.saturating_add(bytes)
+                    > DETAILS_CACHE_MAX_BYTES
+            {
+                if let Some(evicted_idx) =
+                    self.details_rendered_order.pop_front()
+                    && let Some(evicted) =
+                        self.details_rendered.remove(&evicted_idx)
+                {
+                    self.details_rendered_bytes = self
+                        .details_rendered_bytes
+                        .saturating_sub(evicted.bytes);
+                }
+            }
+        }
+        self.details_rendered_bytes =
+            self.details_rendered_bytes.saturating_add(bytes);
+        self.details_rendered_order.push_back(msg_idx);
+        self.details_rendered
+            .insert(msg_idx, CachedDetailsBody { body, info, bytes });
+        Ok(&self.details_rendered[&msg_idx])
+    }
 }
 
-pub struct StoredSegment {
-    pub text: String,
+pub fn request_is_details(request: &Request) -> Option<bool> {
+    match request {
+        Request::Start(options) => Some(options.details),
+        Request::Continue(raw) => {
+            Cursor::decode(raw).map(|cursor| cursor.options.details)
+        }
+    }
+}
+
+pub fn date_utc_bounds(
+    since: Option<Date>,
+    until: Option<Date>,
+) -> (Option<i64>, Option<i64>) {
+    let zone = jiff::tz::TimeZone::system();
+    let since_lo = since.and_then(|date| {
+        (1900..=9000)
+            .contains(&date.year())
+            .then_some(date)
+            .and_then(|date| {
+                zone.to_ambiguous_timestamp(date.at(0, 0, 0, 0))
+                    .earlier()
+                    .ok()
+                    .map(jiff::Timestamp::as_microsecond)
+            })
+    });
+    let until_hi_excl = until.and_then(|date| {
+        (1900..=9000)
+            .contains(&date.year())
+            .then_some(date)
+            .and_then(|date| {
+                let next = date.tomorrow().ok()?;
+                zone.to_ambiguous_timestamp(next.at(0, 0, 0, 0))
+                    .later()
+                    .ok()
+                    .map(jiff::Timestamp::as_microsecond)
+            })
+    });
+    (since_lo, until_hi_excl)
+}
+
+pub struct SegmentMeta {
+    pub safe_chars: usize,
+    pub all_safe_ascii: bool,
+    pub has_unsafe: bool,
+    pub checkpoints: Vec<u32>,
+}
+
+pub fn analyze_for_store(text: &str, build_checkpoints: bool) -> SegmentMeta {
+    let info = analyze_segment(text, build_checkpoints);
+    SegmentMeta {
+        safe_chars: info.safe_chars,
+        all_safe_ascii: info.all_safe_ascii,
+        has_unsafe: info.has_unsafe,
+        checkpoints: info
+            .checkpoints
+            .into_iter()
+            .filter_map(|cp| u32::try_from(cp).ok())
+            .collect(),
+    }
+}
+
+pub fn analyze_already_safe_for_store(
+    text: &str,
+    build_checkpoints: bool,
+) -> SegmentMeta {
+    let info = analyze_already_safe(text, build_checkpoints);
+    SegmentMeta {
+        safe_chars: info.safe_chars,
+        all_safe_ascii: info.all_safe_ascii,
+        has_unsafe: false,
+        checkpoints: info
+            .checkpoints
+            .into_iter()
+            .filter_map(|cp| u32::try_from(cp).ok())
+            .collect(),
+    }
+}
+
+pub fn has_unsafe_bytes_fast(text: &str) -> bool {
+    has_unsafe_bytes(text)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Prefilter {
+    Skip,
+    Check,
+}
+
+pub struct IndexedSegmentMeta {
     pub time_micros: Option<i64>,
+    pub byte_len: u32,
+    pub safe_chars: usize,
+    pub all_safe_ascii: bool,
+    pub has_unsafe: bool,
+    pub checkpoints: Vec<u32>,
 }
 
-pub enum StoredMessage {
-    Visible {
-        role: String,
-        segments: Vec<StoredSegment>,
+pub enum IndexedMessage<'a> {
+    SmallVisible {
+        role: &'a str,
+        has_unsafe: bool,
+        segments: Vec<(&'a str, Option<i64>)>,
     },
-    Details {
+    LargeVisible {
         role: String,
-        safe_body: String,
+        segments: Vec<IndexedSegmentMeta>,
     },
+    SmallDetails {
+        role: &'a str,
+        safe_body: &'a str,
+        safe_chars: usize,
+        all_safe_ascii: bool,
+    },
+    LargeDetails {
+        role: String,
+        byte_len: u32,
+        safe_chars: usize,
+        all_safe_ascii: bool,
+        checkpoints: Vec<u32>,
+    },
+}
+
+pub enum IndexedStoreError {
+    Corrupt,
+    Other(crate::Error),
+}
+
+pub enum IndexedPageError {
+    Corrupt,
+    Query(crate::Error),
+}
+
+pub trait IndexedReadStore {
+    fn prefilter(
+        &self,
+        msg_idx: usize,
+        wanted_role: Option<&str>,
+        date_bounds: Option<(Option<i64>, Option<i64>)>,
+    ) -> Prefilter;
+
+    fn load_message(
+        &mut self,
+        msg_idx: usize,
+        order: Order,
+    ) -> Result<IndexedMessage<'_>, IndexedStoreError>;
+
+    fn read_segment_bytes(
+        &mut self,
+        msg_idx: usize,
+        seg_idx: usize,
+        byte_start: u32,
+        byte_len: u32,
+        out: &mut Vec<u8>,
+    ) -> Result<(), IndexedStoreError>;
 }
 
 #[inline]
@@ -276,20 +500,29 @@ fn utf8_char_step(bytes: &[u8], i: usize) -> (usize, bool) {
     (4, true)
 }
 
+#[inline]
+const fn count_utf8_chars_word(word: u64) -> usize {
+    const HI: u64 = 0x8080_8080_8080_8080;
+    // UTF-8 continuation bytes match 10xxxxxx (bit 7 = 1, bit 6 = 0).
+    let cont = (word & HI) & !(word << 1);
+    8 - cont.count_ones() as usize
+}
+
+#[inline]
+const fn utf8_lead_len(b: u8) -> usize {
+    if b < 0x80 {
+        1
+    } else if b < 0xE0 {
+        2
+    } else if b < 0xF0 {
+        3
+    } else {
+        4
+    }
+}
+
 fn has_unsafe_bytes(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    if all_safe_ascii(bytes) {
-        return false;
-    }
-    let mut i = 0;
-    while i < bytes.len() {
-        let (step, safe) = utf8_char_step(bytes, i);
-        if !safe {
-            return true;
-        }
-        i += step;
-    }
-    false
+    render::has_unsafe_body_char(text)
 }
 
 fn has_any_safe_char(text: &str) -> bool {
@@ -305,16 +538,50 @@ fn has_any_safe_char(text: &str) -> bool {
     false
 }
 
-fn analyze_segment(text: &str, build_checkpoints: bool) -> SegmentInfo {
-    let bytes = text.as_bytes();
-    if all_safe_ascii(bytes) {
-        return SegmentInfo {
-            safe_chars: bytes.len(),
-            all_safe_ascii: true,
-            has_unsafe: false,
-            checkpoints: Vec::new(),
-        };
+fn analyze_clean_utf8(bytes: &[u8], build_checkpoints: bool) -> SegmentInfo {
+    let want_checkpoints =
+        build_checkpoints && bytes.len() >= CHECKPOINT_MIN_BYTES;
+    let mut checkpoints = Vec::new();
+    let mut safe_chars = 0usize;
+    let mut next_cp = CHECKPOINT_STRIDE;
+    let mut i = 0usize;
+    while i + 8 <= bytes.len() {
+        let word = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        let chunk_chars = count_utf8_chars_word(word);
+        if want_checkpoints && safe_chars + chunk_chars > next_cp {
+            for j in 0..8 {
+                if (bytes[i + j] & 0xC0) != 0x80 {
+                    if safe_chars == next_cp {
+                        checkpoints.push(i + j);
+                        next_cp += CHECKPOINT_STRIDE;
+                    }
+                    safe_chars += 1;
+                }
+            }
+        } else {
+            safe_chars += chunk_chars;
+        }
+        i += 8;
     }
+    while i < bytes.len() {
+        if (bytes[i] & 0xC0) != 0x80 {
+            if want_checkpoints && safe_chars == next_cp {
+                checkpoints.push(i);
+                next_cp += CHECKPOINT_STRIDE;
+            }
+            safe_chars += 1;
+        }
+        i += 1;
+    }
+    SegmentInfo {
+        safe_chars,
+        all_safe_ascii: false,
+        has_unsafe: false,
+        checkpoints,
+    }
+}
+
+fn analyze_unsafe_utf8(bytes: &[u8], build_checkpoints: bool) -> SegmentInfo {
     let want_checkpoints =
         build_checkpoints && bytes.len() >= CHECKPOINT_MIN_BYTES;
     let mut checkpoints = Vec::new();
@@ -326,7 +593,7 @@ fn analyze_segment(text: &str, build_checkpoints: bool) -> SegmentInfo {
         let (step, safe) = utf8_char_step(bytes, i);
         if safe {
             if want_checkpoints && safe_chars == next_cp {
-                checkpoints.push((safe_chars, i));
+                checkpoints.push(i);
                 next_cp += CHECKPOINT_STRIDE;
             }
             safe_chars += 1;
@@ -343,6 +610,214 @@ fn analyze_segment(text: &str, build_checkpoints: bool) -> SegmentInfo {
     }
 }
 
+fn analyze_segment(text: &str, build_checkpoints: bool) -> SegmentInfo {
+    let bytes = text.as_bytes();
+    if all_safe_ascii(bytes) {
+        return SegmentInfo {
+            safe_chars: bytes.len(),
+            all_safe_ascii: true,
+            has_unsafe: false,
+            checkpoints: Vec::new(),
+        };
+    }
+    let want_checkpoints =
+        build_checkpoints && bytes.len() >= CHECKPOINT_MIN_BYTES;
+    let mut checkpoints = Vec::new();
+    let mut safe_chars = 0usize;
+    let mut next_cp = CHECKPOINT_STRIDE;
+    let mut i = 0usize;
+    while i + 8 <= bytes.len() {
+        let word = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        if render::chunk_has_unsafe(bytes, i, word) {
+            return analyze_unsafe_utf8(bytes, build_checkpoints);
+        }
+        let chunk_chars = count_utf8_chars_word(word);
+        if want_checkpoints && safe_chars + chunk_chars > next_cp {
+            for j in 0..8 {
+                if (bytes[i + j] & 0xC0) != 0x80 {
+                    if safe_chars == next_cp {
+                        checkpoints.push(i + j);
+                        next_cp += CHECKPOINT_STRIDE;
+                    }
+                    safe_chars += 1;
+                }
+            }
+        } else {
+            safe_chars += chunk_chars;
+        }
+        i += 8;
+    }
+    while i < bytes.len() && (bytes[i] & 0xC0) == 0x80 {
+        i += 1;
+    }
+    while i < bytes.len() {
+        let (step, safe) = utf8_char_step(bytes, i);
+        if !safe {
+            return analyze_unsafe_utf8(bytes, build_checkpoints);
+        }
+        if want_checkpoints && safe_chars == next_cp {
+            checkpoints.push(i);
+            next_cp += CHECKPOINT_STRIDE;
+        }
+        safe_chars += 1;
+        i += step;
+    }
+    SegmentInfo {
+        safe_chars,
+        all_safe_ascii: false,
+        has_unsafe: false,
+        checkpoints,
+    }
+}
+
+fn analyze_already_safe(text: &str, build_checkpoints: bool) -> SegmentInfo {
+    let bytes = text.as_bytes();
+    if text.is_ascii() {
+        return SegmentInfo {
+            safe_chars: bytes.len(),
+            all_safe_ascii: true,
+            has_unsafe: false,
+            checkpoints: Vec::new(),
+        };
+    }
+    analyze_clean_utf8(bytes, build_checkpoints)
+}
+
+fn skip_clean_utf8_chars(bytes: &[u8], skip: usize) -> Option<usize> {
+    if skip == 0 {
+        return Some(0);
+    }
+    let mut seen_leads = 0usize;
+    let mut i = 0usize;
+    // Stop strictly before `seen_leads + chunk == skip` so we never land mid-char
+    // past the target character's lead byte.
+    while i + 8 <= bytes.len() {
+        let word = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        let chunk_chars = count_utf8_chars_word(word);
+        if seen_leads + chunk_chars < skip {
+            seen_leads += chunk_chars;
+            i += 8;
+        } else {
+            break;
+        }
+    }
+    while i < bytes.len() && (bytes[i] & 0xC0) == 0x80 {
+        i += 1;
+    }
+    while seen_leads < skip {
+        if i >= bytes.len() {
+            return None;
+        }
+        i += utf8_lead_len(bytes[i]);
+        seen_leads += 1;
+    }
+    Some(i)
+}
+
+fn push_safe_slice_from(
+    out: &mut String,
+    text: &str,
+    has_unsafe: bool,
+    rel_start: usize,
+    rel_end: usize,
+) -> bool {
+    if rel_start >= rel_end {
+        return true;
+    }
+    if !has_unsafe {
+        if text.is_ascii() {
+            if rel_end > text.len() {
+                return false;
+            }
+            out.push_str(&text[rel_start..rel_end]);
+            return true;
+        }
+        let bytes = text.as_bytes();
+        let Some(start_byte) = skip_clean_utf8_chars(bytes, rel_start) else {
+            return false;
+        };
+        let Some(rel_end_byte) =
+            skip_clean_utf8_chars(&bytes[start_byte..], rel_end - rel_start)
+        else {
+            return false;
+        };
+        out.push_str(&text[start_byte..start_byte + rel_end_byte]);
+        return true;
+    }
+    let bytes = text.as_bytes();
+    let mut cur_char = 0usize;
+    let mut i = 0usize;
+    while cur_char < rel_start && i < bytes.len() {
+        let (step, safe) = utf8_char_step(bytes, i);
+        if safe {
+            cur_char += 1;
+        }
+        i += step;
+    }
+    if cur_char < rel_start {
+        return false;
+    }
+    let mut run_start = None;
+    while cur_char < rel_end && i < bytes.len() {
+        let (step, safe) = utf8_char_step(bytes, i);
+        if safe {
+            run_start.get_or_insert(i);
+            cur_char += 1;
+        } else if let Some(start) = run_start.take() {
+            out.push_str(&text[start..i]);
+        }
+        i += step;
+    }
+    if let Some(start) = run_start {
+        out.push_str(&text[start..i]);
+    }
+    cur_char == rel_end
+}
+
+#[inline]
+fn checkpoint_floor(
+    checkpoints: &[usize],
+    target_char: usize,
+) -> (usize, usize) {
+    let k = target_char / CHECKPOINT_STRIDE;
+    if k == 0 || checkpoints.is_empty() {
+        (0, 0)
+    } else {
+        let idx = (k - 1).min(checkpoints.len() - 1);
+        ((idx + 1) * CHECKPOINT_STRIDE, checkpoints[idx])
+    }
+}
+
+#[inline]
+fn checkpoint_floor_u32(
+    checkpoints: &[u32],
+    target_char: usize,
+) -> (usize, usize) {
+    let k = target_char / CHECKPOINT_STRIDE;
+    if k == 0 || checkpoints.is_empty() {
+        (0, 0)
+    } else {
+        let idx = (k - 1).min(checkpoints.len() - 1);
+        ((idx + 1) * CHECKPOINT_STRIDE, checkpoints[idx] as usize)
+    }
+}
+
+#[inline]
+fn checkpoint_ceil_u32(
+    checkpoints: &[u32],
+    end_char: usize,
+    byte_len: usize,
+) -> usize {
+    if end_char == 0 {
+        return 0;
+    }
+    let k_hi = end_char.div_ceil(CHECKPOINT_STRIDE);
+    checkpoints
+        .get(k_hi - 1)
+        .copied()
+        .map_or(byte_len, |cp| cp as usize)
+}
+
 fn push_safe_slice(
     out: &mut String,
     text: &str,
@@ -357,70 +832,30 @@ fn push_safe_slice(
         out.push_str(&text[start_char..end_char]);
         return;
     }
-    let bytes = text.as_bytes();
-    let (mut cur_char, mut i) = if info.checkpoints.is_empty() {
-        (0, 0)
-    } else {
-        let idx = info.checkpoints.partition_point(|&(c, _)| c <= start_char);
-        if idx == 0 {
-            (0, 0)
-        } else {
-            info.checkpoints[idx - 1]
-        }
-    };
-    while cur_char < start_char && i < bytes.len() {
-        let (step, safe) = utf8_char_step(bytes, i);
-        if safe {
-            cur_char += 1;
-        }
-        i += step;
-    }
-    let mut run_start = None;
-    while cur_char < end_char && i < bytes.len() {
-        let (step, safe) = utf8_char_step(bytes, i);
-        if safe {
-            run_start.get_or_insert(i);
-            cur_char += 1;
-        } else if let Some(start) = run_start.take() {
-            out.push_str(&text[start..i]);
-        }
-        i += step;
-    }
-    if let Some(start) = run_start {
-        out.push_str(&text[start..i]);
-    }
+    let (base_char, base_byte) =
+        checkpoint_floor(&info.checkpoints, start_char);
+    let _ = push_safe_slice_from(
+        out,
+        &text[base_byte..],
+        info.has_unsafe,
+        start_char - base_char,
+        end_char - base_char,
+    );
 }
 
-fn slice_already_safe(body: &str, start_char: usize, take: usize) -> String {
-    if body.is_ascii() {
-        let end = start_char.saturating_add(take).min(body.len());
-        return body[start_char..end].to_owned();
+fn slice_already_safe_with_info(
+    body: &str,
+    info: &SegmentInfo,
+    start_char: usize,
+    take: usize,
+) -> String {
+    let end_char = start_char.saturating_add(take).min(info.safe_chars);
+    if start_char >= end_char {
+        return String::new();
     }
-    let mut start_byte = body.len();
-    let mut end_byte = body.len();
-    let target_end = start_char.saturating_add(take);
-    for (idx, (byte_idx, _)) in body.char_indices().enumerate() {
-        if idx == start_char {
-            start_byte = byte_idx;
-        }
-        if idx == target_end {
-            end_byte = byte_idx;
-            break;
-        }
-    }
-    if start_byte >= end_byte {
-        String::new()
-    } else {
-        body[start_byte..end_byte].to_owned()
-    }
-}
-
-fn char_count_fast(text: &str) -> usize {
-    if text.is_ascii() {
-        text.len()
-    } else {
-        text.chars().count()
-    }
+    let mut out = String::with_capacity(end_char - start_char);
+    push_safe_slice(&mut out, body, info, start_char, end_char);
+    out
 }
 
 fn timestamp_from_millis(
@@ -652,6 +1087,7 @@ struct PageStepCtx<'a> {
     zh: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_segment_slice(
     role: &str,
     all_segments: &[(&str, Option<Timestamp>)],
@@ -659,48 +1095,61 @@ fn eval_segment_slice(
     step: &PageStepCtx<'_>,
     cache_slot: Option<&mut HashMap<usize, Vec<SegmentInfo>>>,
     msg_idx: usize,
+    pre_matched: bool,
+    known_clean: Option<bool>,
     scratch_clean: &mut String,
 ) -> crate::Result<StepOutcome> {
     let date_filtered = step.since_date.is_some() || step.until_date.is_some();
-    let mut kept_indices = Vec::with_capacity(all_segments.len());
-    let mut raw_refs = Vec::with_capacity(all_segments.len());
-    for (seg_idx, &(seg_text, time)) in all_segments.iter().enumerate() {
-        if date_filtered
-            && !date_matches(
-                time.map(Timestamp::local_date),
-                step.since_date,
-                step.until_date,
-            )
-        {
-            continue;
+    let kept_indices: Vec<usize> = if pre_matched {
+        (0..all_segments.len()).collect()
+    } else {
+        let mut kept = Vec::with_capacity(all_segments.len());
+        let mut raw_refs = Vec::with_capacity(all_segments.len());
+        for (seg_idx, &(seg_text, time)) in all_segments.iter().enumerate() {
+            if date_filtered
+                && !date_matches(
+                    time.map(Timestamp::local_date),
+                    step.since_date,
+                    step.until_date,
+                )
+            {
+                continue;
+            }
+            kept.push(seg_idx);
+            raw_refs.push(seg_text);
         }
-        kept_indices.push(seg_idx);
-        raw_refs.push(seg_text);
-    }
-
-    let non_empty = segments_non_empty(&raw_refs);
-    let matched = non_empty
-        && step.matcher.is_none_or(|m| {
-            let cached = (!date_filtered)
-                .then(|| {
-                    cache_slot
-                        .as_deref()
-                        .and_then(|c| c.get(&msg_idx))
-                        .map(Vec::as_slice)
-                })
-                .flatten();
-            segments_match_query(m, &raw_refs, cached, scratch_clean)
-        });
-    if !matched {
-        if step.offset != 0 {
-            return Err(t("READ_CURSOR_INVALID", step.zh, &[]).into());
+        let non_empty = segments_non_empty(&raw_refs);
+        let matched = non_empty
+            && step.matcher.is_none_or(|m| {
+                let cached = (!date_filtered)
+                    .then(|| {
+                        cache_slot
+                            .as_deref()
+                            .and_then(|c| c.get(&msg_idx))
+                            .map(Vec::as_slice)
+                    })
+                    .flatten();
+                segments_match_query(m, &raw_refs, cached, scratch_clean)
+            });
+        if !matched {
+            if step.offset != 0 {
+                return Err(t("READ_CURSOR_INVALID", step.zh, &[]).into());
+            }
+            return Ok(StepOutcome::Skip);
         }
-        return Ok(StepOutcome::Skip);
-    }
+        kept
+    };
     if step.lookahead && step.offset == 0 {
         return Ok(StepOutcome::StopHere);
     }
 
+    let analyze_one = |s: &str, want_cp: bool| {
+        if known_clean == Some(true) {
+            analyze_already_safe(s, want_cp)
+        } else {
+            analyze_segment(s, want_cp)
+        }
+    };
     let raw_bytes: usize = all_segments.iter().map(|(s, _)| s.len()).sum();
     let owned_infos;
     let all_infos: Option<&[SegmentInfo]> = if let Some(map) = cache_slot
@@ -709,7 +1158,7 @@ fn eval_segment_slice(
         Some(map.entry(msg_idx).or_insert_with(|| {
             all_segments
                 .iter()
-                .map(|(s, _)| analyze_segment(s, true))
+                .map(|(s, _)| analyze_one(s, true))
                 .collect()
         }))
     } else {
@@ -727,7 +1176,7 @@ fn eval_segment_slice(
         } else {
             owned_infos = kept_indices
                 .iter()
-                .map(|&idx| analyze_segment(all_segments[idx].0, false))
+                .map(|&idx| analyze_one(all_segments[idx].0, false))
                 .collect::<Vec<_>>();
             kept_indices
                 .iter()
@@ -754,7 +1203,11 @@ fn eval_segment_slice(
         step.remaining,
         include_spans,
     );
-    let length = char_count_fast(&text);
+    let length = step
+        .offset
+        .saturating_add(step.remaining)
+        .min(total_chars)
+        .saturating_sub(step.offset);
     let end = step.offset + length;
     Ok(StepOutcome::Emitted(Fragment {
         position: step.position,
@@ -766,6 +1219,41 @@ fn eval_segment_slice(
         total_chars,
         truncated: step.offset != 0 || end < total_chars,
         text_spans: spans,
+    }))
+}
+
+fn eval_rendered_details(
+    role: &str,
+    body: &str,
+    info: &SegmentInfo,
+    step: &PageStepCtx<'_>,
+) -> crate::Result<StepOutcome> {
+    if body.is_empty() || step.matcher.is_some_and(|m| !m.matches_str(body)) {
+        if step.offset != 0 {
+            return Err(t("READ_CURSOR_INVALID", step.zh, &[]).into());
+        }
+        return Ok(StepOutcome::Skip);
+    }
+    let total_chars = info.safe_chars;
+    if step.offset >= total_chars {
+        return Err(t("READ_CURSOR_INVALID", step.zh, &[]).into());
+    }
+    if step.lookahead {
+        return Ok(StepOutcome::StopHere);
+    }
+    let text =
+        slice_already_safe_with_info(body, info, step.offset, step.remaining);
+    let end = step.offset.saturating_add(step.remaining).min(total_chars);
+    Ok(StepOutcome::Emitted(Fragment {
+        position: step.position,
+        locator: format!("{}:{}", step.revision, step.position),
+        role: role.to_owned(),
+        text,
+        start: step.offset,
+        end,
+        total_chars,
+        truncated: step.offset != 0 || end < total_chars,
+        text_spans: None,
     }))
 }
 
@@ -786,37 +1274,37 @@ fn eval_details_message(
             step,
             cache.map(|c| &mut c.details_plain),
             msg_idx,
+            false,
+            None,
             scratch_clean,
         );
     }
-    let body = render::reader_message(message, true);
-    if body.is_empty() || step.matcher.is_some_and(|m| !m.matches_str(&body)) {
-        if step.offset != 0 {
-            return Err(t("READ_CURSOR_INVALID", step.zh, &[]).into());
+    if let Some(cache) = cache {
+        if let Some(cached) = cache.get_details_rendered(msg_idx) {
+            return eval_rendered_details(
+                &message.role,
+                &cached.body,
+                &cached.info,
+                step,
+            );
         }
-        return Ok(StepOutcome::Skip);
+        let body = render::reader_message(message, true);
+        let info = analyze_already_safe(&body, true);
+        return match cache.insert_details_rendered(msg_idx, body, info) {
+            Ok(cached) => eval_rendered_details(
+                &message.role,
+                &cached.body,
+                &cached.info,
+                step,
+            ),
+            Err((body, info)) => {
+                eval_rendered_details(&message.role, &body, &info, step)
+            }
+        };
     }
-    let total_chars = char_count_fast(&body);
-    if step.offset >= total_chars {
-        return Err(t("READ_CURSOR_INVALID", step.zh, &[]).into());
-    }
-    if step.lookahead {
-        return Ok(StepOutcome::StopHere);
-    }
-    let text = slice_already_safe(&body, step.offset, step.remaining);
-    let length = char_count_fast(&text);
-    let end = step.offset + length;
-    Ok(StepOutcome::Emitted(Fragment {
-        position: step.position,
-        locator: format!("{}:{}", step.revision, step.position),
-        role: message.role.clone(),
-        text,
-        start: step.offset,
-        end,
-        total_chars,
-        truncated: step.offset != 0 || end < total_chars,
-        text_spans: None,
-    }))
+    let body = render::reader_message(message, true);
+    let info = analyze_already_safe(&body, false);
+    eval_rendered_details(&message.role, &body, &info, step)
 }
 
 fn eval_visible_message<'a>(
@@ -827,27 +1315,43 @@ fn eval_visible_message<'a>(
     borrowed_segs: &mut Vec<(&'a str, Option<Timestamp>)>,
     scratch_clean: &mut String,
 ) -> crate::Result<StepOutcome> {
-    if !message.extra.contains_key("content")
-        && step.since_date.is_none()
+    if message.extra.contains_key("content") {
+        let legacy = transcript::visible_segments(message);
+        let refs: Vec<(&str, Option<Timestamp>)> = legacy
+            .iter()
+            .map(|(text, time)| (text.as_ref(), *time))
+            .collect();
+        return eval_segment_slice(
+            &message.role,
+            &refs,
+            true,
+            step,
+            cache.map(|c| &mut c.visible),
+            msg_idx,
+            false,
+            None,
+            scratch_clean,
+        );
+    }
+    borrowed_segs.clear();
+    for part in &message.parts {
+        if let Part::Text(part) = part {
+            let text = part.text.trim();
+            if !text.is_empty() {
+                borrowed_segs.push((
+                    text,
+                    timestamp_from_millis(
+                        message.inferred_time,
+                        part.time_created,
+                    ),
+                ));
+            }
+        }
+    }
+    if step.since_date.is_none()
         && step.until_date.is_none()
         && let Some(matcher) = step.matcher
     {
-        // Zero-allocation fast path for unfiltered `--match` over standard messages.
-        borrowed_segs.clear();
-        for part in &message.parts {
-            if let Part::Text(part) = part {
-                let text = part.text.trim();
-                if !text.is_empty() {
-                    borrowed_segs.push((
-                        text,
-                        timestamp_from_millis(
-                            message.inferred_time,
-                            part.time_created,
-                        ),
-                    ));
-                }
-            }
-        }
         if borrowed_segs.is_empty() {
             if step.offset != 0 {
                 return Err(t("READ_CURSOR_INVALID", step.zh, &[]).into());
@@ -892,46 +1396,27 @@ fn eval_visible_message<'a>(
             }
             return Ok(StepOutcome::Skip);
         }
-    }
-    let cache_slot = cache.map(|c| &mut c.visible);
-    if message.extra.contains_key("content") {
-        let legacy = transcript::visible_segments(message);
-        let refs: Vec<(&str, Option<Timestamp>)> = legacy
-            .iter()
-            .map(|(text, time)| (text.as_ref(), *time))
-            .collect();
         return eval_segment_slice(
             &message.role,
-            &refs,
+            borrowed_segs,
             true,
             step,
-            cache_slot,
+            cache.map(|c| &mut c.visible),
             msg_idx,
+            true,
+            Some(is_clean),
             scratch_clean,
         );
-    }
-    borrowed_segs.clear();
-    for part in &message.parts {
-        if let Part::Text(part) = part {
-            let text = part.text.trim();
-            if !text.is_empty() {
-                borrowed_segs.push((
-                    text,
-                    timestamp_from_millis(
-                        message.inferred_time,
-                        part.time_created,
-                    ),
-                ));
-            }
-        }
     }
     eval_segment_slice(
         &message.role,
         borrowed_segs,
         true,
         step,
-        cache_slot,
+        cache.map(|c| &mut c.visible),
         msg_idx,
+        false,
+        None,
         scratch_clean,
     )
 }
@@ -1039,23 +1524,550 @@ fn page_inner(
     })
 }
 
+enum LargeLoaded {
+    Visible {
+        role: String,
+        segments: Vec<IndexedSegmentMeta>,
+    },
+    Details {
+        role: String,
+        byte_len: u32,
+        safe_chars: usize,
+        all_safe_ascii: bool,
+        checkpoints: Vec<u32>,
+    },
+}
+
+fn map_store_error(error: IndexedStoreError) -> IndexedPageError {
+    match error {
+        IndexedStoreError::Corrupt => IndexedPageError::Corrupt,
+        IndexedStoreError::Other(err) => IndexedPageError::Query(err),
+    }
+}
+
+fn extract_partial_segment(
+    store: &mut impl IndexedReadStore,
+    msg_idx: usize,
+    seg_idx: usize,
+    meta: &IndexedSegmentMeta,
+    char_range: std::ops::Range<usize>,
+    slice_buf: &mut Vec<u8>,
+    out: &mut String,
+) -> Result<(), IndexedPageError> {
+    let byte_len = meta.byte_len as usize;
+    let (lo_char, lo_byte, hi_byte) = if meta.all_safe_ascii {
+        if char_range.end > byte_len {
+            return Err(IndexedPageError::Corrupt);
+        }
+        (char_range.start, char_range.start, char_range.end)
+    } else {
+        let (lo_char, lo_byte) =
+            checkpoint_floor_u32(&meta.checkpoints, char_range.start);
+        let hi_byte =
+            checkpoint_ceil_u32(&meta.checkpoints, char_range.end, byte_len);
+        if lo_byte > hi_byte || hi_byte > byte_len {
+            return Err(IndexedPageError::Corrupt);
+        }
+        (lo_char, lo_byte, hi_byte)
+    };
+    let read_start =
+        u32::try_from(lo_byte).map_err(|_| IndexedPageError::Corrupt)?;
+    let read_len = u32::try_from(hi_byte - lo_byte)
+        .map_err(|_| IndexedPageError::Corrupt)?;
+    store
+        .read_segment_bytes(msg_idx, seg_idx, read_start, read_len, slice_buf)
+        .map_err(map_store_error)?;
+    let slice_str = std::str::from_utf8(slice_buf)
+        .map_err(|_| IndexedPageError::Corrupt)?;
+    if meta.all_safe_ascii {
+        if !all_safe_ascii(slice_str.as_bytes()) {
+            return Err(IndexedPageError::Corrupt);
+        }
+        out.push_str(slice_str);
+    } else if !push_safe_slice_from(
+        out,
+        slice_str,
+        meta.has_unsafe,
+        char_range.start - lo_char,
+        char_range.end - lo_char,
+    ) {
+        return Err(IndexedPageError::Corrupt);
+    }
+    Ok(())
+}
+
+struct IndexedStepCtx<'a> {
+    revision: &'a str,
+    position: usize,
+    offset: usize,
+    remaining: usize,
+    lookahead: bool,
+    wanted_role: Option<&'a str>,
+    since_date: Option<Date>,
+    until_date: Option<Date>,
+    include_spans: bool,
+    matcher: Option<&'a text::TextQuery>,
+    zh: bool,
+}
+
+fn invalid_cursor_err(zh: bool) -> IndexedPageError {
+    IndexedPageError::Query(t("READ_CURSOR_INVALID", zh, &[]).into())
+}
+
+fn skip_or_invalid(
+    step: &IndexedStepCtx<'_>,
+) -> Result<StepOutcome, IndexedPageError> {
+    if step.offset != 0 {
+        return Err(invalid_cursor_err(step.zh));
+    }
+    Ok(StepOutcome::Skip)
+}
+
+fn eval_indexed_small_details(
+    role: &str,
+    safe_body: &str,
+    safe_chars: usize,
+    all_safe_ascii_flag: bool,
+    step: &IndexedStepCtx<'_>,
+) -> Result<StepOutcome, IndexedPageError> {
+    if step.wanted_role.is_some_and(|wanted| wanted != role)
+        || safe_chars == 0
+        || safe_body.is_empty()
+        || step.matcher.is_some_and(|m| !m.matches_str(safe_body))
+    {
+        return skip_or_invalid(step);
+    }
+    if step.lookahead && step.offset == 0 {
+        return Ok(StepOutcome::StopHere);
+    }
+    if step.offset >= safe_chars {
+        return Err(invalid_cursor_err(step.zh));
+    }
+    if step.lookahead {
+        return Ok(StepOutcome::StopHere);
+    }
+    let win_end = step.offset.saturating_add(step.remaining).min(safe_chars);
+    let mut text = String::with_capacity(win_end - step.offset);
+    if all_safe_ascii_flag {
+        if win_end > safe_body.len()
+            || !all_safe_ascii(&safe_body.as_bytes()[step.offset..win_end])
+        {
+            return Err(IndexedPageError::Corrupt);
+        }
+        text.push_str(&safe_body[step.offset..win_end]);
+    } else if !push_safe_slice_from(
+        &mut text,
+        safe_body,
+        false,
+        step.offset,
+        win_end,
+    ) {
+        return Err(IndexedPageError::Corrupt);
+    }
+    Ok(StepOutcome::Emitted(Fragment {
+        position: step.position,
+        locator: format!("{}:{}", step.revision, step.position),
+        role: role.to_owned(),
+        text,
+        start: step.offset,
+        end: win_end,
+        total_chars: safe_chars,
+        truncated: step.offset != 0 || win_end < safe_chars,
+        text_spans: None,
+    }))
+}
+
+fn eval_indexed_small_visible(
+    role: &str,
+    has_unsafe: bool,
+    segments: &[(&str, Option<i64>)],
+    step: &IndexedStepCtx<'_>,
+    scratch_clean: &mut String,
+) -> Result<StepOutcome, IndexedPageError> {
+    if step.wanted_role.is_some_and(|wanted| wanted != role) {
+        return skip_or_invalid(step);
+    }
+    let date_filtered = step.since_date.is_some() || step.until_date.is_some();
+    let mut kept: Vec<(&str, Option<Timestamp>)> =
+        Vec::with_capacity(segments.len());
+    let mut raw_refs: Vec<&str> = Vec::with_capacity(segments.len());
+    for &(seg_text, time_micros) in segments {
+        let time =
+            time_micros.and_then(|m| Timestamp::from_microsecond(m).ok());
+        if date_filtered
+            && !date_matches(
+                time.map(Timestamp::local_date),
+                step.since_date,
+                step.until_date,
+            )
+        {
+            continue;
+        }
+        kept.push((seg_text, time));
+        raw_refs.push(seg_text);
+    }
+    let non_empty = if has_unsafe {
+        segments_non_empty(&raw_refs)
+    } else {
+        match raw_refs.as_slice() {
+            [] => false,
+            [only] => !only.is_empty(),
+            _ => true,
+        }
+    };
+    let matched = non_empty
+        && step.matcher.is_none_or(|m| {
+            if has_unsafe {
+                segments_match_query(m, &raw_refs, None, scratch_clean)
+            } else if let [only] = raw_refs.as_slice() {
+                m.matches_str(only)
+            } else {
+                m.matches_segments(&raw_refs)
+            }
+        });
+    if !matched {
+        return skip_or_invalid(step);
+    }
+    if step.lookahead && step.offset == 0 {
+        return Ok(StepOutcome::StopHere);
+    }
+    let infos: Vec<SegmentInfo> = kept
+        .iter()
+        .map(|(s, _)| {
+            if has_unsafe {
+                analyze_segment(s, false)
+            } else {
+                analyze_already_safe(s, false)
+            }
+        })
+        .collect();
+    let info_refs: Vec<&SegmentInfo> = infos.iter().collect();
+    let total_chars = total_chars_of_infos(&info_refs);
+    if step.offset >= total_chars {
+        return Err(invalid_cursor_err(step.zh));
+    }
+    if step.lookahead {
+        return Ok(StepOutcome::StopHere);
+    }
+    let joined: Vec<(&str, Option<Timestamp>, &SegmentInfo)> = kept
+        .iter()
+        .zip(infos.iter())
+        .map(|(&(s, t), info)| (s, t, info))
+        .collect();
+    let (total_chars, text, spans) = extract_from_segments(
+        &joined,
+        step.offset,
+        step.remaining,
+        step.include_spans,
+    );
+    let win_end = step.offset.saturating_add(step.remaining).min(total_chars);
+    Ok(StepOutcome::Emitted(Fragment {
+        position: step.position,
+        locator: format!("{}:{}", step.revision, step.position),
+        role: role.to_owned(),
+        text,
+        start: step.offset,
+        end: win_end,
+        total_chars,
+        truncated: step.offset != 0 || win_end < total_chars,
+        text_spans: spans,
+    }))
+}
+
+fn eval_indexed_large_details(
+    store: &mut impl IndexedReadStore,
+    msg_idx: usize,
+    role: String,
+    meta: &IndexedSegmentMeta,
+    step: &IndexedStepCtx<'_>,
+    slice_buf: &mut Vec<u8>,
+) -> Result<StepOutcome, IndexedPageError> {
+    if step.wanted_role.is_some_and(|wanted| wanted != role)
+        || meta.safe_chars == 0
+    {
+        return skip_or_invalid(step);
+    }
+    let loaded_full = if let Some(m) = step.matcher {
+        store
+            .read_segment_bytes(msg_idx, 0, 0, meta.byte_len, slice_buf)
+            .map_err(map_store_error)?;
+        let body = std::str::from_utf8(slice_buf)
+            .map_err(|_| IndexedPageError::Corrupt)?;
+        if !m.matches_str(body) {
+            return skip_or_invalid(step);
+        }
+        true
+    } else {
+        false
+    };
+    if step.lookahead && step.offset == 0 {
+        return Ok(StepOutcome::StopHere);
+    }
+    if step.offset >= meta.safe_chars {
+        return Err(invalid_cursor_err(step.zh));
+    }
+    if step.lookahead {
+        return Ok(StepOutcome::StopHere);
+    }
+    let win_end = step
+        .offset
+        .saturating_add(step.remaining)
+        .min(meta.safe_chars);
+    let mut text = String::with_capacity(win_end - step.offset);
+    if loaded_full {
+        let body = std::str::from_utf8(slice_buf)
+            .map_err(|_| IndexedPageError::Corrupt)?;
+        if meta.all_safe_ascii {
+            if win_end > body.len()
+                || !all_safe_ascii(&body.as_bytes()[step.offset..win_end])
+            {
+                return Err(IndexedPageError::Corrupt);
+            }
+            text.push_str(&body[step.offset..win_end]);
+        } else {
+            let (lo_char, lo_byte) =
+                checkpoint_floor_u32(&meta.checkpoints, step.offset);
+            if lo_byte > body.len()
+                || !body.is_char_boundary(lo_byte)
+                || !push_safe_slice_from(
+                    &mut text,
+                    &body[lo_byte..],
+                    false,
+                    step.offset - lo_char,
+                    win_end - lo_char,
+                )
+            {
+                return Err(IndexedPageError::Corrupt);
+            }
+        }
+    } else {
+        extract_partial_segment(
+            store,
+            msg_idx,
+            0,
+            meta,
+            step.offset..win_end,
+            slice_buf,
+            &mut text,
+        )?;
+    }
+    Ok(StepOutcome::Emitted(Fragment {
+        position: step.position,
+        locator: format!("{}:{}", step.revision, step.position),
+        role,
+        text,
+        start: step.offset,
+        end: win_end,
+        total_chars: meta.safe_chars,
+        truncated: step.offset != 0 || win_end < meta.safe_chars,
+        text_spans: None,
+    }))
+}
+
+fn eval_indexed_large_visible(
+    store: &mut impl IndexedReadStore,
+    msg_idx: usize,
+    role: String,
+    segments: &[IndexedSegmentMeta],
+    step: &IndexedStepCtx<'_>,
+    scratch_clean: &mut String,
+    slice_buf: &mut Vec<u8>,
+) -> Result<StepOutcome, IndexedPageError> {
+    if step.wanted_role.is_some_and(|wanted| wanted != role) {
+        return skip_or_invalid(step);
+    }
+    let date_filtered = step.since_date.is_some() || step.until_date.is_some();
+    let mut kept: Vec<(usize, Option<Timestamp>, &IndexedSegmentMeta)> =
+        Vec::with_capacity(segments.len());
+    for (seg_idx, meta) in segments.iter().enumerate() {
+        let time = meta
+            .time_micros
+            .and_then(|m| Timestamp::from_microsecond(m).ok());
+        if date_filtered
+            && !date_matches(
+                time.map(Timestamp::local_date),
+                step.since_date,
+                step.until_date,
+            )
+        {
+            continue;
+        }
+        kept.push((seg_idx, time, meta));
+    }
+    let non_empty = match kept.as_slice() {
+        [] => false,
+        [(_, _, only)] => only.safe_chars > 0,
+        _ => true,
+    };
+    if !non_empty {
+        return skip_or_invalid(step);
+    }
+    let loaded_segments: Option<Vec<String>> = if let Some(m) = step.matcher {
+        let mut texts = Vec::with_capacity(kept.len());
+        for &(seg_idx, _, meta) in &kept {
+            store
+                .read_segment_bytes(
+                    msg_idx,
+                    seg_idx,
+                    0,
+                    meta.byte_len,
+                    slice_buf,
+                )
+                .map_err(map_store_error)?;
+            let raw = std::mem::take(slice_buf);
+            let s = String::from_utf8(raw)
+                .map_err(|_| IndexedPageError::Corrupt)?;
+            texts.push(s);
+        }
+        let raw_refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let any_unsafe = kept.iter().any(|(_, _, meta)| meta.has_unsafe);
+        let matched = if any_unsafe {
+            scratch_clean.clear();
+            let mut ranges = Vec::with_capacity(raw_refs.len());
+            for &seg in &raw_refs {
+                let start = scratch_clean.len();
+                render::push_safe_body(scratch_clean, seg);
+                ranges.push(start..scratch_clean.len());
+            }
+            let clean_refs: Vec<&str> = ranges
+                .into_iter()
+                .map(|range| &scratch_clean[range])
+                .collect();
+            m.matches_segments(&clean_refs)
+        } else if let [only] = raw_refs.as_slice() {
+            m.matches_str(only)
+        } else {
+            m.matches_segments(&raw_refs)
+        };
+        if !matched {
+            return skip_or_invalid(step);
+        }
+        Some(texts)
+    } else {
+        None
+    };
+    if step.lookahead && step.offset == 0 {
+        return Ok(StepOutcome::StopHere);
+    }
+    let mut total_chars = 0usize;
+    for (idx, (_, _, meta)) in kept.iter().enumerate() {
+        if idx > 0 {
+            total_chars += 2;
+        }
+        total_chars += meta.safe_chars;
+    }
+    if step.offset >= total_chars {
+        return Err(invalid_cursor_err(step.zh));
+    }
+    if step.lookahead {
+        return Ok(StepOutcome::StopHere);
+    }
+    let win_end = step.offset.saturating_add(step.remaining).min(total_chars);
+    let mut text = String::with_capacity(win_end - step.offset);
+    let mut spans = step.include_spans.then(Vec::new);
+    let mut pos = 0usize;
+    for (idx, &(seg_idx, time, meta)) in kept.iter().enumerate() {
+        if idx > 0 {
+            let sep_start = pos;
+            let sep_end = pos + 2;
+            let o0 = sep_start.max(step.offset);
+            let o1 = sep_end.min(win_end);
+            if o0 < o1 {
+                text.push_str(&"\n\n"[..o1 - o0]);
+            }
+            pos = sep_end;
+        }
+        let seg_start = pos;
+        let seg_end = pos + meta.safe_chars;
+        let o0 = seg_start.max(step.offset);
+        let o1 = seg_end.min(win_end);
+        if o0 < o1 {
+            let want_start = o0 - seg_start;
+            let want_end = o1 - seg_start;
+            if let Some(texts) = &loaded_segments {
+                let raw = texts[idx].as_str();
+                if meta.all_safe_ascii {
+                    if want_end > raw.len()
+                        || !all_safe_ascii(
+                            &raw.as_bytes()[want_start..want_end],
+                        )
+                    {
+                        return Err(IndexedPageError::Corrupt);
+                    }
+                    text.push_str(&raw[want_start..want_end]);
+                } else {
+                    let (lo_char, lo_byte) =
+                        checkpoint_floor_u32(&meta.checkpoints, want_start);
+                    if lo_byte > raw.len()
+                        || !raw.is_char_boundary(lo_byte)
+                        || !push_safe_slice_from(
+                            &mut text,
+                            &raw[lo_byte..],
+                            meta.has_unsafe,
+                            want_start - lo_char,
+                            want_end - lo_char,
+                        )
+                    {
+                        return Err(IndexedPageError::Corrupt);
+                    }
+                }
+            } else {
+                extract_partial_segment(
+                    store,
+                    msg_idx,
+                    seg_idx,
+                    meta,
+                    want_start..want_end,
+                    slice_buf,
+                    &mut text,
+                )?;
+            }
+            if let Some(spans) = spans.as_mut() {
+                spans.push(TextSpan {
+                    start: o0,
+                    end: o1,
+                    date: time.map(|t| t.local_date().to_string()),
+                });
+            }
+        }
+        pos = seg_end;
+        if pos >= win_end {
+            break;
+        }
+    }
+    Ok(StepOutcome::Emitted(Fragment {
+        position: step.position,
+        locator: format!("{}:{}", step.revision, step.position),
+        role,
+        text,
+        start: step.offset,
+        end: win_end,
+        total_chars,
+        truncated: step.offset != 0 || win_end < total_chars,
+        text_spans: spans,
+    }))
+}
+
 /// Paginates directly over a random-access backing store (such as a CLI disk
-/// read cache) without loading all messages of a session into memory.
-pub fn page_indexed(
+/// read cache) without loading all messages or full giant bodies into memory.
+pub fn page_indexed_store(
     uri: &str,
     total_messages: usize,
     revision: &str,
     request: &Request,
     zh: bool,
-    mut load_role: impl FnMut(usize) -> crate::Result<Option<String>>,
-    mut load_message: impl FnMut(usize, bool) -> crate::Result<StoredMessage>,
-) -> crate::Result<Page> {
-    let mut cursor = init_cursor(uri, total_messages, revision, request, zh)?;
-    let (since_date, until_date) = cursor
-        .options
-        .date_bounds()
-        .ok_or_else(|| t("READ_OPTIONS_INVALID", zh, &[]))?;
+    store: &mut impl IndexedReadStore,
+) -> Result<Page, IndexedPageError> {
+    let mut cursor = init_cursor(uri, total_messages, revision, request, zh)
+        .map_err(IndexedPageError::Query)?;
+    let (since_date, until_date) =
+        cursor.options.date_bounds().ok_or_else(|| {
+            IndexedPageError::Query(t("READ_OPTIONS_INVALID", zh, &[]).into())
+        })?;
     let date_filtered = since_date.is_some() || until_date.is_some();
+    let date_bounds =
+        date_filtered.then(|| date_utc_bounds(since_date, until_date));
+    let include_spans = !cursor.options.details;
     let matcher = cursor
         .options
         .keyword
@@ -1065,170 +2077,129 @@ pub fn page_indexed(
     let mut messages = Vec::new();
     let mut next_cursor = None;
     let mut scratch_clean = String::new();
+    let mut slice_buf = Vec::new();
 
     while (1..=total_messages).contains(&cursor.position) {
         let msg_idx = cursor.position - 1;
-        if let Some(wanted_role) = cursor.options.role.as_deref()
-            && let Some(role) = load_role(msg_idx)?
-            && role != wanted_role
+        if store.prefilter(msg_idx, cursor.options.role.as_deref(), date_bounds)
+            == Prefilter::Skip
         {
             if cursor.offset != 0 {
-                return Err(t("READ_CURSOR_INVALID", zh, &[]).into());
+                return Err(invalid_cursor_err(zh));
             }
             cursor.advance();
             continue;
         }
-        let loaded = load_message(msg_idx, cursor.options.details)?;
-        let role = match &loaded {
-            StoredMessage::Visible { role, .. }
-            | StoredMessage::Details { role, .. } => role,
+        let step = IndexedStepCtx {
+            revision,
+            position: cursor.position,
+            offset: cursor.offset,
+            remaining,
+            lookahead: remaining == 0
+                || messages.len() >= cursor.options.limit as usize,
+            wanted_role: cursor.options.role.as_deref(),
+            since_date,
+            until_date,
+            include_spans,
+            matcher: matcher.as_ref(),
+            zh,
         };
-        if cursor
-            .options
-            .role
-            .as_deref()
-            .is_some_and(|wanted| wanted != role)
+        let outcome = match store
+            .load_message(msg_idx, cursor.options.order)
+            .map_err(map_store_error)?
         {
-            if cursor.offset != 0 {
-                return Err(t("READ_CURSOR_INVALID", zh, &[]).into());
+            IndexedMessage::SmallDetails {
+                role,
+                safe_body,
+                safe_chars,
+                all_safe_ascii,
+            } => Ok(eval_indexed_small_details(
+                role,
+                safe_body,
+                safe_chars,
+                all_safe_ascii,
+                &step,
+            )?),
+            IndexedMessage::SmallVisible {
+                role,
+                has_unsafe,
+                segments,
+            } => Ok(eval_indexed_small_visible(
+                role,
+                has_unsafe,
+                &segments,
+                &step,
+                &mut scratch_clean,
+            )?),
+            IndexedMessage::LargeVisible { role, segments } => {
+                Err(LargeLoaded::Visible { role, segments })
             }
-            cursor.advance();
-            continue;
-        }
-        let lookahead =
-            remaining == 0 || messages.len() >= cursor.options.limit as usize;
-
-        match loaded {
-            StoredMessage::Details { role, safe_body } => {
-                if safe_body.is_empty()
-                    || matcher
-                        .as_ref()
-                        .is_some_and(|m| !m.matches_str(&safe_body))
-                {
-                    if cursor.offset != 0 {
-                        return Err(t("READ_CURSOR_INVALID", zh, &[]).into());
-                    }
-                    cursor.advance();
-                    continue;
-                }
-                if lookahead && cursor.offset == 0 {
-                    next_cursor = Some(cursor.encode()?);
-                    break;
-                }
-                let total_chars = char_count_fast(&safe_body);
-                if cursor.offset >= total_chars {
-                    return Err(t("READ_CURSOR_INVALID", zh, &[]).into());
-                }
-                if lookahead {
-                    next_cursor = Some(cursor.encode()?);
-                    break;
-                }
-                let text =
-                    slice_already_safe(&safe_body, cursor.offset, remaining);
-                let length = char_count_fast(&text);
-                let end = cursor.offset + length;
-                messages.push(Fragment {
-                    position: cursor.position,
-                    locator: format!("{revision}:{}", cursor.position),
+            IndexedMessage::LargeDetails {
+                role,
+                byte_len,
+                safe_chars,
+                all_safe_ascii,
+                checkpoints,
+            } => Err(LargeLoaded::Details {
+                role,
+                byte_len,
+                safe_chars,
+                all_safe_ascii,
+                checkpoints,
+            }),
+        };
+        let step_outcome = match outcome {
+            Ok(done) => done,
+            Err(LargeLoaded::Details {
+                role,
+                byte_len,
+                safe_chars,
+                all_safe_ascii,
+                checkpoints,
+            }) => eval_indexed_large_details(
+                store,
+                msg_idx,
+                role,
+                &IndexedSegmentMeta {
+                    time_micros: None,
+                    byte_len,
+                    safe_chars,
+                    all_safe_ascii,
+                    has_unsafe: false,
+                    checkpoints,
+                },
+                &step,
+                &mut slice_buf,
+            )?,
+            Err(LargeLoaded::Visible { role, segments }) => {
+                eval_indexed_large_visible(
+                    store,
+                    msg_idx,
                     role,
-                    text,
-                    start: cursor.offset,
-                    end,
-                    total_chars,
-                    truncated: cursor.offset != 0 || end < total_chars,
-                    text_spans: None,
-                });
+                    &segments,
+                    &step,
+                    &mut scratch_clean,
+                    &mut slice_buf,
+                )?
+            }
+        };
+        match step_outcome {
+            StepOutcome::Skip => cursor.advance(),
+            StepOutcome::StopHere => {
+                next_cursor =
+                    Some(cursor.encode().map_err(IndexedPageError::Query)?);
+                break;
+            }
+            StepOutcome::Emitted(fragment) => {
+                let end = fragment.end;
+                let total_chars = fragment.total_chars;
+                let length = end - fragment.start;
+                messages.push(fragment);
                 remaining -= length;
                 if end < total_chars {
                     cursor.offset = end;
-                    next_cursor = Some(cursor.encode()?);
-                    break;
-                }
-                cursor.advance();
-            }
-            StoredMessage::Visible { role, segments } => {
-                let mut kept: Vec<(&str, Option<Timestamp>)> =
-                    Vec::with_capacity(segments.len());
-                let mut raw_refs: Vec<&str> =
-                    Vec::with_capacity(segments.len());
-                for seg in &segments {
-                    let time = seg
-                        .time_micros
-                        .and_then(|m| Timestamp::from_microsecond(m).ok());
-                    if date_filtered
-                        && !date_matches(
-                            time.map(Timestamp::local_date),
-                            since_date,
-                            until_date,
-                        )
-                    {
-                        continue;
-                    }
-                    kept.push((seg.text.as_str(), time));
-                    raw_refs.push(seg.text.as_str());
-                }
-                let non_empty = segments_non_empty(&raw_refs);
-                let matched = non_empty
-                    && matcher.as_ref().is_none_or(|m| {
-                        segments_match_query(
-                            m,
-                            &raw_refs,
-                            None,
-                            &mut scratch_clean,
-                        )
-                    });
-                if !matched {
-                    if cursor.offset != 0 {
-                        return Err(t("READ_CURSOR_INVALID", zh, &[]).into());
-                    }
-                    cursor.advance();
-                    continue;
-                }
-                if lookahead && cursor.offset == 0 {
-                    next_cursor = Some(cursor.encode()?);
-                    break;
-                }
-                let infos: Vec<SegmentInfo> = kept
-                    .iter()
-                    .map(|(s, _)| analyze_segment(s, false))
-                    .collect();
-                let info_refs: Vec<&SegmentInfo> = infos.iter().collect();
-                let total_chars = total_chars_of_infos(&info_refs);
-                if cursor.offset >= total_chars {
-                    return Err(t("READ_CURSOR_INVALID", zh, &[]).into());
-                }
-                if lookahead {
-                    next_cursor = Some(cursor.encode()?);
-                    break;
-                }
-                let joined: Vec<(&str, Option<Timestamp>, &SegmentInfo)> = kept
-                    .iter()
-                    .zip(infos.iter())
-                    .map(|(&(s, t), info)| (s, t, info))
-                    .collect();
-                let (total_chars, text, spans) = extract_from_segments(
-                    &joined,
-                    cursor.offset,
-                    remaining,
-                    true,
-                );
-                let length = char_count_fast(&text);
-                let end = cursor.offset + length;
-                messages.push(Fragment {
-                    position: cursor.position,
-                    locator: format!("{revision}:{}", cursor.position),
-                    role,
-                    text,
-                    start: cursor.offset,
-                    end,
-                    total_chars,
-                    truncated: cursor.offset != 0 || end < total_chars,
-                    text_spans: spans,
-                });
-                remaining -= length;
-                if end < total_chars {
-                    cursor.offset = end;
-                    next_cursor = Some(cursor.encode()?);
+                    next_cursor =
+                        Some(cursor.encode().map_err(IndexedPageError::Query)?);
                     break;
                 }
                 cursor.advance();
@@ -1511,36 +2482,16 @@ mod tests {
                         false,
                     )
                     .unwrap();
-                    let p_indexed = page_indexed(
+                    let mut mem_store = MemIndexedStore::new(&data, details);
+                    let p_indexed = page_indexed_store(
                         "codex://s1",
                         data.messages.len(),
                         &rev,
                         &req,
                         false,
-                        |idx| Ok(Some(data.messages[idx].role.clone())),
-                        |idx, det| {
-                            let m = &data.messages[idx];
-                            if det {
-                                Ok(StoredMessage::Details {
-                                    role: m.role.clone(),
-                                    safe_body: render::reader_message(m, true),
-                                })
-                            } else {
-                                let segments = transcript::visible_segments(m)
-                                    .into_iter()
-                                    .map(|(text, time)| StoredSegment {
-                                        text: text.into_owned(),
-                                        time_micros: time
-                                            .map(Timestamp::as_microsecond),
-                                    })
-                                    .collect();
-                                Ok(StoredMessage::Visible {
-                                    role: m.role.clone(),
-                                    segments,
-                                })
-                            }
-                        },
+                        &mut mem_store,
                     )
+                    .ok()
                     .unwrap();
                     let v_cached = serde_json::to_value(&p_cached).unwrap();
                     assert_eq!(
@@ -1654,6 +2605,246 @@ mod tests {
             let got: Vec<usize> =
                 p.messages.iter().map(|m| m.position).collect();
             assert_eq!(got, expected_positions, "keyword={keyword}");
+        }
+    }
+
+    struct MemIndexedStore<'a> {
+        data: &'a SessionData,
+        details: bool,
+        bodies: Vec<Vec<String>>,
+    }
+
+    impl<'a> MemIndexedStore<'a> {
+        fn new(data: &'a SessionData, details: bool) -> Self {
+            let bodies = data
+                .messages
+                .iter()
+                .map(|m| {
+                    if details {
+                        vec![render::reader_message(m, true)]
+                    } else {
+                        transcript::visible_segments(m)
+                            .into_iter()
+                            .map(|(text, _)| text.into_owned())
+                            .collect()
+                    }
+                })
+                .collect();
+            Self {
+                data,
+                details,
+                bodies,
+            }
+        }
+    }
+
+    impl IndexedReadStore for MemIndexedStore<'_> {
+        fn prefilter(
+            &self,
+            msg_idx: usize,
+            wanted_role: Option<&str>,
+            _date_bounds: Option<(Option<i64>, Option<i64>)>,
+        ) -> Prefilter {
+            if wanted_role
+                .is_some_and(|w| w != self.data.messages[msg_idx].role)
+            {
+                return Prefilter::Skip;
+            }
+            Prefilter::Check
+        }
+
+        fn load_message(
+            &mut self,
+            msg_idx: usize,
+            _order: Order,
+        ) -> Result<IndexedMessage<'_>, IndexedStoreError> {
+            let m = &self.data.messages[msg_idx];
+            if self.details {
+                let body = &self.bodies[msg_idx][0];
+                let meta = analyze_already_safe_for_store(body, true);
+                if body.len() >= CHECKPOINT_MIN_BYTES {
+                    Ok(IndexedMessage::LargeDetails {
+                        role: m.role.clone(),
+                        byte_len: u32::try_from(body.len()).unwrap(),
+                        safe_chars: meta.safe_chars,
+                        all_safe_ascii: meta.all_safe_ascii,
+                        checkpoints: meta.checkpoints,
+                    })
+                } else {
+                    Ok(IndexedMessage::SmallDetails {
+                        role: &m.role,
+                        safe_body: body.as_str(),
+                        safe_chars: meta.safe_chars,
+                        all_safe_ascii: meta.all_safe_ascii,
+                    })
+                }
+            } else {
+                let total_bytes: usize =
+                    self.bodies[msg_idx].iter().map(String::len).sum();
+                let seg_times: Vec<Option<i64>> =
+                    transcript::visible_segments(m)
+                        .into_iter()
+                        .map(|(_, t)| t.map(Timestamp::as_microsecond))
+                        .collect();
+                if total_bytes >= CHECKPOINT_MIN_BYTES {
+                    let segments = self.bodies[msg_idx]
+                        .iter()
+                        .zip(seg_times)
+                        .map(|(text, time_micros)| {
+                            let meta = analyze_for_store(text, true);
+                            IndexedSegmentMeta {
+                                time_micros,
+                                byte_len: u32::try_from(text.len()).unwrap(),
+                                safe_chars: meta.safe_chars,
+                                all_safe_ascii: meta.all_safe_ascii,
+                                has_unsafe: meta.has_unsafe,
+                                checkpoints: meta.checkpoints,
+                            }
+                        })
+                        .collect();
+                    Ok(IndexedMessage::LargeVisible {
+                        role: m.role.clone(),
+                        segments,
+                    })
+                } else {
+                    let has_unsafe = self.bodies[msg_idx]
+                        .iter()
+                        .any(|s| has_unsafe_bytes(s));
+                    let segments = self.bodies[msg_idx]
+                        .iter()
+                        .zip(seg_times)
+                        .map(|(text, time_micros)| (text.as_str(), time_micros))
+                        .collect();
+                    Ok(IndexedMessage::SmallVisible {
+                        role: &m.role,
+                        has_unsafe,
+                        segments,
+                    })
+                }
+            }
+        }
+
+        fn read_segment_bytes(
+            &mut self,
+            msg_idx: usize,
+            seg_idx: usize,
+            byte_start: u32,
+            byte_len: u32,
+            out: &mut Vec<u8>,
+        ) -> Result<(), IndexedStoreError> {
+            let raw = self.bodies[msg_idx][seg_idx].as_bytes();
+            let start = byte_start as usize;
+            let end = start + byte_len as usize;
+            out.clear();
+            out.extend_from_slice(&raw[start..end]);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn read_cache_caches_tool_details_and_matches_direct_across_pages() {
+        let large_cjk = "中文工具输出😺line-1234567890\n".repeat(4_000);
+        let msg = Message::new(
+            "m1".into(),
+            "assistant",
+            10,
+            vec![
+                Part::text("intro".into(), 10),
+                Part::tool(
+                    "bash",
+                    "call-1",
+                    serde_json::json!({
+                        "input": {"cmd": "cat big.txt"},
+                        "output": large_cjk,
+                    }),
+                    11,
+                ),
+            ],
+        );
+        let data = session(vec![msg]);
+        let rev = context::revision(&data).unwrap();
+        let mut cache = ReadCache::default();
+        let mut req = Request::Start(Options {
+            order: Order::Asc,
+            max_chars: 11_111,
+            details: true,
+            ..Options::default()
+        });
+        let mut pages = 0usize;
+        let mut reassembled = String::new();
+        loop {
+            let p_cached = page_with_cache(
+                "codex://s1",
+                &data,
+                &rev,
+                &req,
+                &mut cache,
+                false,
+            )
+            .unwrap();
+            let p_direct =
+                page_with_revision("codex://s1", &data, &rev, &req, false)
+                    .unwrap();
+            assert_eq!(
+                serde_json::to_value(&p_cached).unwrap(),
+                serde_json::to_value(&p_direct).unwrap()
+            );
+            assert!(cache.details_rendered.contains_key(&0));
+            assert!(!cache.details_rendered[&0].info.checkpoints.is_empty());
+            for frag in &p_cached.messages {
+                reassembled.push_str(&frag.text);
+            }
+            pages += 1;
+            let Some(next) = p_cached.next_cursor else {
+                break;
+            };
+            req = Request::Continue(next);
+        }
+        assert!(pages > 5);
+        assert_eq!(
+            reassembled,
+            render::reader_message(&data.messages[0], true)
+        );
+    }
+
+    #[test]
+    fn clean_utf8_skip_and_single_pass_analyze_match_char_indices() {
+        let sample = format!(
+            "{}{}{}",
+            "中文😺ab\n".repeat(3_000),
+            "pure-ascii-block-".repeat(300),
+            "🎉尾"
+        );
+        let info = analyze_segment(&sample, true);
+        let expected_chars: Vec<(usize, char)> =
+            sample.char_indices().collect();
+        assert_eq!(info.safe_chars, expected_chars.len());
+        assert!(!info.has_unsafe);
+        assert!(!info.all_safe_ascii);
+        assert!(!info.checkpoints.is_empty());
+        for (idx, &cp_byte) in info.checkpoints.iter().enumerate() {
+            let char_pos = (idx + 1) * CHECKPOINT_STRIDE;
+            assert_eq!(cp_byte, expected_chars[char_pos].0);
+        }
+        for skip in [0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 100, expected_chars.len()]
+        {
+            let expected_byte =
+                expected_chars.get(skip).map_or(sample.len(), |&(b, _)| b);
+            assert_eq!(
+                skip_clean_utf8_chars(sample.as_bytes(), skip),
+                Some(expected_byte),
+                "skip={skip}"
+            );
+        }
+        assert_eq!(
+            skip_clean_utf8_chars(sample.as_bytes(), expected_chars.len() + 1),
+            None
+        );
+        for pad in 0..8 {
+            let aligned = format!("{}完整正文😺最后的请求", "a".repeat(pad));
+            let analyzed = analyze_segment(&aligned, false);
+            assert_eq!(analyzed.safe_chars, aligned.chars().count());
+            assert!(!analyzed.has_unsafe);
         }
     }
 }

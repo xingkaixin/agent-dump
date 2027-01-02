@@ -34,13 +34,34 @@ const MAX_TREE_DEPTH: usize = 32;
 const PARALLEL_STAT_THRESHOLD: usize = 256;
 const HOT_DIR_WINDOW_NANOS: i128 = 2_000_000_000;
 
-const DISK_CACHE_MAGIC_READ: &[u8; 8] = b"ADRC0001";
-const DISK_CACHE_MAGIC_CTX: &[u8; 8] = b"ADCC0001";
+const DISK_CACHE_MAGIC_READ: &[u8; 8] = b"ADRC0002";
+const DISK_CACHE_MAGIC_DETAILS: &[u8; 8] = b"ADRD0002";
+const DISK_CACHE_MAGIC_CTX: &[u8; 8] = b"ADCC0002";
+const DISK_CACHE_SUFFIX_READ: &str = "read2";
+const DISK_CACHE_SUFFIX_DETAILS: &str = "details2";
 const DISK_CACHE_MAX_BYTES: u64 = 192 << 20;
 const DISK_CACHE_MAX_ENTRIES: usize = 8;
 const DISK_CACHE_MIN_PERSIST_BYTES: usize = 64 * 1024;
-const READ_INDEX_ENTRY_BYTES: usize = 25;
+const READ_INDEX_ENTRY_BYTES: usize = 32;
+const DETAILS_INDEX_ENTRY_BYTES: usize = 24;
 const CTX_INDEX_ENTRY_BYTES: usize = 12;
+const DISK_SLIDING_BLOCK_BYTES: usize = 256 * 1024;
+const DISK_SLIDING_MAX_RECORD_BYTES: usize = 64 * 1024;
+
+const HEADER_FLAG_INCOMPLETE: u8 = 1;
+const HEADER_FLAG_ZH: u8 = 2;
+const HEADER_FLAG_NO_EXTRA_DETAILS: u8 = 4;
+
+const READ_MSG_HAS_DATED: u8 = 1;
+const READ_MSG_HAS_UNSAFE: u8 = 2;
+const READ_MSG_NON_EMPTY: u8 = 4;
+const READ_MSG_INDEXED_SEGMENTS: u8 = 8;
+
+const DETAILS_MSG_ALL_SAFE_ASCII: u8 = 1;
+const DETAILS_MSG_HAS_CHECKPOINTS: u8 = 2;
+
+const SEG_FLAG_ALL_SAFE_ASCII: u8 = 1;
+const SEG_FLAG_HAS_UNSAFE: u8 = 2;
 
 const STANDARD_ROLES: [&str; 9] = [
     "user",
@@ -1278,10 +1299,10 @@ struct ContextMessage<'a> {
 struct DiskCacheHeader {
     revision: String,
     incomplete: bool,
-    zh: bool,
+    extra_flags: u8,
     warnings: Vec<u8>,
-    sources: Vec<DiskSourceStat>,
     total_messages: usize,
+    expected_file_len: u64,
 }
 
 struct DiskSourceStat {
@@ -1381,12 +1402,6 @@ fn read_u64(r: &mut impl Read) -> Option<u64> {
     Some(u64::from_le_bytes(b))
 }
 
-fn read_i64(r: &mut impl Read) -> Option<i64> {
-    let mut b = [0u8; 8];
-    r.read_exact(&mut b).ok()?;
-    Some(i64::from_le_bytes(b))
-}
-
 fn read_i128(r: &mut impl Read) -> Option<i128> {
     let mut b = [0u8; 16];
     r.read_exact(&mut b).ok()?;
@@ -1415,9 +1430,11 @@ struct DiskHeaderWrite<'a> {
     revision: &'a str,
     incomplete: bool,
     zh: bool,
+    extra_flags: u8,
     warnings: &'a [u8],
     sources: &'a [SourceStat],
     total_messages: usize,
+    expected_file_len: u64,
 }
 
 fn write_disk_header(
@@ -1429,7 +1446,12 @@ fn write_disk_header(
     write_bytes_prefixed(w, path_text(header.source_root).as_bytes())?;
     write_bytes_prefixed(w, header.id.as_bytes())?;
     write_bytes_prefixed(w, header.revision.as_bytes())?;
-    let flags = u8::from(header.incomplete) | (u8::from(header.zh) << 1);
+    let flags = if header.incomplete {
+        HEADER_FLAG_INCOMPLETE
+    } else {
+        0
+    } | if header.zh { HEADER_FLAG_ZH } else { 0 }
+        | (header.extra_flags & !(HEADER_FLAG_INCOMPLETE | HEADER_FLAG_ZH));
     write_u8(w, flags)?;
     write_bytes_prefixed(w, header.warnings)?;
     let source_count = u32::try_from(header.sources.len())
@@ -1460,6 +1482,7 @@ fn write_disk_header(
         }
     }
     write_u64(w, header.total_messages as u64)?;
+    write_u64(w, header.expected_file_len)?;
     Ok(())
 }
 
@@ -1471,6 +1494,10 @@ fn read_and_validate_disk_header(
     expected_id: &str,
     zh: bool,
 ) -> Option<(DiskCacheHeader, u64)> {
+    let file_len = file.metadata().ok()?.len();
+    if file_len > DISK_CACHE_MAX_BYTES {
+        return None;
+    }
     let mut reader = BufReader::with_capacity(4096, &mut *file);
     let mut magic = [0u8; 8];
     reader.read_exact(&mut magic).ok()?;
@@ -1488,8 +1515,9 @@ fn read_and_validate_disk_header(
     }
     let revision = read_string_prefixed(&mut reader, 256)?;
     let flags = read_u8(&mut reader)?;
-    let incomplete = (flags & 1) != 0;
-    let cached_zh = (flags & 2) != 0;
+    let incomplete = (flags & HEADER_FLAG_INCOMPLETE) != 0;
+    let cached_zh = (flags & HEADER_FLAG_ZH) != 0;
+    let extra_flags = flags & !(HEADER_FLAG_INCOMPLETE | HEADER_FLAG_ZH);
     let warnings = read_bytes_prefixed(&mut reader, 1024 * 1024)?;
     if !warnings.is_empty() && cached_zh != zh {
         return None;
@@ -1524,19 +1552,22 @@ fn read_and_validate_disk_header(
         });
     }
     let total_messages = usize::try_from(read_u64(&mut reader)?).ok()?;
+    let expected_file_len = read_u64(&mut reader)?;
     let index_offset = reader.stream_position().ok()?;
     drop(reader);
-    if !sources.iter().all(DiskSourceStat::is_valid) {
+    if expected_file_len != file_len
+        || !sources.iter().all(DiskSourceStat::is_valid)
+    {
         return None;
     }
     Some((
         DiskCacheHeader {
             revision,
             incomplete,
-            zh: cached_zh,
+            extra_flags,
             warnings,
-            sources,
             total_messages,
+            expected_file_len,
         },
         index_offset,
     ))
@@ -1620,6 +1651,332 @@ fn can_write_disk_cache(dir: &Path) -> bool {
     !registry::inside_source(dir).unwrap_or(true)
 }
 
+struct SlidingBlockReader {
+    file: File,
+    file_len: u64,
+    payload_start: u64,
+    block_start: u64,
+    block: Vec<u8>,
+}
+
+impl SlidingBlockReader {
+    const fn new(file: File, file_len: u64, payload_start: u64) -> Self {
+        Self {
+            file,
+            file_len,
+            payload_start,
+            block_start: 0,
+            block: Vec::new(),
+        }
+    }
+
+    fn read_small_slice(
+        &mut self,
+        offset: u64,
+        len: usize,
+        order: query_read::Order,
+    ) -> Result<&[u8], query_read::IndexedStoreError> {
+        let end = offset
+            .checked_add(len as u64)
+            .ok_or(query_read::IndexedStoreError::Corrupt)?;
+        if offset < self.payload_start || end > self.file_len {
+            return Err(query_read::IndexedStoreError::Corrupt);
+        }
+        let block_end =
+            self.block_start.saturating_add(self.block.len() as u64);
+        if !self.block.is_empty()
+            && offset >= self.block_start
+            && end <= block_end
+        {
+            let rel = usize::try_from(offset - self.block_start)
+                .map_err(|_| query_read::IndexedStoreError::Corrupt)?;
+            return Ok(&self.block[rel..rel + len]);
+        }
+        let (win_start, win_end) = if len > DISK_SLIDING_MAX_RECORD_BYTES {
+            (offset, end)
+        } else {
+            match order {
+                query_read::Order::Asc => (
+                    offset,
+                    offset
+                        .saturating_add(DISK_SLIDING_BLOCK_BYTES as u64)
+                        .min(self.file_len)
+                        .max(end),
+                ),
+                query_read::Order::Desc => {
+                    let start = end
+                        .saturating_sub(DISK_SLIDING_BLOCK_BYTES as u64)
+                        .max(self.payload_start)
+                        .min(offset);
+                    (start, end)
+                }
+            }
+        };
+        let win_len = usize::try_from(win_end - win_start)
+            .map_err(|_| query_read::IndexedStoreError::Corrupt)?;
+        self.block.resize(win_len, 0);
+        self.file
+            .seek(SeekFrom::Start(win_start))
+            .map_err(|_| query_read::IndexedStoreError::Corrupt)?;
+        self.file
+            .read_exact(&mut self.block)
+            .map_err(|_| query_read::IndexedStoreError::Corrupt)?;
+        self.block_start = win_start;
+        let rel = usize::try_from(offset - win_start)
+            .map_err(|_| query_read::IndexedStoreError::Corrupt)?;
+        Ok(&self.block[rel..rel + len])
+    }
+
+    fn read_exact_into(
+        &mut self,
+        offset: u64,
+        len: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), query_read::IndexedStoreError> {
+        let end = offset
+            .checked_add(len as u64)
+            .ok_or(query_read::IndexedStoreError::Corrupt)?;
+        if offset < self.payload_start || end > self.file_len {
+            return Err(query_read::IndexedStoreError::Corrupt);
+        }
+        let block_end =
+            self.block_start.saturating_add(self.block.len() as u64);
+        if !self.block.is_empty()
+            && offset >= self.block_start
+            && end <= block_end
+        {
+            let rel = usize::try_from(offset - self.block_start)
+                .map_err(|_| query_read::IndexedStoreError::Corrupt)?;
+            out.clear();
+            out.extend_from_slice(&self.block[rel..rel + len]);
+            return Ok(());
+        }
+        out.resize(len, 0);
+        if len == 0 {
+            return Ok(());
+        }
+        self.file
+            .seek(SeekFrom::Start(offset))
+            .map_err(|_| query_read::IndexedStoreError::Corrupt)?;
+        self.file
+            .read_exact(out)
+            .map_err(|_| query_read::IndexedStoreError::Corrupt)?;
+        Ok(())
+    }
+}
+
+struct ReadIndexEntry {
+    role_tag: u8,
+    msg_flags: u8,
+    rec_offset: u64,
+    rec_len: u32,
+    min_micros: i64,
+    max_micros: i64,
+}
+
+struct DetailsIndexEntry {
+    role_tag: u8,
+    det_flags: u8,
+    safe_chars: u32,
+    body_offset: u64,
+    body_len: u32,
+    meta_len: u32,
+}
+
+fn read_u8_slice(raw: &mut &[u8]) -> Option<u8> {
+    let (&first, rest) = raw.split_first()?;
+    *raw = rest;
+    Some(first)
+}
+
+fn read_u32_slice(raw: &mut &[u8]) -> Option<u32> {
+    let (head, rest) = raw.split_at_checked(4)?;
+    *raw = rest;
+    Some(u32::from_le_bytes(head.try_into().unwrap()))
+}
+
+fn read_u64_slice(raw: &mut &[u8]) -> Option<u64> {
+    let (head, rest) = raw.split_at_checked(8)?;
+    *raw = rest;
+    Some(u64::from_le_bytes(head.try_into().unwrap()))
+}
+
+fn read_i64_slice(raw: &mut &[u8]) -> Option<i64> {
+    let (head, rest) = raw.split_at_checked(8)?;
+    *raw = rest;
+    Some(i64::from_le_bytes(head.try_into().unwrap()))
+}
+
+fn read_str_prefixed_slice<'a>(
+    raw: &mut &'a [u8],
+    max_len: usize,
+) -> Option<&'a str> {
+    let len = usize::try_from(read_u32_slice(raw)?).ok()?;
+    if len > max_len {
+        return None;
+    }
+    let (head, rest) = raw.split_at_checked(len)?;
+    *raw = rest;
+    std::str::from_utf8(head).ok()
+}
+
+fn write_small_visible_record(
+    writer: &mut impl Write,
+    rec_buf: &mut Vec<u8>,
+    role_tag: u8,
+    role: &str,
+    segments: &[(
+        std::borrow::Cow<'_, str>,
+        Option<agent_dump_core::session::timestamp::Timestamp>,
+    )],
+    payload_pos: u64,
+) -> std::io::Result<(u8, u32, u64)> {
+    let has_unsafe = segments
+        .iter()
+        .any(|(s, _)| query_read::has_unsafe_bytes_fast(s));
+    let non_empty = match segments {
+        [] => false,
+        [(only, _)] => {
+            if has_unsafe {
+                query_read::analyze_for_store(only, false).safe_chars > 0
+            } else {
+                !only.is_empty()
+            }
+        }
+        _ => true,
+    };
+    let mut flags = 0u8;
+    if has_unsafe {
+        flags |= READ_MSG_HAS_UNSAFE;
+    }
+    if non_empty {
+        flags |= READ_MSG_NON_EMPTY;
+    }
+    rec_buf.clear();
+    if role_tag == 255 {
+        write_bytes_prefixed(rec_buf, role.as_bytes())?;
+    }
+    let seg_count = u32::try_from(segments.len())
+        .map_err(|_| std::io::Error::other("too many segments"))?;
+    write_u32(rec_buf, seg_count)?;
+    for (seg_text, time) in segments {
+        match time {
+            Some(ts) => {
+                write_u8(rec_buf, 1)?;
+                write_i64(rec_buf, ts.as_microsecond())?;
+            }
+            None => write_u8(rec_buf, 0)?,
+        }
+        write_bytes_prefixed(rec_buf, seg_text.as_bytes())?;
+    }
+    let rec_len = u32::try_from(rec_buf.len())
+        .map_err(|_| std::io::Error::other("record too large"))?;
+    writer.write_all(rec_buf)?;
+    Ok((
+        flags,
+        rec_len,
+        payload_pos.saturating_add(rec_buf.len() as u64),
+    ))
+}
+
+fn write_large_visible_record(
+    writer: &mut impl Write,
+    rec_buf: &mut Vec<u8>,
+    role_tag: u8,
+    role: &str,
+    segments: &[(
+        std::borrow::Cow<'_, str>,
+        Option<agent_dump_core::session::timestamp::Timestamp>,
+    )],
+    payload_pos: u64,
+) -> std::io::Result<(u8, u32, u64)> {
+    let mut flags = READ_MSG_INDEXED_SEGMENTS;
+    let metas: Vec<query_read::SegmentMeta> = segments
+        .iter()
+        .map(|(s, _)| query_read::analyze_for_store(s, true))
+        .collect();
+    if metas.iter().any(|m| m.has_unsafe) {
+        flags |= READ_MSG_HAS_UNSAFE;
+    }
+    let non_empty = match metas.as_slice() {
+        [] => false,
+        [only] => only.safe_chars > 0,
+        _ => true,
+    };
+    if non_empty {
+        flags |= READ_MSG_NON_EMPTY;
+    }
+    let mut meta_size = if role_tag == 255 { 4 + role.len() } else { 0 } + 4;
+    for ((_, time), meta) in segments.iter().zip(metas.iter()) {
+        meta_size += 1
+            + if time.is_some() { 8 } else { 0 }
+            + 8
+            + 4
+            + 4
+            + 1
+            + 4
+            + meta.checkpoints.len() * 4;
+    }
+    let mut seg_text_pos = payload_pos.saturating_add(meta_size as u64);
+    rec_buf.clear();
+    rec_buf.reserve(meta_size);
+    if role_tag == 255 {
+        write_bytes_prefixed(rec_buf, role.as_bytes())?;
+    }
+    let seg_count = u32::try_from(segments.len())
+        .map_err(|_| std::io::Error::other("too many segments"))?;
+    write_u32(rec_buf, seg_count)?;
+    for ((seg_text, time), meta) in segments.iter().zip(metas.iter()) {
+        match time {
+            Some(ts) => {
+                write_u8(rec_buf, 1)?;
+                write_i64(rec_buf, ts.as_microsecond())?;
+            }
+            None => write_u8(rec_buf, 0)?,
+        }
+        let text_len = u32::try_from(seg_text.len())
+            .map_err(|_| std::io::Error::other("seg too large"))?;
+        let safe_chars = u32::try_from(meta.safe_chars)
+            .map_err(|_| std::io::Error::other("seg too large"))?;
+        let seg_flags = if meta.all_safe_ascii {
+            SEG_FLAG_ALL_SAFE_ASCII
+        } else {
+            0
+        } | if meta.has_unsafe {
+            SEG_FLAG_HAS_UNSAFE
+        } else {
+            0
+        };
+        let cp_count = u32::try_from(meta.checkpoints.len())
+            .map_err(|_| std::io::Error::other("too many cps"))?;
+        write_u64(rec_buf, seg_text_pos)?;
+        write_u32(rec_buf, text_len)?;
+        write_u32(rec_buf, safe_chars)?;
+        write_u8(rec_buf, seg_flags)?;
+        write_u32(rec_buf, cp_count)?;
+        for &cp in &meta.checkpoints {
+            write_u32(rec_buf, cp)?;
+        }
+        seg_text_pos = seg_text_pos.saturating_add(seg_text.len() as u64);
+    }
+    debug_assert_eq!(rec_buf.len(), meta_size);
+    let rec_len = u32::try_from(rec_buf.len())
+        .map_err(|_| std::io::Error::other("meta too large"))?;
+    writer.write_all(rec_buf)?;
+    for (seg_text, _) in segments {
+        writer.write_all(seg_text.as_bytes())?;
+    }
+    Ok((flags, rec_len, seg_text_pos))
+}
+
+fn session_has_extra_details(data: &SessionData) -> bool {
+    data.messages.iter().any(|message| {
+        message.parts.iter().any(|p| {
+            matches!(p, Part::Reasoning(_) | Part::Plan(_) | Part::Tool(_))
+        })
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_disk_read_cache(
     dir: &Path,
@@ -1632,12 +1989,21 @@ fn write_disk_read_cache(
     warnings: &[u8],
     sources: &[SourceStat],
     data: &SessionData,
+    no_extra_details: bool,
 ) {
-    if sources.is_empty() || !can_write_disk_cache(dir) {
+    if sources.is_empty()
+        || data.messages.is_empty()
+        || !can_write_disk_cache(dir)
+    {
         return;
     }
     let Some((tmp_path, mut file)) = create_private_temp_file(dir) else {
         return;
+    };
+    let extra_flags = if no_extra_details {
+        HEADER_FLAG_NO_EXTRA_DETAILS
+    } else {
+        0
     };
     let result = (|| -> std::io::Result<u64> {
         let mut header_buf = Vec::with_capacity(512);
@@ -1651,9 +2017,11 @@ fn write_disk_read_cache(
                 revision,
                 incomplete,
                 zh,
+                extra_flags,
                 warnings,
                 sources,
                 total_messages: data.messages.len(),
+                expected_file_len: 0,
             },
         )?;
         let index_offset = header_buf.len() as u64;
@@ -1668,45 +2036,50 @@ fn write_disk_read_cache(
 
         for (idx, message) in data.messages.iter().enumerate() {
             let role_tag = role_to_tag(&message.role);
-            rec_buf.clear();
-            if role_tag == 255 {
-                write_bytes_prefixed(&mut rec_buf, message.role.as_bytes())?;
-            }
             let segments = transcript::visible_segments(message);
-            let seg_count = u32::try_from(segments.len())
-                .map_err(|_| std::io::Error::other("too many segments"))?;
-            write_u32(&mut rec_buf, seg_count)?;
+            let mut has_dated = false;
+            let mut min_micros = i64::MAX;
+            let mut max_micros = i64::MIN;
+            let mut total_text_bytes = 0usize;
             for (seg_text, time) in &segments {
-                match time {
-                    Some(ts) => {
-                        write_u8(&mut rec_buf, 1)?;
-                        write_i64(&mut rec_buf, ts.as_microsecond())?;
-                    }
-                    None => write_u8(&mut rec_buf, 0)?,
+                total_text_bytes =
+                    total_text_bytes.saturating_add(seg_text.len());
+                if let Some(ts) = time {
+                    let micros = ts.as_microsecond();
+                    has_dated = true;
+                    min_micros = min_micros.min(micros);
+                    max_micros = max_micros.max(micros);
                 }
-                write_bytes_prefixed(&mut rec_buf, seg_text.as_bytes())?;
             }
-            let vis_offset = payload_pos;
-            let vis_len = u32::try_from(rec_buf.len())
-                .map_err(|_| std::io::Error::other("record too large"))?;
-            writer.write_all(&rec_buf)?;
-            payload_pos = payload_pos.saturating_add(rec_buf.len() as u64);
+            if !has_dated {
+                min_micros = 0;
+                max_micros = 0;
+            }
 
-            let has_extra_details = message.parts.iter().any(|p| {
-                matches!(p, Part::Reasoning(_) | Part::Plan(_) | Part::Tool(_))
-            });
-            let (det_offset, det_len) = if has_extra_details {
-                let details_body = render::reader_message(message, true);
-                let len = u32::try_from(details_body.len())
-                    .map_err(|_| std::io::Error::other("details too large"))?;
-                let off = payload_pos;
-                writer.write_all(details_body.as_bytes())?;
-                payload_pos =
-                    payload_pos.saturating_add(details_body.len() as u64);
-                (off, len)
-            } else {
-                (0u64, 0u32)
-            };
+            let mut msg_flags = if has_dated { READ_MSG_HAS_DATED } else { 0 };
+            let rec_offset = payload_pos;
+            let (extra_msg_flags, rec_len, next_pos) =
+                if total_text_bytes < query_read::CHECKPOINT_MIN_BYTES {
+                    write_small_visible_record(
+                        &mut writer,
+                        &mut rec_buf,
+                        role_tag,
+                        &message.role,
+                        &segments,
+                        payload_pos,
+                    )?
+                } else {
+                    write_large_visible_record(
+                        &mut writer,
+                        &mut rec_buf,
+                        role_tag,
+                        &message.role,
+                        &segments,
+                        payload_pos,
+                    )?
+                };
+            msg_flags |= extra_msg_flags;
+            payload_pos = next_pos;
 
             if payload_pos > DISK_CACHE_MAX_BYTES {
                 return Err(std::io::Error::other("cache entry exceeds limit"));
@@ -1715,14 +2088,36 @@ fn write_disk_read_cache(
             let slot = &mut index_buf[idx * READ_INDEX_ENTRY_BYTES
                 ..(idx + 1) * READ_INDEX_ENTRY_BYTES];
             slot[0] = role_tag;
-            slot[1..9].copy_from_slice(&vis_offset.to_le_bytes());
-            slot[9..13].copy_from_slice(&vis_len.to_le_bytes());
-            slot[13..21].copy_from_slice(&det_offset.to_le_bytes());
-            slot[21..25].copy_from_slice(&det_len.to_le_bytes());
+            slot[1] = msg_flags;
+            slot[2..4].copy_from_slice(&0u16.to_le_bytes());
+            slot[4..12].copy_from_slice(&rec_offset.to_le_bytes());
+            slot[12..16].copy_from_slice(&rec_len.to_le_bytes());
+            slot[16..24].copy_from_slice(&min_micros.to_le_bytes());
+            slot[24..32].copy_from_slice(&max_micros.to_le_bytes());
         }
         writer.flush()?;
         drop(writer);
-        file.seek(SeekFrom::Start(index_offset))?;
+        header_buf.clear();
+        write_disk_header(
+            &mut header_buf,
+            &DiskHeaderWrite {
+                magic: *DISK_CACHE_MAGIC_READ,
+                scheme,
+                source_root,
+                id,
+                revision,
+                incomplete,
+                zh,
+                extra_flags,
+                warnings,
+                sources,
+                total_messages: data.messages.len(),
+                expected_file_len: payload_pos,
+            },
+        )?;
+        debug_assert_eq!(header_buf.len() as u64, index_offset);
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&header_buf)?;
         file.write_all(&index_buf)?;
         file.flush()?;
         Ok(payload_pos)
@@ -1730,8 +2125,13 @@ fn write_disk_read_cache(
     drop(file);
     match result {
         Ok(size) if size <= DISK_CACHE_MAX_BYTES => {
-            let final_path =
-                disk_cache_file_path(dir, scheme, source_root, id, "read");
+            let final_path = disk_cache_file_path(
+                dir,
+                scheme,
+                source_root,
+                id,
+                DISK_CACHE_SUFFIX_READ,
+            );
             if std::fs::rename(&tmp_path, &final_path).is_ok() {
                 prune_disk_cache_dir(dir, &final_path);
             } else {
@@ -1744,45 +2144,717 @@ fn write_disk_read_cache(
     }
 }
 
-fn read_disk_index_entry(
-    file: &mut File,
-    index_offset: u64,
-    msg_idx: usize,
-) -> std::io::Result<(u8, u64, u32, u64, u32)> {
-    let pos = index_offset + (msg_idx * READ_INDEX_ENTRY_BYTES) as u64;
-    file.seek(SeekFrom::Start(pos))?;
-    let mut raw = [0u8; READ_INDEX_ENTRY_BYTES];
-    file.read_exact(&mut raw)?;
-    let role_tag = raw[0];
-    let vis_offset = u64::from_le_bytes(raw[1..9].try_into().unwrap());
-    let vis_len = u32::from_le_bytes(raw[9..13].try_into().unwrap());
-    let det_offset = u64::from_le_bytes(raw[13..21].try_into().unwrap());
-    let det_len = u32::from_le_bytes(raw[21..25].try_into().unwrap());
-    Ok((role_tag, vis_offset, vis_len, det_offset, det_len))
+#[allow(clippy::too_many_arguments)]
+fn write_disk_details_cache(
+    dir: &Path,
+    scheme: &str,
+    source_root: &Path,
+    id: &str,
+    revision: &str,
+    incomplete: bool,
+    zh: bool,
+    warnings: &[u8],
+    sources: &[SourceStat],
+    data: &SessionData,
+) {
+    if sources.is_empty()
+        || data.messages.is_empty()
+        || !can_write_disk_cache(dir)
+    {
+        return;
+    }
+    let Some((tmp_path, mut file)) = create_private_temp_file(dir) else {
+        return;
+    };
+    let result = (|| -> std::io::Result<u64> {
+        let mut header_buf = Vec::with_capacity(512);
+        write_disk_header(
+            &mut header_buf,
+            &DiskHeaderWrite {
+                magic: *DISK_CACHE_MAGIC_DETAILS,
+                scheme,
+                source_root,
+                id,
+                revision,
+                incomplete,
+                zh,
+                extra_flags: 0,
+                warnings,
+                sources,
+                total_messages: data.messages.len(),
+                expected_file_len: 0,
+            },
+        )?;
+        let index_offset = header_buf.len() as u64;
+        let index_size = data.messages.len() * DETAILS_INDEX_ENTRY_BYTES;
+        let mut index_buf = vec![0u8; index_size];
+        let mut payload_pos = index_offset + index_size as u64;
+
+        file.write_all(&header_buf)?;
+        file.write_all(&index_buf)?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, &mut file);
+        let mut raw_buf = Vec::with_capacity(4096);
+        let mut safe_buf = String::new();
+        let mut meta_buf = Vec::with_capacity(256);
+
+        for (idx, message) in data.messages.iter().enumerate() {
+            let role_tag = role_to_tag(&message.role);
+            let body = render::reader_message_with_scratch(
+                message,
+                true,
+                &mut raw_buf,
+                &mut safe_buf,
+            );
+            let meta = query_read::analyze_already_safe_for_store(body, true);
+            let mut det_flags = 0u8;
+            if meta.all_safe_ascii {
+                det_flags |= DETAILS_MSG_ALL_SAFE_ASCII;
+            }
+            if !meta.checkpoints.is_empty() {
+                det_flags |= DETAILS_MSG_HAS_CHECKPOINTS;
+            }
+            meta_buf.clear();
+            if role_tag == 255 {
+                write_bytes_prefixed(&mut meta_buf, message.role.as_bytes())?;
+            }
+            if !meta.checkpoints.is_empty() {
+                let cp_count = u32::try_from(meta.checkpoints.len())
+                    .map_err(|_| std::io::Error::other("too many cps"))?;
+                write_u32(&mut meta_buf, cp_count)?;
+                for &cp in &meta.checkpoints {
+                    write_u32(&mut meta_buf, cp)?;
+                }
+            }
+            let body_offset = payload_pos;
+            let meta_len = u32::try_from(meta_buf.len())
+                .map_err(|_| std::io::Error::other("meta too large"))?;
+            let body_len = u32::try_from(body.len())
+                .map_err(|_| std::io::Error::other("body too large"))?;
+            let safe_chars = u32::try_from(meta.safe_chars)
+                .map_err(|_| std::io::Error::other("body too large"))?;
+            writer.write_all(&meta_buf)?;
+            writer.write_all(body.as_bytes())?;
+            payload_pos = payload_pos
+                .saturating_add(meta_buf.len() as u64)
+                .saturating_add(body.len() as u64);
+
+            // Release oversized scratch buffers after huge tool messages to bound RSS.
+            if raw_buf.capacity() > 4 * 1024 * 1024 {
+                raw_buf = Vec::new();
+            }
+            if safe_buf.capacity() > 4 * 1024 * 1024 {
+                safe_buf = String::new();
+            }
+
+            if payload_pos > DISK_CACHE_MAX_BYTES {
+                return Err(std::io::Error::other("cache entry exceeds limit"));
+            }
+
+            let slot = &mut index_buf[idx * DETAILS_INDEX_ENTRY_BYTES
+                ..(idx + 1) * DETAILS_INDEX_ENTRY_BYTES];
+            slot[0] = role_tag;
+            slot[1] = det_flags;
+            slot[2..4].copy_from_slice(&0u16.to_le_bytes());
+            slot[4..8].copy_from_slice(&safe_chars.to_le_bytes());
+            slot[8..16].copy_from_slice(&body_offset.to_le_bytes());
+            slot[16..20].copy_from_slice(&body_len.to_le_bytes());
+            slot[20..24].copy_from_slice(&meta_len.to_le_bytes());
+        }
+        writer.flush()?;
+        drop(writer);
+        header_buf.clear();
+        write_disk_header(
+            &mut header_buf,
+            &DiskHeaderWrite {
+                magic: *DISK_CACHE_MAGIC_DETAILS,
+                scheme,
+                source_root,
+                id,
+                revision,
+                incomplete,
+                zh,
+                extra_flags: 0,
+                warnings,
+                sources,
+                total_messages: data.messages.len(),
+                expected_file_len: payload_pos,
+            },
+        )?;
+        debug_assert_eq!(header_buf.len() as u64, index_offset);
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&header_buf)?;
+        file.write_all(&index_buf)?;
+        file.flush()?;
+        Ok(payload_pos)
+    })();
+    drop(file);
+    match result {
+        Ok(size) if size <= DISK_CACHE_MAX_BYTES => {
+            let final_path = disk_cache_file_path(
+                dir,
+                scheme,
+                source_root,
+                id,
+                DISK_CACHE_SUFFIX_DETAILS,
+            );
+            if std::fs::rename(&tmp_path, &final_path).is_ok() {
+                prune_disk_cache_dir(dir, &final_path);
+            } else {
+                let _ = std::fs::remove_file(&tmp_path);
+            }
+        }
+        _ => {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+    }
 }
 
-fn decode_visible_record(
-    role_tag: u8,
-    raw: &[u8],
-) -> Option<(String, Vec<query_read::StoredSegment>)> {
-    let mut cursor = std::io::Cursor::new(raw);
-    let role = if let Some(known) = tag_to_role(role_tag) {
-        known.to_owned()
-    } else {
-        read_string_prefixed(&mut cursor, 1024)?
-    };
-    let seg_count = usize::try_from(read_u32(&mut cursor)?).ok()?;
-    let mut segments = Vec::with_capacity(seg_count);
-    for _ in 0..seg_count {
-        let time_micros = match read_u8(&mut cursor)? {
-            0 => None,
-            1 => Some(read_i64(&mut cursor)?),
-            _ => return None,
-        };
-        let text = read_string_prefixed(&mut cursor, raw.len())?;
-        segments.push(query_read::StoredSegment { text, time_micros });
+struct DiskVisibleStore {
+    entries: Vec<ReadIndexEntry>,
+    reader: SlidingBlockReader,
+    meta_buf: Vec<u8>,
+    last_large: Option<(usize, Vec<(u64, u32)>)>,
+}
+
+impl DiskVisibleStore {
+    fn open(
+        mut file: File,
+        index_offset: u64,
+        total_messages: usize,
+        file_len: u64,
+    ) -> Option<Self> {
+        let index_bytes = total_messages.checked_mul(READ_INDEX_ENTRY_BYTES)?;
+        let index_end = index_offset.checked_add(index_bytes as u64)?;
+        if index_end > file_len {
+            return None;
+        }
+        file.seek(SeekFrom::Start(index_offset)).ok()?;
+        let mut entries = Vec::with_capacity(total_messages);
+        let chunk_entries = (64 * 1024) / READ_INDEX_ENTRY_BYTES;
+        let mut buf = vec![0u8; chunk_entries * READ_INDEX_ENTRY_BYTES];
+        let mut remaining = total_messages;
+        while remaining > 0 {
+            let take = remaining.min(chunk_entries);
+            let slice = &mut buf[..take * READ_INDEX_ENTRY_BYTES];
+            file.read_exact(slice).ok()?;
+            for chunk in slice.chunks_exact(READ_INDEX_ENTRY_BYTES) {
+                let reserved =
+                    u16::from_le_bytes(chunk[2..4].try_into().unwrap());
+                if reserved != 0 {
+                    return None;
+                }
+                let rec_offset =
+                    u64::from_le_bytes(chunk[4..12].try_into().unwrap());
+                let rec_len =
+                    u32::from_le_bytes(chunk[12..16].try_into().unwrap());
+                if rec_offset < index_end
+                    || rec_offset.checked_add(u64::from(rec_len))? > file_len
+                {
+                    return None;
+                }
+                entries.push(ReadIndexEntry {
+                    role_tag: chunk[0],
+                    msg_flags: chunk[1],
+                    rec_offset,
+                    rec_len,
+                    min_micros: i64::from_le_bytes(
+                        chunk[16..24].try_into().unwrap(),
+                    ),
+                    max_micros: i64::from_le_bytes(
+                        chunk[24..32].try_into().unwrap(),
+                    ),
+                });
+            }
+            remaining -= take;
+        }
+        Some(Self {
+            entries,
+            reader: SlidingBlockReader::new(file, file_len, index_end),
+            meta_buf: Vec::new(),
+            last_large: None,
+        })
     }
-    Some((role, segments))
+}
+
+impl query_read::IndexedReadStore for DiskVisibleStore {
+    fn prefilter(
+        &self,
+        msg_idx: usize,
+        wanted_role: Option<&str>,
+        date_bounds: Option<(Option<i64>, Option<i64>)>,
+    ) -> query_read::Prefilter {
+        let Some(entry) = self.entries.get(msg_idx) else {
+            return query_read::Prefilter::Check;
+        };
+        if (entry.msg_flags & READ_MSG_NON_EMPTY) == 0 {
+            return query_read::Prefilter::Skip;
+        }
+        if let Some(wanted) = wanted_role
+            && let Some(known) = tag_to_role(entry.role_tag)
+            && known != wanted
+        {
+            return query_read::Prefilter::Skip;
+        }
+        if let Some((since_lo, until_hi_excl)) = date_bounds {
+            if (entry.msg_flags & READ_MSG_HAS_DATED) == 0 {
+                return query_read::Prefilter::Skip;
+            }
+            if let Some(lo) = since_lo
+                && entry.max_micros < lo
+            {
+                return query_read::Prefilter::Skip;
+            }
+            if let Some(hi) = until_hi_excl
+                && entry.min_micros >= hi
+            {
+                return query_read::Prefilter::Skip;
+            }
+        }
+        query_read::Prefilter::Check
+    }
+
+    fn load_message(
+        &mut self,
+        msg_idx: usize,
+        order: query_read::Order,
+    ) -> Result<query_read::IndexedMessage<'_>, query_read::IndexedStoreError>
+    {
+        let entry = self
+            .entries
+            .get(msg_idx)
+            .ok_or(query_read::IndexedStoreError::Corrupt)?;
+        let role_tag = entry.role_tag;
+        let msg_flags = entry.msg_flags;
+        let rec_offset = entry.rec_offset;
+        let rec_len = entry.rec_len as usize;
+
+        if (msg_flags & READ_MSG_INDEXED_SEGMENTS) != 0 {
+            self.reader.read_exact_into(
+                rec_offset,
+                rec_len,
+                &mut self.meta_buf,
+            )?;
+            let mut raw = self.meta_buf.as_slice();
+            let role = if let Some(known) = tag_to_role(role_tag) {
+                known.to_owned()
+            } else {
+                read_str_prefixed_slice(&mut raw, 1024)
+                    .ok_or(query_read::IndexedStoreError::Corrupt)?
+                    .to_owned()
+            };
+            let seg_count = usize::try_from(
+                read_u32_slice(&mut raw)
+                    .ok_or(query_read::IndexedStoreError::Corrupt)?,
+            )
+            .map_err(|_| query_read::IndexedStoreError::Corrupt)?;
+            if seg_count > 100_000 {
+                return Err(query_read::IndexedStoreError::Corrupt);
+            }
+            let mut segments = Vec::with_capacity(seg_count);
+            let mut spans = Vec::with_capacity(seg_count);
+            for _ in 0..seg_count {
+                let time_micros = match read_u8_slice(&mut raw)
+                    .ok_or(query_read::IndexedStoreError::Corrupt)?
+                {
+                    0 => None,
+                    1 => Some(
+                        read_i64_slice(&mut raw)
+                            .ok_or(query_read::IndexedStoreError::Corrupt)?,
+                    ),
+                    _ => return Err(query_read::IndexedStoreError::Corrupt),
+                };
+                let text_offset = read_u64_slice(&mut raw)
+                    .ok_or(query_read::IndexedStoreError::Corrupt)?;
+                let byte_len = read_u32_slice(&mut raw)
+                    .ok_or(query_read::IndexedStoreError::Corrupt)?;
+                if text_offset < self.reader.payload_start
+                    || text_offset
+                        .checked_add(u64::from(byte_len))
+                        .is_none_or(|end| end > self.reader.file_len)
+                {
+                    return Err(query_read::IndexedStoreError::Corrupt);
+                }
+                let safe_chars = usize::try_from(
+                    read_u32_slice(&mut raw)
+                        .ok_or(query_read::IndexedStoreError::Corrupt)?,
+                )
+                .map_err(|_| query_read::IndexedStoreError::Corrupt)?;
+                let seg_flags = read_u8_slice(&mut raw)
+                    .ok_or(query_read::IndexedStoreError::Corrupt)?;
+                let cp_count = usize::try_from(
+                    read_u32_slice(&mut raw)
+                        .ok_or(query_read::IndexedStoreError::Corrupt)?,
+                )
+                .map_err(|_| query_read::IndexedStoreError::Corrupt)?;
+                if cp_count.saturating_mul(4) > raw.len() {
+                    return Err(query_read::IndexedStoreError::Corrupt);
+                }
+                let mut checkpoints = Vec::with_capacity(cp_count);
+                let mut prev = 0u32;
+                for _ in 0..cp_count {
+                    let cp = read_u32_slice(&mut raw)
+                        .ok_or(query_read::IndexedStoreError::Corrupt)?;
+                    if cp < prev || cp > byte_len {
+                        return Err(query_read::IndexedStoreError::Corrupt);
+                    }
+                    prev = cp;
+                    checkpoints.push(cp);
+                }
+                spans.push((text_offset, byte_len));
+                segments.push(query_read::IndexedSegmentMeta {
+                    time_micros,
+                    byte_len,
+                    safe_chars,
+                    all_safe_ascii: (seg_flags & SEG_FLAG_ALL_SAFE_ASCII) != 0,
+                    has_unsafe: (seg_flags & SEG_FLAG_HAS_UNSAFE) != 0,
+                    checkpoints,
+                });
+            }
+            if !raw.is_empty() {
+                return Err(query_read::IndexedStoreError::Corrupt);
+            }
+            self.last_large = Some((msg_idx, spans));
+            return Ok(query_read::IndexedMessage::LargeVisible {
+                role,
+                segments,
+            });
+        }
+
+        let mut raw =
+            self.reader.read_small_slice(rec_offset, rec_len, order)?;
+        let role = if let Some(known) = tag_to_role(role_tag) {
+            known
+        } else {
+            read_str_prefixed_slice(&mut raw, 1024)
+                .ok_or(query_read::IndexedStoreError::Corrupt)?
+        };
+        let seg_count = usize::try_from(
+            read_u32_slice(&mut raw)
+                .ok_or(query_read::IndexedStoreError::Corrupt)?,
+        )
+        .map_err(|_| query_read::IndexedStoreError::Corrupt)?;
+        if seg_count > 100_000 {
+            return Err(query_read::IndexedStoreError::Corrupt);
+        }
+        let mut segments = Vec::with_capacity(seg_count);
+        for _ in 0..seg_count {
+            let time_micros = match read_u8_slice(&mut raw)
+                .ok_or(query_read::IndexedStoreError::Corrupt)?
+            {
+                0 => None,
+                1 => Some(
+                    read_i64_slice(&mut raw)
+                        .ok_or(query_read::IndexedStoreError::Corrupt)?,
+                ),
+                _ => return Err(query_read::IndexedStoreError::Corrupt),
+            };
+            let text = read_str_prefixed_slice(&mut raw, rec_len)
+                .ok_or(query_read::IndexedStoreError::Corrupt)?;
+            segments.push((text, time_micros));
+        }
+        if !raw.is_empty() {
+            return Err(query_read::IndexedStoreError::Corrupt);
+        }
+        Ok(query_read::IndexedMessage::SmallVisible {
+            role,
+            has_unsafe: (msg_flags & READ_MSG_HAS_UNSAFE) != 0,
+            segments,
+        })
+    }
+
+    fn read_segment_bytes(
+        &mut self,
+        msg_idx: usize,
+        seg_idx: usize,
+        byte_start: u32,
+        byte_len: u32,
+        out: &mut Vec<u8>,
+    ) -> Result<(), query_read::IndexedStoreError> {
+        let Some((cached_idx, spans)) = &self.last_large else {
+            return Err(query_read::IndexedStoreError::Corrupt);
+        };
+        if *cached_idx != msg_idx {
+            return Err(query_read::IndexedStoreError::Corrupt);
+        }
+        let &(text_offset, total_len) = spans
+            .get(seg_idx)
+            .ok_or(query_read::IndexedStoreError::Corrupt)?;
+        if u64::from(byte_start).saturating_add(u64::from(byte_len))
+            > u64::from(total_len)
+        {
+            return Err(query_read::IndexedStoreError::Corrupt);
+        }
+        self.reader.read_exact_into(
+            text_offset.saturating_add(u64::from(byte_start)),
+            byte_len as usize,
+            out,
+        )
+    }
+}
+
+struct DiskDetailsStore {
+    entries: Vec<DetailsIndexEntry>,
+    reader: SlidingBlockReader,
+    meta_buf: Vec<u8>,
+}
+
+impl DiskDetailsStore {
+    fn open(
+        mut file: File,
+        index_offset: u64,
+        total_messages: usize,
+        file_len: u64,
+    ) -> Option<Self> {
+        let index_bytes =
+            total_messages.checked_mul(DETAILS_INDEX_ENTRY_BYTES)?;
+        let index_end = index_offset.checked_add(index_bytes as u64)?;
+        if index_end > file_len {
+            return None;
+        }
+        file.seek(SeekFrom::Start(index_offset)).ok()?;
+        let mut entries = Vec::with_capacity(total_messages);
+        let chunk_entries = (64 * 1024) / DETAILS_INDEX_ENTRY_BYTES;
+        let mut buf = vec![0u8; chunk_entries * DETAILS_INDEX_ENTRY_BYTES];
+        let mut remaining = total_messages;
+        while remaining > 0 {
+            let take = remaining.min(chunk_entries);
+            let slice = &mut buf[..take * DETAILS_INDEX_ENTRY_BYTES];
+            file.read_exact(slice).ok()?;
+            for chunk in slice.chunks_exact(DETAILS_INDEX_ENTRY_BYTES) {
+                let reserved =
+                    u16::from_le_bytes(chunk[2..4].try_into().unwrap());
+                if reserved != 0 {
+                    return None;
+                }
+                let safe_chars =
+                    u32::from_le_bytes(chunk[4..8].try_into().unwrap());
+                let body_offset =
+                    u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+                let body_len =
+                    u32::from_le_bytes(chunk[16..20].try_into().unwrap());
+                let meta_len =
+                    u32::from_le_bytes(chunk[20..24].try_into().unwrap());
+                let total_len =
+                    u64::from(meta_len).checked_add(u64::from(body_len))?;
+                if body_offset < index_end
+                    || body_offset.checked_add(total_len)? > file_len
+                {
+                    return None;
+                }
+                entries.push(DetailsIndexEntry {
+                    role_tag: chunk[0],
+                    det_flags: chunk[1],
+                    safe_chars,
+                    body_offset,
+                    body_len,
+                    meta_len,
+                });
+            }
+            remaining -= take;
+        }
+        Some(Self {
+            entries,
+            reader: SlidingBlockReader::new(file, file_len, index_end),
+            meta_buf: Vec::new(),
+        })
+    }
+}
+
+impl query_read::IndexedReadStore for DiskDetailsStore {
+    fn prefilter(
+        &self,
+        msg_idx: usize,
+        wanted_role: Option<&str>,
+        _date_bounds: Option<(Option<i64>, Option<i64>)>,
+    ) -> query_read::Prefilter {
+        let Some(entry) = self.entries.get(msg_idx) else {
+            return query_read::Prefilter::Check;
+        };
+        if entry.safe_chars == 0 || entry.body_len == 0 {
+            return query_read::Prefilter::Skip;
+        }
+        if let Some(wanted) = wanted_role
+            && let Some(known) = tag_to_role(entry.role_tag)
+            && known != wanted
+        {
+            return query_read::Prefilter::Skip;
+        }
+        query_read::Prefilter::Check
+    }
+
+    fn load_message(
+        &mut self,
+        msg_idx: usize,
+        order: query_read::Order,
+    ) -> Result<query_read::IndexedMessage<'_>, query_read::IndexedStoreError>
+    {
+        let entry = self
+            .entries
+            .get(msg_idx)
+            .ok_or(query_read::IndexedStoreError::Corrupt)?;
+        let role_tag = entry.role_tag;
+        let det_flags = entry.det_flags;
+        let safe_chars = entry.safe_chars as usize;
+        let body_offset = entry.body_offset;
+        let body_len = entry.body_len;
+        let meta_len = entry.meta_len as usize;
+        let all_safe_ascii = (det_flags & DETAILS_MSG_ALL_SAFE_ASCII) != 0;
+        let has_checkpoints = (det_flags & DETAILS_MSG_HAS_CHECKPOINTS) != 0;
+        let total_rec_len = meta_len.saturating_add(body_len as usize);
+
+        if body_len as usize >= query_read::CHECKPOINT_MIN_BYTES
+            || total_rec_len > DISK_SLIDING_MAX_RECORD_BYTES
+            || has_checkpoints
+        {
+            let (role, checkpoints) = if meta_len == 0 {
+                let role = tag_to_role(role_tag)
+                    .ok_or(query_read::IndexedStoreError::Corrupt)?
+                    .to_owned();
+                if has_checkpoints {
+                    return Err(query_read::IndexedStoreError::Corrupt);
+                }
+                (role, Vec::new())
+            } else {
+                self.reader.read_exact_into(
+                    body_offset,
+                    meta_len,
+                    &mut self.meta_buf,
+                )?;
+                let mut raw = self.meta_buf.as_slice();
+                let role = if let Some(known) = tag_to_role(role_tag) {
+                    known.to_owned()
+                } else {
+                    read_str_prefixed_slice(&mut raw, 1024)
+                        .ok_or(query_read::IndexedStoreError::Corrupt)?
+                        .to_owned()
+                };
+                let checkpoints = if has_checkpoints {
+                    let cp_count = usize::try_from(
+                        read_u32_slice(&mut raw)
+                            .ok_or(query_read::IndexedStoreError::Corrupt)?,
+                    )
+                    .map_err(|_| query_read::IndexedStoreError::Corrupt)?;
+                    if cp_count.saturating_mul(4) > raw.len() {
+                        return Err(query_read::IndexedStoreError::Corrupt);
+                    }
+                    let mut cps = Vec::with_capacity(cp_count);
+                    let mut prev = 0u32;
+                    for _ in 0..cp_count {
+                        let cp = read_u32_slice(&mut raw)
+                            .ok_or(query_read::IndexedStoreError::Corrupt)?;
+                        if cp < prev || cp > body_len {
+                            return Err(query_read::IndexedStoreError::Corrupt);
+                        }
+                        prev = cp;
+                        cps.push(cp);
+                    }
+                    cps
+                } else {
+                    Vec::new()
+                };
+                if !raw.is_empty() {
+                    return Err(query_read::IndexedStoreError::Corrupt);
+                }
+                (role, checkpoints)
+            };
+            return Ok(query_read::IndexedMessage::LargeDetails {
+                role,
+                byte_len: body_len,
+                safe_chars,
+                all_safe_ascii,
+                checkpoints,
+            });
+        }
+
+        let rec =
+            self.reader
+                .read_small_slice(body_offset, total_rec_len, order)?;
+        let (mut meta_raw, body_raw) = rec
+            .split_at_checked(meta_len)
+            .ok_or(query_read::IndexedStoreError::Corrupt)?;
+        let role = if let Some(known) = tag_to_role(role_tag) {
+            known
+        } else {
+            read_str_prefixed_slice(&mut meta_raw, 1024)
+                .ok_or(query_read::IndexedStoreError::Corrupt)?
+        };
+        if !meta_raw.is_empty() {
+            return Err(query_read::IndexedStoreError::Corrupt);
+        }
+        let safe_body = std::str::from_utf8(body_raw)
+            .map_err(|_| query_read::IndexedStoreError::Corrupt)?;
+        Ok(query_read::IndexedMessage::SmallDetails {
+            role,
+            safe_body,
+            safe_chars,
+            all_safe_ascii,
+        })
+    }
+
+    fn read_segment_bytes(
+        &mut self,
+        msg_idx: usize,
+        seg_idx: usize,
+        byte_start: u32,
+        byte_len: u32,
+        out: &mut Vec<u8>,
+    ) -> Result<(), query_read::IndexedStoreError> {
+        if seg_idx != 0 {
+            return Err(query_read::IndexedStoreError::Corrupt);
+        }
+        let entry = self
+            .entries
+            .get(msg_idx)
+            .ok_or(query_read::IndexedStoreError::Corrupt)?;
+        if u64::from(byte_start).saturating_add(u64::from(byte_len))
+            > u64::from(entry.body_len)
+        {
+            return Err(query_read::IndexedStoreError::Corrupt);
+        }
+        let start = entry
+            .body_offset
+            .saturating_add(u64::from(entry.meta_len))
+            .saturating_add(u64::from(byte_start));
+        self.reader.read_exact_into(start, byte_len as usize, out)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_disk_page_with_store(
+    header: &DiskCacheHeader,
+    uri: &str,
+    request: &query_read::Request,
+    json: bool,
+    zh: bool,
+    store: &mut impl query_read::IndexedReadStore,
+    out: &mut impl Write,
+    warnings: &mut impl Write,
+) -> Option<crate::Result<()>> {
+    match query_read::page_indexed_store(
+        uri,
+        header.total_messages,
+        &header.revision,
+        request,
+        zh,
+        store,
+    ) {
+        Ok(page) => {
+            let write_res = (|| -> crate::Result<()> {
+                if !header.warnings.is_empty() {
+                    warnings.write_all(&header.warnings)?;
+                }
+                super::read::write_page(&page, json, header.incomplete, zh, out)
+            })();
+            Some(write_res)
+        }
+        Err(query_read::IndexedPageError::Corrupt) => None,
+        Err(query_read::IndexedPageError::Query(error)) => {
+            if !header.warnings.is_empty() {
+                let _ = warnings.write_all(&header.warnings);
+            }
+            Some(Err(error))
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1798,7 +2870,74 @@ fn try_read_disk_page(
     out: &mut impl Write,
     warnings: &mut impl Write,
 ) -> Option<crate::Result<()>> {
-    let path = disk_cache_file_path(dir, scheme, source_root, id, "read");
+    if query_read::request_is_details(request) == Some(true) {
+        let det_path = disk_cache_file_path(
+            dir,
+            scheme,
+            source_root,
+            id,
+            DISK_CACHE_SUFFIX_DETAILS,
+        );
+        if let Ok(mut file) = File::open(&det_path)
+            && let Some((header, index_offset)) = read_and_validate_disk_header(
+                &mut file,
+                *DISK_CACHE_MAGIC_DETAILS,
+                scheme,
+                source_root,
+                id,
+                zh,
+            )
+            && let Some(mut store) = DiskDetailsStore::open(
+                file,
+                index_offset,
+                header.total_messages,
+                header.expected_file_len,
+            )
+            && let Some(result) = run_disk_page_with_store(
+                &header, uri, request, json, zh, &mut store, out, warnings,
+            )
+        {
+            return Some(result);
+        }
+        // Pure-text sessions without Reasoning/Plan/Tool parts have identical
+        // visible and details bodies, so reuse the visible read cache.
+        let vis_path = disk_cache_file_path(
+            dir,
+            scheme,
+            source_root,
+            id,
+            DISK_CACHE_SUFFIX_READ,
+        );
+        let mut file = File::open(&vis_path).ok()?;
+        let (header, index_offset) = read_and_validate_disk_header(
+            &mut file,
+            *DISK_CACHE_MAGIC_READ,
+            scheme,
+            source_root,
+            id,
+            zh,
+        )?;
+        if (header.extra_flags & HEADER_FLAG_NO_EXTRA_DETAILS) == 0 {
+            return None;
+        }
+        let mut store = DiskVisibleStore::open(
+            file,
+            index_offset,
+            header.total_messages,
+            header.expected_file_len,
+        )?;
+        return run_disk_page_with_store(
+            &header, uri, request, json, zh, &mut store, out, warnings,
+        );
+    }
+
+    let path = disk_cache_file_path(
+        dir,
+        scheme,
+        source_root,
+        id,
+        DISK_CACHE_SUFFIX_READ,
+    );
     let mut file = File::open(&path).ok()?;
     let (header, index_offset) = read_and_validate_disk_header(
         &mut file,
@@ -1808,138 +2947,15 @@ fn try_read_disk_page(
         id,
         zh,
     )?;
-    let _ = &header.sources;
-    let _ = header.zh;
-    let file_len = file.metadata().ok()?.len();
-    let index_end = index_offset
-        .checked_add((header.total_messages * READ_INDEX_ENTRY_BYTES) as u64)?;
-    if index_end > file_len {
-        return None;
-    }
-
-    let file_cell = std::cell::RefCell::new(file);
-    let corrupt = std::cell::Cell::new(false);
-    let page_result = query_read::page_indexed(
-        uri,
+    let mut store = DiskVisibleStore::open(
+        file,
+        index_offset,
         header.total_messages,
-        &header.revision,
-        request,
-        zh,
-        |idx| {
-            let mut f = file_cell.borrow_mut();
-            let Ok((role_tag, _, _, _, _)) =
-                read_disk_index_entry(&mut f, index_offset, idx)
-            else {
-                corrupt.set(true);
-                return Err("disk read cache corrupt".into());
-            };
-            Ok(tag_to_role(role_tag).map(str::to_owned))
-        },
-        |idx, details| {
-            let mut f = file_cell.borrow_mut();
-            let Ok((role_tag, vis_off, vis_len, det_off, det_len)) =
-                read_disk_index_entry(&mut f, index_offset, idx)
-            else {
-                corrupt.set(true);
-                return Err("disk read cache corrupt".into());
-            };
-            if details && det_off != 0 {
-                let role = if let Some(known) = tag_to_role(role_tag) {
-                    known.to_owned()
-                } else {
-                    let vis_end = vis_off.saturating_add(u64::from(vis_len));
-                    if vis_end > file_len {
-                        corrupt.set(true);
-                        return Err("disk read cache corrupt".into());
-                    }
-                    let mut raw = vec![0u8; vis_len as usize];
-                    if f.seek(SeekFrom::Start(vis_off)).is_err()
-                        || f.read_exact(&mut raw).is_err()
-                    {
-                        corrupt.set(true);
-                        return Err("disk read cache corrupt".into());
-                    }
-                    let Some((role, _)) = decode_visible_record(role_tag, &raw)
-                    else {
-                        corrupt.set(true);
-                        return Err("disk read cache corrupt".into());
-                    };
-                    role
-                };
-                let det_end = det_off.saturating_add(u64::from(det_len));
-                if det_end > file_len {
-                    corrupt.set(true);
-                    return Err("disk read cache corrupt".into());
-                }
-                let mut buf = vec![0u8; det_len as usize];
-                if f.seek(SeekFrom::Start(det_off)).is_err()
-                    || f.read_exact(&mut buf).is_err()
-                {
-                    corrupt.set(true);
-                    return Err("disk read cache corrupt".into());
-                }
-                let Ok(safe_body) = String::from_utf8(buf) else {
-                    corrupt.set(true);
-                    return Err("disk read cache corrupt".into());
-                };
-                return Ok(query_read::StoredMessage::Details {
-                    role,
-                    safe_body,
-                });
-            }
-            let vis_end = vis_off.saturating_add(u64::from(vis_len));
-            if vis_end > file_len {
-                corrupt.set(true);
-                return Err("disk read cache corrupt".into());
-            }
-            let mut raw = vec![0u8; vis_len as usize];
-            if f.seek(SeekFrom::Start(vis_off)).is_err()
-                || f.read_exact(&mut raw).is_err()
-            {
-                corrupt.set(true);
-                return Err("disk read cache corrupt".into());
-            }
-            let Some((role, segments)) = decode_visible_record(role_tag, &raw)
-            else {
-                corrupt.set(true);
-                return Err("disk read cache corrupt".into());
-            };
-            if details {
-                let mut body = String::new();
-                for (i, seg) in segments.iter().enumerate() {
-                    if i > 0 {
-                        body.push_str("\n\n");
-                    }
-                    render::push_safe_body(&mut body, &seg.text);
-                }
-                return Ok(query_read::StoredMessage::Details {
-                    role,
-                    safe_body: body,
-                });
-            }
-            Ok(query_read::StoredMessage::Visible { role, segments })
-        },
-    );
-    if corrupt.get() {
-        return None;
-    }
-    match page_result {
-        Ok(page) => {
-            let write_res = (|| -> crate::Result<()> {
-                if !header.warnings.is_empty() {
-                    warnings.write_all(&header.warnings)?;
-                }
-                super::read::write_page(&page, json, header.incomplete, zh, out)
-            })();
-            Some(write_res)
-        }
-        Err(error) => {
-            if !header.warnings.is_empty() {
-                let _ = warnings.write_all(&header.warnings);
-            }
-            Some(Err(error))
-        }
-    }
+        header.expected_file_len,
+    )?;
+    run_disk_page_with_store(
+        &header, uri, request, json, zh, &mut store, out, warnings,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1973,9 +2989,11 @@ fn write_disk_ctx_cache(
                 revision,
                 incomplete,
                 zh,
+                extra_flags: 0,
                 warnings,
                 sources,
                 total_messages: data.messages.len(),
+                expected_file_len: 0,
             },
         )?;
         let index_offset = header_buf.len() as u64;
@@ -2007,7 +3025,26 @@ fn write_disk_ctx_cache(
         }
         writer.flush()?;
         drop(writer);
-        file.seek(SeekFrom::Start(index_offset))?;
+        header_buf.clear();
+        write_disk_header(
+            &mut header_buf,
+            &DiskHeaderWrite {
+                magic: *DISK_CACHE_MAGIC_CTX,
+                scheme,
+                source_root,
+                id,
+                revision,
+                incomplete,
+                zh,
+                extra_flags: 0,
+                warnings,
+                sources,
+                total_messages: data.messages.len(),
+                expected_file_len: payload_pos,
+            },
+        )?;
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&header_buf)?;
         file.write_all(&index_buf)?;
         file.flush()?;
         Ok(payload_pos)
@@ -2051,7 +3088,7 @@ fn try_read_disk_context_json(
         id,
         zh,
     )?;
-    let file_len = file.metadata().ok()?.len();
+    let file_len = header.expected_file_len;
     let index_end = index_offset
         .checked_add((header.total_messages * CTX_INDEX_ENTRY_BYTES) as u64)?;
     if index_end > file_len {
@@ -2093,21 +3130,19 @@ fn try_read_disk_context_json(
         if !header.warnings.is_empty() {
             warnings.write_all(&header.warnings)?;
         }
-        out.write_all(
-            b"{\"schema_version\":1,\"kind\":\"context\",\"status\":",
-        )?;
+        out.write_all(br#"{"schema_version":1,"kind":"context","status":"#)?;
         out.write_all(if header.incomplete {
-            b"\"partial\""
+            br#""partial""#
         } else {
-            b"\"ok\""
+            br#""ok""#
         })?;
-        out.write_all(b",\"data\":{\"uri\":")?;
+        out.write_all(br#","data":{"uri":"#)?;
         serde_json::to_writer(&mut *out, &operation.uri)?;
-        out.write_all(b",\"locator\":")?;
+        out.write_all(br#","locator":"#)?;
         serde_json::to_writer(&mut *out, locator)?;
         write!(
             out,
-            ",\"total_messages\":{},\"start\":{},\"end\":{},\"messages\":[",
+            r#","total_messages":{},"start":{},"end":{},"messages":["#,
             header.total_messages,
             range.start + 1,
             range.end
@@ -2116,7 +3151,7 @@ fn try_read_disk_context_json(
             if idx > 0 {
                 out.write_all(b",")?;
             }
-            write!(out, "{{\"position\":{position},\"message\":")?;
+            write!(out, r#"{{"position":{position},"message":"#)?;
             out.write_all(raw_json)?;
             out.write_all(b"}")?;
         }
@@ -2345,8 +3380,7 @@ where
     }
 
     let mut provider = (target.open)();
-    let source_root = if cache.is_none()
-        && disk_cache.is_some()
+    let source_root = if let (None, Some(_)) = (&cache, disk_cache)
         && (is_page || (is_context_print && operation.json))
     {
         provider
@@ -2525,21 +3559,39 @@ where
             )?;
             if let (Some(cache_dir), Some(root), Some(sources)) =
                 (disk_cache, source_root.as_deref(), sources.as_deref())
+                && !data.messages.is_empty()
                 && (page.next_cursor.is_some()
                     || bytes >= DISK_CACHE_MIN_PERSIST_BYTES)
             {
-                write_disk_read_cache(
-                    cache_dir,
-                    target.info.scheme,
-                    root,
-                    target.id,
-                    &revision,
-                    incomplete,
-                    zh,
-                    &captured_warnings,
-                    sources,
-                    &data,
-                );
+                let has_extra = session_has_extra_details(&data);
+                if page.options.details && has_extra {
+                    write_disk_details_cache(
+                        cache_dir,
+                        target.info.scheme,
+                        root,
+                        target.id,
+                        &revision,
+                        incomplete,
+                        zh,
+                        &captured_warnings,
+                        sources,
+                        &data,
+                    );
+                } else {
+                    write_disk_read_cache(
+                        cache_dir,
+                        target.info.scheme,
+                        root,
+                        target.id,
+                        &revision,
+                        incomplete,
+                        zh,
+                        &captured_warnings,
+                        sources,
+                        &data,
+                        !has_extra,
+                    );
+                }
             }
             page
         };
@@ -3163,6 +4215,7 @@ mod tests {
         sources: SourceMode,
         warn_on_find: bool,
         warn_on_read: bool,
+        attach_tool: bool,
         find_calls: Arc<AtomicUsize>,
         read_calls: Arc<AtomicUsize>,
     }
@@ -3174,6 +4227,7 @@ mod tests {
                 sources: SourceMode::SingleFile,
                 warn_on_find: false,
                 warn_on_read: false,
+                attach_tool: false,
                 find_calls: Arc::new(AtomicUsize::new(0)),
                 read_calls: Arc::new(AtomicUsize::new(0)),
             }
@@ -3248,12 +4302,19 @@ mod tests {
                     let role =
                         if index % 2 == 0 { "user" } else { "assistant" };
                     let ts = i64::try_from(index + 1).unwrap();
-                    Message::new(
-                        format!("m{}", index + 1),
-                        role,
-                        ts,
-                        vec![Part::text(line.into(), ts)],
-                    )
+                    let mut parts = vec![Part::text(line.into(), ts)];
+                    if self.0.attach_tool && role == "assistant" {
+                        parts.push(Part::tool(
+                            "bash",
+                            &format!("call-{}", index + 1),
+                            serde_json::json!({
+                                "input": {"cmd": "echo hi"},
+                                "output": format!("工具结果-{}-{}", index + 1, "x中文".repeat(2000))
+                            }),
+                            ts,
+                        ));
+                    }
+                    Message::new(format!("m{}", index + 1), role, ts, parts)
                 })
                 .collect();
             let stats = Stats {
@@ -3926,5 +4987,294 @@ mod tests {
         assert!(matches!(ro_outcome, RunOutcome::Succeeded));
         assert!(ro_warn.is_empty());
         assert!(!ro_out.is_empty());
+    }
+
+    #[test]
+    fn disk_read_decouples_details_slices_large_cjk_and_recovers_corruption() {
+        let dir = TestDir::new();
+        let cache_dir = TestDir::new();
+        let session_path = dir.path().join("big");
+        let giant_cjk = "中文段落测试😺abcdefgh\t".repeat(3_000);
+        let content = format!("intro\n{giant_cjk}\nclosing needle\n");
+        std::fs::write(&session_path, &content).unwrap();
+
+        let state = MockState::new(dir.path().to_path_buf());
+        let rev_calls = Arc::new(AtomicUsize::new(0));
+        let start = page_op(
+            "big",
+            query_read::Request::Start(query_read::Options {
+                limit: 1,
+                max_chars: 9_000,
+                order: query_read::Order::Asc,
+                ..query_read::Options::default()
+            }),
+        );
+
+        let (_, out1, _) = exec_mock_with_disk(
+            &start,
+            "big",
+            &state,
+            &rev_calls,
+            None,
+            Some(cache_dir.path()),
+        )
+        .unwrap();
+        assert_eq!(state.read_calls.load(Ordering::SeqCst), 1);
+
+        let read_path = disk_cache_file_path(
+            cache_dir.path(),
+            "test",
+            dir.path(),
+            "big",
+            DISK_CACHE_SUFFIX_READ,
+        );
+        let details_path = disk_cache_file_path(
+            cache_dir.path(),
+            "test",
+            dir.path(),
+            "big",
+            DISK_CACHE_SUFFIX_DETAILS,
+        );
+        assert!(read_path.exists());
+        assert!(!details_path.exists());
+
+        let direct_state = MockState::new(dir.path().to_path_buf());
+        let direct_rev = Arc::new(AtomicUsize::new(0));
+        let mut cursor = serde_json::from_slice::<serde_json::Value>(&out1)
+            .unwrap()["data"]["next_cursor"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut pages = 1usize;
+        loop {
+            let cont = page_op("big", query_read::Request::Continue(cursor));
+            let (_, cached_out, _) = exec_mock_with_disk(
+                &cont,
+                "big",
+                &state,
+                &rev_calls,
+                None,
+                Some(cache_dir.path()),
+            )
+            .unwrap();
+            let (_, direct_out, _) =
+                exec_mock(&cont, "big", &direct_state, &direct_rev, None)
+                    .unwrap();
+            assert_eq!(cached_out, direct_out);
+            pages += 1;
+            let val: serde_json::Value =
+                serde_json::from_slice(&cached_out).unwrap();
+            match val["data"]["next_cursor"].as_str() {
+                Some(next) => cursor = next.to_owned(),
+                None => break,
+            }
+        }
+        assert!(pages >= 6);
+        assert_eq!(state.read_calls.load(Ordering::SeqCst), 1);
+
+        let details_start = page_op(
+            "big",
+            query_read::Request::Start(query_read::Options {
+                limit: 2,
+                max_chars: 9_000,
+                order: query_read::Order::Desc,
+                details: true,
+                ..query_read::Options::default()
+            }),
+        );
+        let (_, det_cached, _) = exec_mock_with_disk(
+            &details_start,
+            "big",
+            &state,
+            &rev_calls,
+            None,
+            Some(cache_dir.path()),
+        )
+        .unwrap();
+        let (_, det_direct, _) =
+            exec_mock(&details_start, "big", &direct_state, &direct_rev, None)
+                .unwrap();
+        assert_eq!(det_cached, det_direct);
+        assert_eq!(state.read_calls.load(Ordering::SeqCst), 1);
+
+        let match_op = page_op(
+            "big",
+            query_read::Request::Start(query_read::Options {
+                keyword: Some("closing needle".into()),
+                ..query_read::Options::default()
+            }),
+        );
+        let (_, m_cached, _) = exec_mock_with_disk(
+            &match_op,
+            "big",
+            &state,
+            &rev_calls,
+            None,
+            Some(cache_dir.path()),
+        )
+        .unwrap();
+        let (_, m_direct, _) =
+            exec_mock(&match_op, "big", &direct_state, &direct_rev, None)
+                .unwrap();
+        assert_eq!(m_cached, m_direct);
+        assert_eq!(state.read_calls.load(Ordering::SeqCst), 1);
+
+        let raw = std::fs::read(&read_path).unwrap();
+        std::fs::write(&read_path, &raw[..raw.len() / 3]).unwrap();
+        let (_, recovered, warn) = exec_mock_with_disk(
+            &start,
+            "big",
+            &state,
+            &rev_calls,
+            None,
+            Some(cache_dir.path()),
+        )
+        .unwrap();
+        assert!(warn.is_empty());
+        assert_eq!(recovered, out1);
+        assert_eq!(state.read_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn disk_details_cache_decouples_from_visible_and_recovers_corruption() {
+        let dir = TestDir::new();
+        let cache_dir = TestDir::new();
+        let session_path = dir.path().join("tools");
+        std::fs::write(&session_path, "ask-1\nreply-1\nask-2\nreply-2\n")
+            .unwrap();
+
+        let mut state = MockState::new(dir.path().to_path_buf());
+        state.attach_tool = true;
+        let rev_calls = Arc::new(AtomicUsize::new(0));
+
+        let vis_start = page_op(
+            "tools",
+            query_read::Request::Start(query_read::Options {
+                limit: 1,
+                order: query_read::Order::Asc,
+                ..query_read::Options::default()
+            }),
+        );
+        let (_, vis_out1, _) = exec_mock_with_disk(
+            &vis_start,
+            "tools",
+            &state,
+            &rev_calls,
+            None,
+            Some(cache_dir.path()),
+        )
+        .unwrap();
+        assert_eq!(state.read_calls.load(Ordering::SeqCst), 1);
+        let read_path = disk_cache_file_path(
+            cache_dir.path(),
+            "test",
+            dir.path(),
+            "tools",
+            DISK_CACHE_SUFFIX_READ,
+        );
+        let details_path = disk_cache_file_path(
+            cache_dir.path(),
+            "test",
+            dir.path(),
+            "tools",
+            DISK_CACHE_SUFFIX_DETAILS,
+        );
+        assert!(read_path.exists());
+        assert!(!details_path.exists());
+
+        let vis_cursor = serde_json::from_slice::<serde_json::Value>(&vis_out1)
+            .unwrap()["data"]["next_cursor"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let vis_cont =
+            page_op("tools", query_read::Request::Continue(vis_cursor));
+        let (_, vis_out2, _) = exec_mock_with_disk(
+            &vis_cont,
+            "tools",
+            &state,
+            &rev_calls,
+            None,
+            Some(cache_dir.path()),
+        )
+        .unwrap();
+        assert_eq!(state.read_calls.load(Ordering::SeqCst), 1);
+
+        let det_start = page_op(
+            "tools",
+            query_read::Request::Start(query_read::Options {
+                limit: 1,
+                max_chars: 2_500,
+                order: query_read::Order::Desc,
+                details: true,
+                ..query_read::Options::default()
+            }),
+        );
+        let (_, det_out1, _) = exec_mock_with_disk(
+            &det_start,
+            "tools",
+            &state,
+            &rev_calls,
+            None,
+            Some(cache_dir.path()),
+        )
+        .unwrap();
+        assert_eq!(state.read_calls.load(Ordering::SeqCst), 2);
+        assert!(details_path.exists());
+
+        let mut direct_state = MockState::new(dir.path().to_path_buf());
+        direct_state.attach_tool = true;
+        let direct_rev = Arc::new(AtomicUsize::new(0));
+        let mut cursor = serde_json::from_slice::<serde_json::Value>(&det_out1)
+            .unwrap()["data"]["next_cursor"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut det_pages = 1usize;
+        loop {
+            let cont = page_op("tools", query_read::Request::Continue(cursor));
+            let (_, cached_out, _) = exec_mock_with_disk(
+                &cont,
+                "tools",
+                &state,
+                &rev_calls,
+                None,
+                Some(cache_dir.path()),
+            )
+            .unwrap();
+            let (_, direct_out, _) =
+                exec_mock(&cont, "tools", &direct_state, &direct_rev, None)
+                    .unwrap();
+            assert_eq!(cached_out, direct_out);
+            det_pages += 1;
+            let val: serde_json::Value =
+                serde_json::from_slice(&cached_out).unwrap();
+            match val["data"]["next_cursor"].as_str() {
+                Some(next) => cursor = next.to_owned(),
+                None => break,
+            }
+        }
+        assert!(det_pages >= 5);
+        assert_eq!(state.read_calls.load(Ordering::SeqCst), 2);
+
+        let (_, vis_direct2, _) =
+            exec_mock(&vis_cont, "tools", &direct_state, &direct_rev, None)
+                .unwrap();
+        assert_eq!(vis_out2, vis_direct2);
+
+        let raw = std::fs::read(&details_path).unwrap();
+        std::fs::write(&details_path, &raw[..raw.len() / 2]).unwrap();
+        let (_, recovered, warn) = exec_mock_with_disk(
+            &det_start,
+            "tools",
+            &state,
+            &rev_calls,
+            None,
+            Some(cache_dir.path()),
+        )
+        .unwrap();
+        assert!(warn.is_empty());
+        assert_eq!(recovered, det_out1);
+        assert_eq!(state.read_calls.load(Ordering::SeqCst), 3);
     }
 }
