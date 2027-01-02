@@ -60,3 +60,8 @@ const { locale } = Astro.props;
     });
   })();
 </script>
+
+<script>
+  import { observeAmbientMotion } from "../lib/motion-controller";
+  observeAmbientMotion();
+</script>

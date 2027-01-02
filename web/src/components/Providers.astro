@@ -134,6 +134,6 @@ const [headLead, headTail] = t.providersHeading.split(/(?<=[，、,])\s*/);
   import { createMotionController } from "../lib/motion-controller";
 
   for (const root of document.querySelectorAll<HTMLElement>("[data-uri-ticker]")) {
-    createMotionController(root, { observeVisibility: false });
+    createMotionController(root, { threshold: 0 });
   }
 </script>

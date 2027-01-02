@@ -698,6 +698,9 @@
   margin-left: 2px;
   animation: blink 1s steps(1) infinite;
 }
+[data-browse-demo][data-motion-state="paused"] .caret {
+  animation-play-state: paused;
+}
 .doc::before,
 .gtile::before {
   content: "";
@@ -1036,7 +1039,7 @@
   animation: prog var(--cap-autoplay-ms, 6000ms) linear both;
 }
 .capbox[data-motion-state="paused"] .prog i,
-.capbox[data-motion-state="paused"] .rail li {
+.capbox[data-motion-state="paused"] .rail li::after {
   animation-play-state: paused;
 }
 @keyframes prog {
@@ -1196,6 +1199,7 @@
   gap: 10px;
 }
 .rail li {
+  position: relative;
   display: grid;
   gap: 2px;
   padding: 12px 14px;
@@ -1203,15 +1207,25 @@
   border: 1px solid var(--line);
   background: var(--card);
   font-size: 13px;
+}
+.rail li::after {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  border: 1px solid var(--signal-ink);
+  box-shadow: 0 0 0 3px rgb(74 222 128 / 0.22);
+  opacity: 0;
+  pointer-events: none;
   animation: pg 6s infinite both;
 }
-.rail li:nth-child(2) {
+.rail li:nth-child(2)::after {
   animation-delay: 1.5s;
 }
-.rail li:nth-child(3) {
+.rail li:nth-child(3)::after {
   animation-delay: 3s;
 }
-.rail li:nth-child(4) {
+.rail li:nth-child(4)::after {
   animation-delay: 4.5s;
 }
 .rail b {
@@ -1234,13 +1248,11 @@
   0%,
   28%,
   100% {
-    border-color: var(--line);
-    box-shadow: none;
+    opacity: 0;
   }
   6%,
   22% {
-    border-color: var(--signal-ink);
-    box-shadow: 0 0 0 3px rgb(74 222 128 / 0.22);
+    opacity: 1;
   }
 }
 .ex {
@@ -1412,8 +1424,8 @@
   border-color: var(--line-strong);
   color: var(--fg2);
 }
-.okpill .pdot {
-  animation: none;
+.okpill .pdot::after {
+  display: none;
 }
 .okpill.is-reading .pdot {
   background: var(--mfg);
@@ -1809,6 +1821,7 @@
   display: none;
 }
 .lnum {
+  position: relative;
   width: 40px;
   height: 40px;
   display: grid;
@@ -1819,29 +1832,42 @@
   border: 1px solid #34403b;
   font: 600 12px/1 var(--mono);
   color: var(--t-fg);
+}
+.lnum::after {
+  content: attr(data-num);
+  content: attr(data-num) / "";
+  position: absolute;
+  inset: -1px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--signal);
+  color: var(--on-signal);
+  opacity: 0;
+  pointer-events: none;
   animation: lit 8s infinite both;
 }
-.ladder li:nth-child(2) .lnum {
+.ladder li:nth-child(2) .lnum::after {
   animation-delay: 2s;
 }
-.ladder li:nth-child(3) .lnum {
+.ladder li:nth-child(3) .lnum::after {
   animation-delay: 4s;
 }
-.ladder li:nth-child(4) .lnum {
+.ladder li:nth-child(4) .lnum::after {
   animation-delay: 6s;
+}
+.ladder[data-ambient-motion="paused"] .lnum::after,
+.ladder[data-ambient-motion="paused"] .spin {
+  animation-play-state: paused;
 }
 @keyframes lit {
   0%,
   20% {
-    background: var(--signal);
-    color: var(--on-signal);
-    border-color: var(--signal);
+    opacity: 1;
   }
   25%,
   100% {
-    background: rgb(74 222 128 / 0);
-    color: var(--t-fg);
-    border-color: #34403b;
+    opacity: 0;
   }
 }
 .ladder code {
@@ -1947,9 +1973,24 @@
   position: relative;
   width: 100%;
   height: 2px;
+}
+.wire-track {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+}
+.wire-track::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -16px;
+  right: 0;
   background: repeating-linear-gradient(90deg, var(--signal) 0 8px, transparent 8px 16px);
-  background-size: 16px 2px;
   animation: flowx 0.8s linear infinite;
+}
+.flow[data-ambient-motion="paused"] .wire-track::before {
+  animation-play-state: paused;
 }
 .wire::after {
   content: "";
@@ -1961,13 +2002,19 @@
   border-bottom: 6px solid transparent;
 }
 @keyframes flowx {
+  from {
+    transform: translate3d(0, 0, 0);
+  }
   to {
-    background-position: 16px 0;
+    transform: translate3d(16px, 0, 0);
   }
 }
 @keyframes flowy {
+  from {
+    transform: translate3d(0, 0, 0);
+  }
   to {
-    background-position: 0 16px;
+    transform: translate3d(0, 16px, 0);
   }
 }
 .link .rd2 {
@@ -1996,8 +2043,11 @@
   .wire {
     width: 2px;
     height: 56px;
+  }
+  .wire-track::before {
+    top: -16px;
+    left: 0;
     background: repeating-linear-gradient(180deg, var(--signal) 0 8px, transparent 8px 16px);
-    background-size: 2px 16px;
     animation-name: flowy;
   }
   .wire::after {
@@ -2562,7 +2612,7 @@
     animation: prog var(--cap-autoplay-ms, 6000ms) linear both !important;
     animation-play-state: running !important;
   }
-  .capbox[data-motion-state="playing"][data-motion-override="user"] .rail li {
+  .capbox[data-motion-state="playing"][data-motion-override="user"] .rail li::after {
     animation: pg 6s infinite both !important;
     animation-play-state: running !important;
   }
