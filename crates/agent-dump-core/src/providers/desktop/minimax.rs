@@ -5,7 +5,9 @@ use crate::providers::contract::{MessageUsageSample, build_session_usage};
 use crate::providers::desktop::{Cutoff, Kind, timestamp};
 use crate::providers::error::ProviderError;
 use crate::providers::serde_stream::{KeySeed, OptStrSeed};
-use crate::providers::sqlite::connection::{Hasher64, has_table, rows};
+use crate::providers::sqlite::connection::{
+    Hasher64, has_leading_index, has_table, rows,
+};
 use crate::session::usage::{SessionUsage, UsageTotals};
 use crate::session::{Message, Part, Session, SessionData, Stats, TextPart};
 use rusqlite::{Connection, ToSql, types::ValueRef};
@@ -239,19 +241,19 @@ pub fn sessions(
     let mut qrows = stmt.query(params.as_slice())?;
     let mut result =
         crate::providers::contract::Discovery::available(Vec::new());
+    let mut untitled: Vec<usize> = Vec::new();
     while let Some(r) = qrows.next()? {
         let session_id = match r.get_ref(0)? {
             ValueRef::Text(b) => std::str::from_utf8(b)?.to_owned(),
             other => string(&value_ref_to_json(other)?),
         };
-        match decode_discovered_session(
-            connection,
-            path,
-            r,
-            &session_id,
-            total_cols,
-        ) {
-            Ok(Some(session)) => result.sessions.push(session),
+        match decode_discovered_session(path, r, &session_id, total_cols) {
+            Ok(Some((session, needs_prompt))) => {
+                if needs_prompt {
+                    untitled.push(result.sessions.len());
+                }
+                result.sessions.push(session);
+            }
             Ok(None) => (),
             Err(error) if id.is_none() => result.failures.push(
                 crate::providers::contract::SessionFailure {
@@ -261,6 +263,11 @@ pub fn sessions(
             ),
             Err(error) => return Err(error),
         }
+    }
+    drop(qrows);
+    drop(stmt);
+    if !untitled.is_empty() {
+        resolve_untitled_prompts(connection, &mut result.sessions, &untitled)?;
     }
     Ok(result)
 }
@@ -276,12 +283,11 @@ fn value_ref_to_json(value: ValueRef<'_>) -> crate::Result<Value> {
 }
 
 fn decode_discovered_session(
-    connection: &Connection,
     path: &Path,
     r: &rusqlite::Row<'_>,
     id: &str,
     total_cols: usize,
-) -> crate::Result<Option<Session>> {
+) -> crate::Result<Option<(Session, bool)>> {
     let visibility = match r.get_ref(2)? {
         ValueRef::Text(b) => std::str::from_utf8(b)?,
         _ => "",
@@ -358,8 +364,9 @@ fn decode_discovered_session(
         ValueRef::Text(b) => std::str::from_utf8(b)?,
         _ => "",
     };
-    let resolved_title = title(raw_title)
-        .map_or_else(|| prompt(connection, id), |t| Ok(Some(t)))?
+    let explicit_title = title(raw_title);
+    let needs_prompt = explicit_title.is_none();
+    let fallback_title = explicit_title
         .or_else(|| crate::providers::title::basename(directory))
         .or_else(|| crate::providers::title::normalize_title(id))
         .unwrap_or_else(|| "Untitled Session".into());
@@ -372,7 +379,7 @@ fn decode_discovered_session(
     let fp = format!("minimax:{:016x}", h.finish());
     let mut session = Session::new(
         id.to_owned(),
-        resolved_title,
+        fallback_title,
         path.to_owned(),
         created,
         updated,
@@ -381,7 +388,7 @@ fn decode_discovered_session(
     session.model = text(&extra["effectiveModel"]).trim().into();
     session.message_count = usize::try_from(msg_count_i64).ok();
     session.source_metadata = json!({ "fingerprint": fp });
-    Ok(Some(session))
+    Ok(Some((session, needs_prompt)))
 }
 
 fn title(value: &str) -> Option<String> {
@@ -390,24 +397,123 @@ fn title(value: &str) -> Option<String> {
         .find_map(crate::providers::title::normalize_title)
 }
 
-fn prompt_from_messages(messages: &[Message]) -> Option<String> {
-    messages
-        .iter()
-        .filter(|message| message.role == "user" && !automated(message))
-        .find_map(|message| {
-            message.parts.iter().find_map(|part| match part {
-                Part::Text(part) => title(&part.text),
-                _ => None,
-            })
-        })
+const PROMPT_FILTER_SQL: &str = concat!(
+    "(source IS NULL OR source NOT IN ",
+    "('cron', 'thread-goal', 'team', 'background-task', 'system')) ",
+    "AND (role = 'user' OR typeof(data_json) != 'text' ",
+    r#"OR instr(data_json, '"user"') > 0 OR instr(data_json, '\u') > 0)"#,
+);
+
+fn prompt_from_message(message: &Message) -> Option<String> {
+    if message.role != "user" || automated(message) {
+        return None;
+    }
+    message.parts.iter().find_map(|part| match part {
+        Part::Text(part) => title(&part.text),
+        _ => None,
+    })
 }
 
-fn prompt(connection: &Connection, id: &str) -> crate::Result<Option<String>> {
-    let decoded: Vec<Message> = rows(connection, MESSAGES, &[&id])?
-        .iter()
-        .filter_map(|row| decode(row).ok())
-        .collect();
-    Ok(prompt_from_messages(&decoded))
+fn prompt_from_messages(messages: &[Message]) -> Option<String> {
+    messages.iter().find_map(prompt_from_message)
+}
+
+fn prompt_from_row(
+    row: &rusqlite::Row<'_>,
+    col_offset: usize,
+) -> crate::Result<Option<String>> {
+    let mut record = serde_json::Map::with_capacity(6);
+    for (offset, name) in [
+        "msg_id",
+        "role",
+        "turn_id",
+        "source",
+        "created_at_ms",
+        "data_json",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        record.insert(
+            name.to_owned(),
+            value_ref_to_json(row.get_ref(col_offset + offset)?)?,
+        );
+    }
+    Ok(decode(&Value::Object(record))
+        .ok()
+        .and_then(|message| prompt_from_message(&message)))
+}
+
+fn resolve_untitled_prompts(
+    connection: &Connection,
+    sessions: &mut [Session],
+    untitled: &[usize],
+) -> crate::Result<()> {
+    // Only user rows outside automated sources can supply a fallback title;
+    // stopping on the first valid user prompt skips assistant/tool payloads.
+    if untitled.len() == 1
+        || has_leading_index(
+            connection,
+            "local_runtime_message_rows",
+            "session_id",
+        )?
+    {
+        let mut stmt = connection.prepare(&format!(
+            "SELECT msg_id, role, turn_id, source, created_at_ms, data_json              FROM local_runtime_message_rows              WHERE session_id = ?1 AND {PROMPT_FILTER_SQL} ORDER BY id"
+        ))?;
+        for &idx in untitled {
+            let mut qrows = stmt.query([sessions[idx].id.as_str()])?;
+            while let Some(row) = qrows.next()? {
+                if let Some(found) = prompt_from_row(row, 0)? {
+                    sessions[idx].title = found;
+                    break;
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    let mut indices_by_id: HashMap<String, Vec<usize>> =
+        HashMap::with_capacity(untitled.len());
+    let mut unique_ids: Vec<String> = Vec::with_capacity(untitled.len());
+    for &idx in untitled {
+        let sid = &sessions[idx].id;
+        if let Some(list) = indices_by_id.get_mut(sid) {
+            list.push(idx);
+        } else {
+            unique_ids.push(sid.clone());
+            indices_by_id.insert(sid.clone(), vec![idx]);
+        }
+    }
+    let mut resolved: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    for chunk in unique_ids.chunks(500) {
+        let ph = vec!["?"; chunk.len()].join(", ");
+        let params: Vec<&dyn ToSql> =
+            chunk.iter().map(|id| id as &dyn ToSql).collect();
+        let mut stmt = connection.prepare(&format!(
+            "SELECT session_id, msg_id, role, turn_id, source, created_at_ms,              data_json FROM local_runtime_message_rows              WHERE session_id IN ({ph}) AND {PROMPT_FILTER_SQL}              ORDER BY session_id, id"
+        ))?;
+        let mut qrows = stmt.query(params.as_slice())?;
+        while let Some(row) = qrows.next()? {
+            let ValueRef::Text(bytes) = row.get_ref(0)? else {
+                continue;
+            };
+            let sid = std::str::from_utf8(bytes)?;
+            if resolved.contains(sid) {
+                continue;
+            }
+            if let Some(found) = prompt_from_row(row, 1)? {
+                if let Some(indices) = indices_by_id.get(sid) {
+                    for &idx in indices {
+                        sessions[idx].title.clone_from(&found);
+                    }
+                }
+                resolved.insert(sid.to_owned());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn automated(message: &Message) -> bool {
