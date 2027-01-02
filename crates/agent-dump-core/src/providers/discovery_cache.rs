@@ -2,9 +2,11 @@ use crate::providers::sqlite::connection::{connect, has_column};
 use crate::session::Session;
 use crate::storage::sqlite_cache::{self, OpenError};
 use rusqlite::{Connection, OptionalExtension, Statement, params};
+use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::io::BufRead;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -383,22 +385,59 @@ enum StatState {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum TitleCacheKind {
-    Claude,
-    Codex,
+enum SidecarMode {
+    Stat,
+    CodexIndex,
+    ClaudeIndex,
+    DroidRoot,
+    AgSummary,
+    AgHistory,
+}
+
+enum CodexIndexState {
+    Missing,
+    Invalid,
+    Valid(HashMap<String, String>),
+}
+
+enum ClaudeIndexState {
+    Missing,
+    Invalid,
+    Valid(HashMap<String, Option<String>>),
+}
+
+enum DroidRootState {
+    Missing,
+    Invalid,
+    Valid(String),
+}
+
+enum AgSummaryState {
+    Missing,
+    Invalid,
+    Valid(HashMap<String, String>),
+}
+
+enum AgHistoryState {
+    Missing,
+    Invalid,
+    Valid(HashMap<String, String>),
 }
 
 pub struct CacheCandidate {
     pub key: String,
     pub fingerprint: String,
-    title_caches: Vec<(TitleCacheKind, PathBuf)>,
 }
 
 pub struct Fingerprinter {
     provider: &'static str,
     dir_stats: HashMap<PathBuf, StatState>,
     codex_index: Option<PathBuf>,
-    title_cache_valid: HashMap<PathBuf, bool>,
+    codex_indices: HashMap<PathBuf, CodexIndexState>,
+    claude_indices: HashMap<PathBuf, ClaudeIndexState>,
+    droid_roots: HashMap<PathBuf, DroidRootState>,
+    ag_summaries: HashMap<PathBuf, AgSummaryState>,
+    ag_histories: HashMap<PathBuf, AgHistoryState>,
     antigravity_uncacheable: HashSet<(PathBuf, String)>,
     antigravity_uncacheable_dirs: HashSet<PathBuf>,
 }
@@ -550,7 +589,7 @@ fn dir_sidecars_for_path(
     provider: &str,
     path: &Path,
     codex_index: Option<&Path>,
-    out: &mut Vec<(&'static str, PathBuf, Option<TitleCacheKind>)>,
+    out: &mut Vec<(&'static str, PathBuf, SidecarMode)>,
 ) {
     match provider {
         "antigravity-cli" => {
@@ -558,35 +597,50 @@ fn dir_sidecars_for_path(
                 out.push((
                     "ag_sum",
                     dir.join("conversation_summaries.db"),
-                    None,
+                    SidecarMode::AgSummary,
                 ));
                 out.push((
-                    "ag_sum_wal",
-                    dir.join("conversation_summaries.db-wal"),
-                    None,
+                    "ag_hist",
+                    dir.join("history.jsonl"),
+                    SidecarMode::AgHistory,
                 ));
-                out.push(("ag_hist", dir.join("history.jsonl"), None));
             }
         }
         "codex" => {
             for index in codex_index_paths(path, codex_index) {
-                out.push(("codex_idx", index, Some(TitleCacheKind::Codex)));
+                out.push(("codex_idx", index, SidecarMode::CodexIndex));
             }
         }
         "kimi" => {
             if let Some(owner) = ancestor_parent_of(path, "sessions", 4)
                 .or_else(|| path.ancestors().nth(4).map(Path::to_owned))
             {
-                out.push(("kimi_json", owner.join("kimi.json"), None));
-                out.push(("kimi_cfg", owner.join("config.toml"), None));
-                out.push(("kimi_idx", owner.join("session_index.jsonl"), None));
+                out.push((
+                    "kimi_json",
+                    owner.join("kimi.json"),
+                    SidecarMode::Stat,
+                ));
+                out.push((
+                    "kimi_cfg",
+                    owner.join("config.toml"),
+                    SidecarMode::Stat,
+                ));
+                out.push((
+                    "kimi_idx",
+                    owner.join("session_index.jsonl"),
+                    SidecarMode::Stat,
+                ));
             }
         }
         "kimi-code" => {
             if let Some(owner) = ancestor_parent_of(path, "sessions", 6)
                 .or_else(|| path.ancestors().nth(6).map(Path::to_owned))
             {
-                out.push(("kimi_idx", owner.join("session_index.jsonl"), None));
+                out.push((
+                    "kimi_idx",
+                    owner.join("session_index.jsonl"),
+                    SidecarMode::Stat,
+                ));
             }
         }
         "claude" | "claudecode" | "qoder" | "qoder-cn" => {
@@ -595,7 +649,7 @@ fn dir_sidecars_for_path(
                 out.push((
                     "claude_idx",
                     parent_index.clone(),
-                    Some(TitleCacheKind::Claude),
+                    SidecarMode::ClaudeIndex,
                 ));
                 if let Some(project) = claude_subagent_project(path) {
                     let project_index = project.join("sessions-index.json");
@@ -603,7 +657,7 @@ fn dir_sidecars_for_path(
                         out.push((
                             "claude_pidx",
                             project_index,
-                            Some(TitleCacheKind::Claude),
+                            SidecarMode::ClaudeIndex,
                         ));
                     }
                 }
@@ -612,7 +666,7 @@ fn dir_sidecars_for_path(
                 && let Some((sidecar, _)) =
                     crate::providers::claude::desktop_sidecar_path(path)
             {
-                out.push(("claude_desk", sidecar, None));
+                out.push(("claude_desk", sidecar, SidecarMode::Stat));
             }
         }
         "droid" => {
@@ -622,101 +676,306 @@ fn dir_sidecars_for_path(
                     path.parent().and_then(Path::parent).map(Path::to_owned)
                 })
             {
-                out.push(("droid_root", owner.join("settings.json"), None));
+                out.push((
+                    "droid_root",
+                    owner.join("settings.json"),
+                    SidecarMode::DroidRoot,
+                ));
             }
         }
         "gemini-cli" => {
             if let Some(project) = ancestor_parent_of(path, "chats", 4) {
-                out.push(("gemini_root", project.join(".project_root"), None));
+                out.push((
+                    "gemini_root",
+                    project.join(".project_root"),
+                    SidecarMode::Stat,
+                ));
             }
         }
         _ => {}
     }
 }
 
-/// Identifies Antigravity child sessions whose workspace resolution may read a
-/// parent conversation database (when `parent_conversation_id` is set and the
-/// summary does not already narrow workspaces to a single candidate).
-fn load_antigravity_parent_dependent(
-    summaries_db: &Path,
-    dir: &Path,
-    uncacheable: &mut HashSet<(PathBuf, String)>,
-    uncacheable_dirs: &mut HashSet<PathBuf>,
-) {
-    let result = (|| -> crate::Result<()> {
-        let connection = connect(summaries_db)?;
-        if !has_column(
-            &connection,
-            "conversation_summaries",
-            "parent_conversation_id",
-        )? {
-            return Ok(());
+fn digest_hex(hasher: Sha256) -> String {
+    let bytes = hasher.finalize();
+    let mut out = String::with_capacity(32);
+    for b in &bytes[..16] {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn hash_str(hasher: &mut Sha256, value: &str) {
+    hasher.update((value.len() as u64).to_le_bytes());
+    hasher.update(value.as_bytes());
+}
+
+fn hash_opt_str(hasher: &mut Sha256, value: Option<&str>) {
+    match value {
+        Some(text) => {
+            hasher.update([1u8]);
+            hash_str(hasher, text);
         }
-        let mut stmt = connection.prepare(
-            "SELECT conversation_id, workspace_uris, parent_conversation_id              FROM conversation_summaries              WHERE parent_conversation_id IS NOT NULL                AND parent_conversation_id != ''",
-        )?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let id: String = row.get(0)?;
-            let parent: String = row.get(2)?;
-            if parent.is_empty() || parent == id {
-                continue;
-            }
-            let single_workspace = row
-                .get::<_, Option<String>>(1)?
-                .as_deref()
-                .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
-                .is_some_and(|uris| {
-                    uris.len() == 1
-                        && url::Url::parse(&uris[0])
-                            .ok()
-                            .and_then(|url| url.to_file_path().ok())
-                            .is_some_and(|path| !path.as_os_str().is_empty())
-                });
-            if !single_workspace {
-                uncacheable.insert((dir.to_owned(), id));
-            }
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        uncacheable_dirs.insert(dir.to_owned());
+        None => hasher.update([0u8]),
     }
 }
 
-fn validate_claude_index(path: &Path) -> bool {
-    let Ok(bytes) = crate::storage::source_io::read(path) else {
-        return false;
+fn str_digest(value: &str) -> String {
+    let mut hasher = Sha256::new();
+    hash_str(&mut hasher, value);
+    digest_hex(hasher)
+}
+
+fn load_codex_index(path: &Path) -> CodexIndexState {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return CodexIndexState::Missing;
+        }
+        Err(_) => return CodexIndexState::Invalid,
     };
-    let Ok(value) = crate::compat::json::from_slice(&bytes) else {
-        return false;
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    let mut line = Vec::new();
+    let mut entries = HashMap::new();
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => return CodexIndexState::Invalid,
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let Some(record) = crate::compat::json::from_slice_opt(&line)
+            .filter(serde_json::Value::is_object)
+        else {
+            continue;
+        };
+        let id = crate::compat::value::text(&record["id"]);
+        if !id.trim().is_empty()
+            && let Some(title) = crate::providers::claude::title_line(
+                crate::compat::value::text(&record["thread_name"]),
+            )
+        {
+            entries.insert(id.to_owned(), title);
+        }
+    }
+    CodexIndexState::Valid(entries)
+}
+
+fn load_claude_index(path: &Path) -> ClaudeIndexState {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return ClaudeIndexState::Missing;
+        }
+        Err(_) => return ClaudeIndexState::Invalid,
+    };
+    let Some(value) = crate::compat::json::from_slice_opt(&bytes) else {
+        return ClaudeIndexState::Invalid;
     };
     if !value.is_object()
         || value
             .get("entries")
             .is_some_and(|entries| !entries.is_array())
     {
-        return false;
+        return ClaudeIndexState::Invalid;
     }
+    let mut entries = HashMap::new();
     for entry in value["entries"].as_array().into_iter().flatten() {
         let id = crate::compat::value::text(&entry["sessionId"]);
         let summary = &entry["summary"];
         if id.trim().is_empty() || !(summary.is_null() || summary.is_string()) {
-            return false;
+            return ClaudeIndexState::Invalid;
+        }
+        entries.insert(id.to_owned(), summary.as_str().map(str_digest));
+    }
+    ClaudeIndexState::Valid(entries)
+}
+
+fn load_droid_root(path: &Path) -> DroidRootState {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return DroidRootState::Missing;
+        }
+        Err(_) => return DroidRootState::Invalid,
+    };
+    let Some(value) = crate::compat::json::from_slice_opt(&bytes) else {
+        return DroidRootState::Valid(String::new());
+    };
+    let mut models: Vec<(&str, &str)> = value["customModels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let id = entry["id"].as_str()?.trim();
+            let model = entry["model"].as_str()?.trim();
+            (!id.is_empty() && !model.is_empty()).then_some((id, model))
+        })
+        .collect();
+    models.sort_unstable();
+    let mut hasher = Sha256::new();
+    for (id, model) in models {
+        hash_str(&mut hasher, id);
+        hash_str(&mut hasher, model);
+    }
+    DroidRootState::Valid(digest_hex(hasher))
+}
+
+fn load_antigravity_summaries(
+    summaries_db: &Path,
+    dir: &Path,
+    uncacheable: &mut HashSet<(PathBuf, String)>,
+    uncacheable_dirs: &mut HashSet<PathBuf>,
+) -> AgSummaryState {
+    match std::fs::metadata(summaries_db) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return AgSummaryState::Invalid,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return AgSummaryState::Missing;
+        }
+        Err(_) => {
+            uncacheable_dirs.insert(dir.to_owned());
+            return AgSummaryState::Invalid;
         }
     }
-    true
-}
-
-fn validate_codex_index(path: &Path) -> bool {
-    crate::storage::source_io::read(path).is_ok()
-}
-
-fn validate_title_cache(kind: TitleCacheKind, path: &Path) -> bool {
-    match kind {
-        TitleCacheKind::Claude => validate_claude_index(path),
-        TitleCacheKind::Codex => validate_codex_index(path),
+    let result = (|| -> crate::Result<HashMap<String, String>> {
+        let connection = connect(summaries_db)?;
+        let parent_col = if has_column(
+            &connection,
+            "conversation_summaries",
+            "parent_conversation_id",
+        )? {
+            "parent_conversation_id"
+        } else {
+            "NULL"
+        };
+        let agent_col =
+            if has_column(&connection, "conversation_summaries", "agent_name")?
+            {
+                "agent_name"
+            } else {
+                "NULL"
+            };
+        let sql = format!(
+            "SELECT conversation_id, title, workspace_uris,              last_modified_time, {parent_col}, {agent_col}              FROM conversation_summaries"
+        );
+        let mut stmt = connection.prepare(&sql)?;
+        let mut rows = stmt.query([])?;
+        let mut digests = HashMap::new();
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let title: Option<String> = row.get(1)?;
+            let workspace_uris: Option<String> = row.get(2)?;
+            let last_modified: Option<String> = row.get(3)?;
+            let parent: Option<String> = row.get(4)?;
+            let agent_name: Option<String> = row.get(5)?;
+            if parent.as_deref().is_some_and(|p| !p.is_empty() && p != id) {
+                let single_workspace = workspace_uris
+                    .as_deref()
+                    .and_then(|raw| {
+                        serde_json::from_str::<Vec<String>>(raw).ok()
+                    })
+                    .is_some_and(|uris| {
+                        uris.len() == 1
+                            && url::Url::parse(&uris[0])
+                                .ok()
+                                .and_then(|url| url.to_file_path().ok())
+                                .is_some_and(|p| !p.as_os_str().is_empty())
+                    });
+                if !single_workspace {
+                    uncacheable.insert((dir.to_owned(), id.clone()));
+                }
+            }
+            let mut hasher = Sha256::new();
+            hash_opt_str(&mut hasher, title.as_deref());
+            hash_opt_str(&mut hasher, workspace_uris.as_deref());
+            hash_opt_str(&mut hasher, last_modified.as_deref());
+            hash_opt_str(&mut hasher, parent.as_deref());
+            hash_opt_str(&mut hasher, agent_name.as_deref());
+            digests.insert(id, digest_hex(hasher));
+        }
+        Ok(digests)
+    })();
+    if let Ok(digests) = result {
+        AgSummaryState::Valid(digests)
+    } else {
+        uncacheable_dirs.insert(dir.to_owned());
+        AgSummaryState::Invalid
     }
+}
+
+fn load_antigravity_history(path: &Path) -> AgHistoryState {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return AgHistoryState::Missing;
+        }
+        Err(_) => return AgHistoryState::Invalid,
+    };
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    let mut line = String::new();
+    let mut workspaces = HashMap::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => return AgHistoryState::Invalid,
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if let (Some(id), Some(workspace)) = (
+            value["conversationId"].as_str().filter(|s| !s.is_empty()),
+            value["workspace"].as_str().filter(|s| !s.is_empty()),
+        ) {
+            workspaces.insert(id.to_owned(), str_digest(workspace));
+        }
+    }
+    AgHistoryState::Valid(workspaces)
+}
+
+fn is_uuid_like(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    bytes.len() == 36
+        && bytes[8] == b'-'
+        && bytes[13] == b'-'
+        && bytes[18] == b'-'
+        && bytes[23] == b'-'
+}
+
+fn codex_filename_ids(path: &Path) -> (String, Option<String>) {
+    let primary = crate::providers::codex::rollout::id(path);
+    if is_uuid_like(&primary) {
+        return (primary, None);
+    }
+    let secondary = primary
+        .rsplit_once('-')
+        .map(|(_, tail)| tail.to_owned())
+        .filter(|tail| !tail.is_empty());
+    (primary, secondary)
+}
+
+fn claude_session_id(path: &Path, has_entries: bool) -> String {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    if claude_subagent_project(path).is_some() {
+        if has_entries
+            && let Ok(bytes) =
+                std::fs::read(path.with_file_name(format!("{stem}.meta.json")))
+            && let Some(meta) = crate::compat::json::from_slice_opt(&bytes)
+            && let Some(agent_id) = meta["agentId"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            return agent_id.to_owned();
+        }
+        return stem.strip_prefix("agent-").unwrap_or(&stem).to_owned();
+    }
+    stem.into_owned()
 }
 
 impl Fingerprinter {
@@ -728,7 +987,7 @@ impl Fingerprinter {
         } else {
             None
         };
-        let mut unique = HashSet::new();
+        let mut unique: HashMap<PathBuf, SidecarMode> = HashMap::new();
         let mut scratch = Vec::new();
         for path in paths {
             scratch.clear();
@@ -738,48 +997,71 @@ impl Fingerprinter {
                 codex_index.as_deref(),
                 &mut scratch,
             );
-            for (_, sidecar, _) in &scratch {
-                if !unique.contains(sidecar) {
-                    unique.insert(sidecar.clone());
+            for (_, sidecar, mode) in &scratch {
+                unique.entry(sidecar.clone()).or_insert(*mode);
+            }
+        }
+        let mut dir_stats = HashMap::new();
+        let mut codex_indices = HashMap::new();
+        let mut claude_indices = HashMap::new();
+        let mut droid_roots = HashMap::new();
+        let mut ag_summaries = HashMap::new();
+        let mut ag_histories = HashMap::new();
+        let mut antigravity_uncacheable = HashSet::new();
+        let mut antigravity_uncacheable_dirs = HashSet::new();
+
+        for (path, mode) in unique {
+            match mode {
+                SidecarMode::Stat => {
+                    let state = if path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.ends_with("-wal"))
+                    {
+                        wal_stat_state(&path)
+                    } else {
+                        stat_state(&path)
+                    };
+                    dir_stats.insert(path, state);
+                }
+                SidecarMode::CodexIndex => {
+                    let state = load_codex_index(&path);
+                    codex_indices.insert(path, state);
+                }
+                SidecarMode::ClaudeIndex => {
+                    let state = load_claude_index(&path);
+                    claude_indices.insert(path, state);
+                }
+                SidecarMode::DroidRoot => {
+                    let state = load_droid_root(&path);
+                    droid_roots.insert(path, state);
+                }
+                SidecarMode::AgSummary => {
+                    if let Some(dir) = path.parent() {
+                        let state = load_antigravity_summaries(
+                            &path,
+                            dir,
+                            &mut antigravity_uncacheable,
+                            &mut antigravity_uncacheable_dirs,
+                        );
+                        ag_summaries.insert(path, state);
+                    }
+                }
+                SidecarMode::AgHistory => {
+                    let state = load_antigravity_history(&path);
+                    ag_histories.insert(path, state);
                 }
             }
         }
-        let mut antigravity_uncacheable = HashSet::new();
-        let mut antigravity_uncacheable_dirs = HashSet::new();
-        let dir_stats: HashMap<PathBuf, StatState> = unique
-            .into_iter()
-            .map(|path| {
-                let state = if path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.ends_with("-wal"))
-                {
-                    wal_stat_state(&path)
-                } else {
-                    stat_state(&path)
-                };
-                if provider == "antigravity-cli"
-                    && matches!(state, StatState::Present { is_dir: false, .. })
-                    && path
-                        .file_name()
-                        .is_some_and(|name| name == "conversation_summaries.db")
-                    && let Some(dir) = path.parent()
-                {
-                    load_antigravity_parent_dependent(
-                        &path,
-                        dir,
-                        &mut antigravity_uncacheable,
-                        &mut antigravity_uncacheable_dirs,
-                    );
-                }
-                (path, state)
-            })
-            .collect();
         Self {
             provider,
             dir_stats,
             codex_index,
-            title_cache_valid: HashMap::new(),
+            codex_indices,
+            claude_indices,
+            droid_roots,
+            ag_summaries,
+            ag_histories,
             antigravity_uncacheable,
             antigravity_uncacheable_dirs,
         }
@@ -814,7 +1096,9 @@ impl Fingerprinter {
         }
 
         match self.provider {
-            "antigravity-cli" | "grok" | "pi" | "codex" => fp.push_str("|v3"),
+            "antigravity-cli" | "codex" => fp.push_str("|v4"),
+            "grok" | "pi" | "claude" | "claudecode" | "qoder" | "qoder-cn"
+            | "droid" => fp.push_str("|v3"),
             "minimax" => {}
             _ => fp.push_str("|v2"),
         }
@@ -896,43 +1180,128 @@ impl Fingerprinter {
             self.codex_index.as_deref(),
             &mut dir_sidecars,
         );
-        let mut title_caches = Vec::new();
-        for (tag, sidecar, title_kind) in dir_sidecars {
-            let state =
-                self.dir_stats.get(&sidecar).copied().unwrap_or_else(|| {
-                    if tag == "ag_sum_wal" {
-                        wal_stat_state(&sidecar)
-                    } else {
-                        stat_state(&sidecar)
-                    }
-                });
+        let codex_ids =
+            (self.provider == "codex").then(|| codex_filename_ids(path));
+        let ag_id = (self.provider == "antigravity-cli").then(|| {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+        });
+        for (tag, sidecar, mode) in dir_sidecars {
             fp.push('|');
             fp.push_str(tag);
             fp.push(':');
-            if !append_stat(&mut fp, state) {
-                return None;
-            }
-            if let Some(kind) = title_kind
-                && matches!(state, StatState::Present { .. })
-            {
-                title_caches.push((kind, sidecar));
+            match mode {
+                SidecarMode::Stat => {
+                    let state = self
+                        .dir_stats
+                        .get(&sidecar)
+                        .copied()
+                        .unwrap_or_else(|| stat_state(&sidecar));
+                    if !append_stat(&mut fp, state) {
+                        return None;
+                    }
+                }
+                SidecarMode::CodexIndex => {
+                    match self.codex_indices.get(&sidecar)? {
+                        CodexIndexState::Missing => fp.push('-'),
+                        CodexIndexState::Invalid => return None,
+                        CodexIndexState::Valid(entries) => {
+                            let (primary, secondary) =
+                                codex_ids.as_ref().unwrap();
+                            let title = entries.get(primary).or_else(|| {
+                                secondary.as_ref().and_then(|s| entries.get(s))
+                            });
+                            match title {
+                                Some(title) => {
+                                    fp.push_str(&str_digest(title));
+                                }
+                                None => fp.push('-'),
+                            }
+                        }
+                    }
+                }
+                SidecarMode::ClaudeIndex => {
+                    match self.claude_indices.get(&sidecar)? {
+                        ClaudeIndexState::Missing => fp.push('-'),
+                        ClaudeIndexState::Invalid => return None,
+                        ClaudeIndexState::Valid(entries) => {
+                            let sid =
+                                claude_session_id(path, !entries.is_empty());
+                            fp.push_str("e:");
+                            match entries.get(&sid) {
+                                Some(Some(digest)) => fp.push_str(digest),
+                                Some(None) => fp.push_str("null"),
+                                None => fp.push('-'),
+                            }
+                        }
+                    }
+                }
+                SidecarMode::DroidRoot => {
+                    match self.droid_roots.get(&sidecar)? {
+                        DroidRootState::Missing => fp.push('-'),
+                        DroidRootState::Invalid => return None,
+                        DroidRootState::Valid(digest) => {
+                            fp.push_str("m:");
+                            fp.push_str(digest);
+                        }
+                    }
+                }
+                SidecarMode::AgSummary => {
+                    match self.ag_summaries.get(&sidecar)? {
+                        AgSummaryState::Missing => fp.push('-'),
+                        AgSummaryState::Invalid => return None,
+                        AgSummaryState::Valid(digests) => {
+                            fp.push_str("p:");
+                            let id = ag_id.unwrap_or_default();
+                            match digests.get(id) {
+                                Some(digest) => fp.push_str(digest),
+                                None => fp.push('-'),
+                            }
+                        }
+                    }
+                }
+                SidecarMode::AgHistory => {
+                    match self.ag_histories.get(&sidecar)? {
+                        AgHistoryState::Missing => fp.push('-'),
+                        AgHistoryState::Invalid => return None,
+                        AgHistoryState::Valid(workspaces) => {
+                            fp.push_str("p:");
+                            let id = ag_id.unwrap_or_default();
+                            match workspaces.get(id) {
+                                Some(digest) => fp.push_str(digest),
+                                None => fp.push('-'),
+                            }
+                        }
+                    }
+                }
             }
         }
 
         Some(CacheCandidate {
             key,
             fingerprint: fp,
-            title_caches,
         })
     }
 
-    pub fn is_cacheable(&mut self, candidate: &CacheCandidate) -> bool {
-        for (kind, path) in &candidate.title_caches {
-            let valid = *self
-                .title_cache_valid
-                .entry(path.clone())
-                .or_insert_with(|| validate_title_cache(*kind, path));
-            if !valid {
+    pub fn is_hit_valid(&self, path: &Path, session: &Session) -> bool {
+        if self.provider != "codex" {
+            return true;
+        }
+        // If a rollout's internal payload.id differs from its filename, verify
+        // its title against any entry keyed by session.id in session_index.jsonl.
+        let (primary, secondary) = codex_filename_ids(path);
+        if session.id == primary
+            || secondary.as_deref() == Some(session.id.as_str())
+        {
+            return true;
+        }
+        for index in codex_index_paths(path, self.codex_index.as_deref()) {
+            if let Some(CodexIndexState::Valid(entries)) =
+                self.codex_indices.get(&index)
+                && let Some(indexed_title) = entries.get(&session.id)
+                && session.title != *indexed_title
+            {
                 return false;
             }
         }
@@ -1569,5 +1938,116 @@ mod tests {
         assert_eq!(count, 1);
         assert_eq!(sessions[0].title, "renamed");
         assert_eq!(run("renamed").0, 0);
+    }
+
+    #[test]
+    fn shared_sidecar_append_does_not_invalidate_unrelated_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("cache/discovery-cache.db");
+
+        // 1. Codex session_index.jsonl append only invalidates affected session.
+        let codex_root = dir.path().join("codex");
+        let rollout_dir = codex_root.join("sessions/2026/01/15");
+        std::fs::create_dir_all(&rollout_dir).unwrap();
+        let r1 = rollout_dir.join(
+            "rollout-2026-01-15T00-00-00-019c0000-0000-7000-8000-000000000001.jsonl",
+        );
+        let r2 = rollout_dir.join(
+            "rollout-2026-01-15T00-00-01-019c0000-0000-7000-8000-000000000002.jsonl",
+        );
+        std::fs::write(&r1, "{}\n").unwrap();
+        std::fs::write(&r2, "{}\n").unwrap();
+        let codex_idx = codex_root.join("session_index.jsonl");
+        std::fs::write(
+            &codex_idx,
+            r#"{"id":"019c0000-0000-7000-8000-000000000001","thread_name":"One"}"#,
+        )
+        .unwrap();
+
+        let scan_many = |provider: &'static str, paths: &[PathBuf]| {
+            let scans = AtomicUsize::new(0);
+            let _ = files::discover_with_cache(
+                provider,
+                SourceFiles {
+                    paths: paths.to_vec(),
+                    failures: Vec::new(),
+                },
+                Window::All,
+                false,
+                DiscoveryCache::at(&cache_path),
+                |_| {
+                    scans.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                },
+                |p, (), _| {
+                    let mut s = sample_session(p, "One");
+                    s.id = crate::providers::codex::rollout::id(p);
+                    Ok(Some(s))
+                },
+            )
+            .unwrap();
+            scans.load(Ordering::Relaxed)
+        };
+        assert_eq!(scan_many("codex", &[r1.clone(), r2.clone()]), 2);
+        assert_eq!(scan_many("codex", &[r1.clone(), r2.clone()]), 0);
+        // Appending an entry for r2 leaves r1 cached (only 1 rescan).
+        std::fs::write(
+            &codex_idx,
+            concat!(
+                r#"{"id":"019c0000-0000-7000-8000-000000000001","thread_name":"One"}"#,
+                "\n",
+                r#"{"id":"019c0000-0000-7000-8000-000000000002","thread_name":"Two"}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(scan_many("codex", &[r1, r2]), 1);
+
+        // 2. Claude sessions-index.json append leaves existing sessions cached.
+        let claude_dir = dir.path().join("claude/proj");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        let c1 = claude_dir.join("c1.jsonl");
+        let c2 = claude_dir.join("c2.jsonl");
+        std::fs::write(&c1, "{}\n").unwrap();
+        std::fs::write(&c2, "{}\n").unwrap();
+        let claude_idx = claude_dir.join("sessions-index.json");
+        std::fs::write(
+            &claude_idx,
+            r#"{"entries":[{"sessionId":"c1","summary":"First"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(scan_many("claude", &[c1.clone(), c2.clone()]), 2);
+        assert_eq!(scan_many("claude", &[c1.clone(), c2.clone()]), 0);
+        std::fs::write(
+            &claude_idx,
+            r#"{"entries":[{"sessionId":"c1","summary":"First"},{"sessionId":"c2","summary":"Second"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(scan_many("claude", &[c1, c2]), 1);
+
+        // 3. Droid root settings.json unrelated edit keeps all sessions cached.
+        let droid_root = dir.path().join("factory");
+        let droid_sess = droid_root.join("sessions/proj");
+        std::fs::create_dir_all(&droid_sess).unwrap();
+        let d1 = droid_sess.join("d1.jsonl");
+        std::fs::write(&d1, "{}\n").unwrap();
+        std::fs::write(
+            droid_root.join("settings.json"),
+            r#"{"theme":"dark","customModels":[{"id":"c","model":"m1"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(scan_many("droid", std::slice::from_ref(&d1)), 1);
+        std::fs::write(
+            droid_root.join("settings.json"),
+            r#"{"theme":"light","customModels":[{"id":"c","model":"m1"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(scan_many("droid", std::slice::from_ref(&d1)), 0);
+        std::fs::write(
+            droid_root.join("settings.json"),
+            r#"{"theme":"light","customModels":[{"id":"c","model":"m2"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(scan_many("droid", std::slice::from_ref(&d1)), 1);
     }
 }

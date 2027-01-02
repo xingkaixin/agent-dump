@@ -1199,9 +1199,58 @@ fn is_session_jsonl(path: &Path, base: &Path) -> bool {
                 .is_some())
 }
 
+fn enter_claude_dir(entry: &walkdir::DirEntry) -> bool {
+    entry.file_name() != "tool-results"
+}
+
 fn claude_files(base: &Path) -> crate::Result<SourceFiles> {
-    let mut files = file_sessions::files(base, None, is_session_jsonl)?;
+    let mut files = file_sessions::files_filtered(
+        base,
+        None,
+        enter_claude_dir,
+        is_session_jsonl,
+    )?;
     crate::storage::source_io::at(base, std::fs::read_dir(base))?;
+    files.paths.sort();
+    Ok(files)
+}
+
+fn probe_direct_project_files(
+    projects_root: &Path,
+    id: &str,
+) -> crate::Result<SourceFiles> {
+    if !file_sessions::is_safe_path_segment(id) || id == "journal" {
+        return Ok(SourceFiles::default());
+    }
+    let filename = format!("{id}.jsonl");
+    let entries = match std::fs::read_dir(projects_root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(SourceFiles::default());
+        }
+        Err(error) => {
+            return Err(crate::storage::source_io::at::<()>(
+                projects_root,
+                Err(error),
+            )
+            .unwrap_err());
+        }
+    };
+    let mut files = SourceFiles::default();
+    for entry in entries {
+        match entry {
+            Ok(entry) => {
+                let candidate = entry.path().join(&filename);
+                if candidate.is_file() {
+                    files.paths.push(candidate);
+                }
+            }
+            Err(error) => files.failures.push(SessionFailure {
+                source: crate::storage::source_io::path_text(projects_root),
+                error: error.into(),
+            }),
+        }
+    }
     files.paths.sort();
     Ok(files)
 }
@@ -1304,7 +1353,8 @@ impl Claude {
         let Roots::Single(roots) = &mut self.roots else {
             return Ok(SourceFiles::default());
         };
-        let files = roots.files(None, is_session_jsonl)?;
+        let files =
+            roots.files_filtered(None, enter_claude_dir, is_session_jsonl)?;
         if let Some(base) = &roots.base {
             crate::storage::source_io::at(base, std::fs::read_dir(base))?;
         }
@@ -1670,21 +1720,41 @@ impl Provider for Claude {
                         == Some(id)
             })
         };
-        if matches!(self.roots, Roots::Single(_)) {
-            let files = self.single_files()?;
-            let base = match &self.roots {
-                Roots::Single(roots) => roots.base.clone(),
-                Roots::Claude { .. } => None,
+        let _root_scope = crate::providers::registry::root_snapshot_scope();
+        if let Roots::Single(roots) = &mut self.roots {
+            roots.select()?;
+            let Some(base) = roots.base.clone() else {
+                return Ok(Lookup::default());
             };
-            return file_sessions::find(
-                base.as_deref(),
+            let direct = probe_direct_project_files(&base, id)?;
+            if !direct.paths.is_empty() {
+                let found = file_sessions::find_cached(
+                    self.kind.agent(),
+                    Some(&base),
+                    direct,
+                    id,
+                    preferred,
+                    Self::scan,
+                    |path, scan| self.parse(path, scan, diagnostics),
+                )?;
+                if found.session.is_some() {
+                    return Ok(found);
+                }
+            }
+            let mut files = self.single_files()?;
+            files.paths.retain(|path| {
+                preferred(path) || subagents_dir(path).is_some()
+            });
+            return file_sessions::find_cached(
+                self.kind.agent(),
+                Some(&base),
                 files,
                 id,
                 preferred,
-                |path| self.parse(path, Self::scan(path)?, diagnostics),
+                Self::scan,
+                |path, scan| self.parse(path, scan, diagnostics),
             );
         }
-        let _root_scope = crate::providers::registry::root_snapshot_scope();
         let (stores, failures) = self.claude_stores()?;
         let mut lookup = Lookup {
             session: None,
@@ -1692,6 +1762,21 @@ impl Provider for Claude {
         };
         for store in stores {
             let result = (|| {
+                let direct = probe_direct_project_files(&store.projects, id)?;
+                if !direct.paths.is_empty() {
+                    let found = file_sessions::find_cached(
+                        self.kind.agent(),
+                        Some(&store.projects),
+                        direct,
+                        id,
+                        preferred,
+                        Self::scan,
+                        |path, scan| self.parse(path, scan, diagnostics),
+                    )?;
+                    if found.session.is_some() {
+                        return Ok(found);
+                    }
+                }
                 let mut files = claude_files(&store.projects)?;
                 // Only subagents can override their session ID via `.meta.json`;
                 // regular transcripts always use their file stem as ID.

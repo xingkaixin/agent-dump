@@ -98,17 +98,6 @@ fn build_session(
     })
 }
 
-fn scan(
-    base: &Path,
-    path: &Path,
-    project_roots: &mut ProjectRoots,
-) -> crate::Result<Option<Session>> {
-    let Some(meta) = chat::scan_meta(path)? else {
-        return Ok(None);
-    };
-    build_session(base, path, meta, project_roots).map(Some)
-}
-
 impl GeminiCli {
     pub fn open() -> Self {
         Self {
@@ -122,9 +111,12 @@ impl GeminiCli {
     }
 
     fn files(&mut self) -> crate::Result<(PathBuf, SourceFiles)> {
-        let files = self
-            .roots
-            .files(Some(4), |path, base| is_source(base, path))?;
+        // Chats only sit under <tmp>/<project>/chats/, so skip checkpoints/ etc.
+        let files = self.roots.files_filtered(
+            Some(4),
+            |entry| entry.depth() != 2 || entry.file_name() == "chats",
+            |path, base| is_source(base, path),
+        )?;
         Ok((self.roots.base.clone().unwrap_or_default(), files))
     }
 
@@ -177,8 +169,9 @@ impl GeminiCli {
         let (base, files) = self.files()?;
         // Gemini CLI names a chat after the first eight characters of its id.
         let prefix = id.get(..8).unwrap_or(id);
-        file_sessions::find(
-            self.roots.base.as_deref(),
+        file_sessions::find_cached(
+            "gemini-cli",
+            self.roots.base.clone().as_deref(),
             files,
             id,
             |path| {
@@ -186,7 +179,13 @@ impl GeminiCli {
                     .and_then(|stem| stem.to_str())
                     .is_some_and(|stem| stem == id || stem.ends_with(prefix))
             },
-            |path| scan(&base, path, project_roots),
+            chat::scan_meta,
+            |path, meta| {
+                let Some(meta) = meta else {
+                    return Ok(None);
+                };
+                build_session(&base, path, meta, project_roots).map(Some)
+            },
         )
     }
 }

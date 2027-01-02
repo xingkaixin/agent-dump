@@ -184,21 +184,50 @@ impl Provider for Dsh {
         id: &str,
         _diagnostics: &mut DiagnosticSink<'_>,
     ) -> crate::Result<Lookup> {
-        let files = self.files()?;
-        let sessions = self.roots.base.clone();
-        let directory = log::encode(id);
-        let sessions_ref = sessions.as_deref().unwrap_or_else(|| Path::new(""));
+        self.roots.select()?;
+        let Some(sessions) = self.roots.base.clone() else {
+            return Ok(Lookup::default());
+        };
+        let Some(encoded) = log::encode(id) else {
+            return Ok(Lookup::default());
+        };
+        // `filed()` requires logs to sit under <sessions>/<project>/<encode(id)>.
+        let projects = match std::fs::read_dir(&sessions) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Lookup::default());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let mut files = SourceFiles::default();
+        for project in projects {
+            let Ok(project) = project else {
+                continue;
+            };
+            let session_dir = project.path().join(&encoded);
+            let Ok(entries) = std::fs::read_dir(&session_dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.file_name().is_some_and(|name| {
+                    log::generation(&name.to_string_lossy()).is_some()
+                }) {
+                    files.paths.push(path);
+                }
+            }
+        }
+        files.paths = newest(files.paths);
+        let sessions_ref = sessions.as_path();
         file_sessions::find_cached(
             "dsh",
-            sessions.as_deref(),
+            Some(sessions_ref),
             files,
             id,
             |path| {
-                path.parent().and_then(Path::file_name).is_some_and(|name| {
-                    directory
-                        .as_deref()
-                        .is_some_and(|directory| name == directory)
-                })
+                path.parent()
+                    .and_then(Path::file_name)
+                    .is_some_and(|name| name == encoded.as_str())
             },
             |path| Self::scan(sessions_ref, path),
             |_, session| Ok(session),

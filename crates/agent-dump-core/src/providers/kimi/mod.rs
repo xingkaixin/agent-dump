@@ -770,6 +770,39 @@ impl Provider for Kimi {
         _diagnostics: &mut crate::providers::contract::DiagnosticSink<'_>,
     ) -> crate::Result<crate::providers::contract::Lookup> {
         self.settings = None;
+        self.roots.select()?;
+        if file_sessions::is_safe_path_segment(id)
+            && let Some(base) = self.roots.base.clone()
+            && let Ok(entries) = std::fs::read_dir(&base)
+        {
+            let mut direct = SourceFiles::default();
+            for entry in entries.flatten() {
+                let session_dir = entry.path().join(id);
+                let state = session_dir.join("state.json");
+                if state.is_file() {
+                    direct.paths.push(state);
+                } else {
+                    let meta = session_dir.join("metadata.json");
+                    if meta.is_file() {
+                        direct.paths.push(meta);
+                    }
+                }
+            }
+            if !direct.paths.is_empty() {
+                let found = file_sessions::find_cached(
+                    "kimi",
+                    Some(&base),
+                    direct,
+                    id,
+                    |_| true,
+                    |path| Self::scan(path, None),
+                    |_, scanned| Ok(scanned.map(|s| self.finish(s))),
+                )?;
+                if found.session.is_some() {
+                    return Ok(found);
+                }
+            }
+        }
         let files = self.files()?;
         file_sessions::find_cached(
             "kimi",

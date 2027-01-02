@@ -2,7 +2,7 @@ mod children;
 pub(super) mod enrichment;
 mod exec;
 pub(super) mod patch;
-mod rollout;
+pub(super) mod rollout;
 mod tool_events;
 pub(super) mod transcript;
 mod usage;
@@ -50,7 +50,7 @@ static RECORD: jsonl::Shape = jsonl::Shape::Fields(&[
 pub struct Codex {
     roots: SourceRoots,
     titles: Option<HashMap<String, String>>,
-    paths: Vec<PathBuf>,
+    paths: OnceLock<Vec<PathBuf>>,
     rollout_index: OnceLock<children::RolloutIndex>,
 }
 
@@ -952,9 +952,36 @@ impl Codex {
         Self {
             roots,
             titles: None,
-            paths: Vec::new(),
+            paths: OnceLock::new(),
             rollout_index: OnceLock::new(),
         }
+    }
+
+    fn all_paths(&self) -> &[PathBuf] {
+        self.paths.get_or_init(|| {
+            let mut paths = Vec::new();
+            if let Some(base) = self.roots.base.as_deref()
+                && let Ok(files) =
+                    file_sessions::files(base, None, |path, _| {
+                        rollout::is_rollout(path)
+                    })
+            {
+                paths.extend(files.paths);
+            }
+            if let Some(archive) = self.archive().filter(|path| path.exists()) {
+                for entry in
+                    walkdir::WalkDir::new(&archive).into_iter().flatten()
+                {
+                    if !entry.file_type().is_dir()
+                        && rollout::is_rollout(entry.path())
+                    {
+                        paths.push(entry.into_path());
+                    }
+                }
+            }
+            rollout::prefer_plain(&mut paths);
+            paths
+        })
     }
 
     fn title(
@@ -1031,9 +1058,72 @@ impl Codex {
             }
         }
         rollout::prefer_plain(&mut files.paths);
-        self.paths.clone_from(&files.paths);
+        self.paths = OnceLock::new();
+        let _ = self.paths.set(files.paths.clone());
         self.rollout_index = OnceLock::new();
         Ok(files)
+    }
+
+    fn probe_direct_id(&self, id: &str) -> Vec<PathBuf> {
+        let Some(v7) = usage::uuid_v7_str(id) else {
+            return Vec::new();
+        };
+        let Ok(ms) = i64::try_from(v7 >> 80) else {
+            return Vec::new();
+        };
+        let Ok(ts) = jiff::Timestamp::from_millisecond(ms) else {
+            return Vec::new();
+        };
+        let date = ts.to_zoned_datetime(jiff::tz::TimeZone::UTC).date();
+        let suffix = format!("-{id}");
+        let matches_rollout = |path: &Path| {
+            rollout::is_rollout(path)
+                && path.file_name().and_then(|n| n.to_str()).is_some_and(
+                    |name| {
+                        let name = name.strip_suffix(".zst").unwrap_or(name);
+                        let name = name.strip_suffix(".jsonl").unwrap_or(name);
+                        name.ends_with(&suffix)
+                    },
+                )
+        };
+        let mut found = Vec::new();
+        if let Some(base) = self.roots.base.as_deref() {
+            for day in [Some(date), date.yesterday().ok(), date.tomorrow().ok()]
+                .into_iter()
+                .flatten()
+            {
+                let dir = base
+                    .join(format!("{:04}", day.year()))
+                    .join(format!("{:02}", day.month()))
+                    .join(format!("{:02}", day.day()));
+                let Ok(entries) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if matches_rollout(&path)
+                        && !entry.file_type().is_ok_and(|ft| ft.is_dir())
+                    {
+                        found.push(path);
+                    }
+                }
+            }
+        }
+        if found.is_empty()
+            && let Some(archive) = self.archive().filter(|p| p.is_dir())
+            && let Ok(entries) = std::fs::read_dir(&archive)
+        {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if matches_rollout(&path)
+                    && !entry.file_type().is_ok_and(|ft| ft.is_dir())
+                {
+                    found.push(path);
+                }
+            }
+        }
+        rollout::prefer_plain(&mut found);
+        found
     }
 
     fn scan(path: &Path) -> crate::Result<Scan> {
@@ -1259,6 +1349,27 @@ impl Provider for Codex {
         diagnostics: &mut crate::providers::contract::DiagnosticSink<'_>,
     ) -> crate::Result<crate::providers::contract::Lookup> {
         self.titles = None;
+        self.paths = OnceLock::new();
+        self.rollout_index = OnceLock::new();
+        self.roots.select()?;
+        let direct = self.probe_direct_id(id);
+        if !direct.is_empty() {
+            let found = file_sessions::find_cached(
+                "codex",
+                self.scope().as_deref(),
+                SourceFiles {
+                    paths: direct,
+                    failures: Vec::new(),
+                },
+                id,
+                |_| true,
+                Self::scan,
+                |path, scan| self.parse(path, scan, diagnostics),
+            )?;
+            if found.session.is_some() {
+                return Ok(found);
+            }
+        }
         let suffix = format!("-{id}");
         let files = self.files()?;
         file_sessions::find_cached(
@@ -1312,7 +1423,7 @@ impl Provider for Codex {
         transcript::read(
             session,
             zh,
-            &self.paths,
+            self.all_paths(),
             &self.rollout_index,
             diagnostics,
         )
@@ -1327,6 +1438,7 @@ impl Provider for Codex {
         if sessions.is_empty() {
             return Some(Vec::new());
         }
+        let all_paths = self.all_paths();
         let mut results = Vec::with_capacity(sessions.len());
         let outcome = crate::parallel::ordered(
             sessions,
@@ -1335,7 +1447,7 @@ impl Provider for Codex {
                 let res = if session.source_path.exists() {
                     transcript::read_usage(
                         session,
-                        &self.paths,
+                        all_paths,
                         &self.rollout_index,
                         &mut |diag| {
                             diags.push(diag);

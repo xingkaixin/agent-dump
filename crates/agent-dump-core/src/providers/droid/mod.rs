@@ -937,21 +937,58 @@ impl Provider for Droid {
     ) -> crate::Result<Lookup> {
         let _root_scope = crate::providers::registry::root_snapshot_scope();
         self.models = None;
+        if !file_sessions::is_safe_path_segment(id) {
+            return Ok(Lookup::default());
+        }
         let stores = self.select_stores()?;
         let mut lookup = Lookup::default();
+        let filename = format!("{id}.jsonl");
         for store in stores {
             let result = (|| {
-                let mut files =
-                    file_sessions::files(&store, Some(2), |path, _| {
-                        path.extension().is_some_and(|ext| ext == "jsonl")
-                    })?;
+                // Droid session IDs always equal the .jsonl file stem at depth <= 2.
+                let mut files = file_sessions::SourceFiles::default();
+                let top = store.join(&filename);
+                if top.is_file() {
+                    files.paths.push(top);
+                }
+                match std::fs::read_dir(&store) {
+                    Ok(entries) => {
+                        for entry in entries {
+                            match entry {
+                                Ok(entry) => {
+                                    let nested = entry.path().join(&filename);
+                                    if nested.is_file() {
+                                        files.paths.push(nested);
+                                    }
+                                }
+                                Err(error) => files.failures.push(
+                                    SessionFailure {
+                                        source:
+                                            crate::storage::source_io::path_text(
+                                                &store,
+                                            ),
+                                        error: error.into(),
+                                    },
+                                ),
+                            }
+                        }
+                    }
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
                 files.paths.sort();
-                file_sessions::find(
+                if files.paths.is_empty() && files.failures.is_empty() {
+                    return Ok(Lookup::default());
+                }
+                file_sessions::find_cached(
+                    "droid",
                     Some(&store),
                     files,
                     id,
-                    |path| path.file_stem().is_some_and(|name| name == id),
-                    |path| self.parse(path, Self::scan(path)?),
+                    |_| true,
+                    Self::scan,
+                    |path, scan| self.parse(path, scan),
                 )
             })();
             match result {
