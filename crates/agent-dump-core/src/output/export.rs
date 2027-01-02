@@ -331,7 +331,7 @@ impl Excerpt<'_> {
             format!(".messages-{}-{}", self.range.start + 1, self.range.end);
         match format {
             OutputFormat::Json => {
-                let document = crate::output::render::context_json(
+                let document = crate::output::render::context_json_document(
                     self.uri,
                     self.locator,
                     self.data,

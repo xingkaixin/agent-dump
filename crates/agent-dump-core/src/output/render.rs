@@ -361,6 +361,79 @@ pub fn context_entries(uri: &str, entries: &[(usize, &str, &str)]) -> String {
     output
 }
 
+#[derive(serde::Serialize)]
+struct ContextMessage<'a> {
+    position: usize,
+    message: &'a crate::session::Message,
+}
+
+struct ContextMessages<'a> {
+    messages: &'a [crate::session::Message],
+    start: usize,
+}
+
+impl serde::Serialize for ContextMessages<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.messages.len()))?;
+        for (offset, message) in self.messages.iter().enumerate() {
+            seq.serialize_element(&ContextMessage {
+                position: self.start + offset + 1,
+                message,
+            })?;
+        }
+        seq.end()
+    }
+}
+
+#[derive(serde::Serialize)]
+struct ContextData<'a> {
+    uri: &'a str,
+    locator: &'a str,
+    total_messages: usize,
+    start: usize,
+    end: usize,
+    messages: ContextMessages<'a>,
+}
+
+#[derive(serde::Serialize)]
+struct ContextDocument<'a> {
+    schema_version: u8,
+    kind: &'static str,
+    status: &'static str,
+    data: ContextData<'a>,
+}
+
+pub fn context_json_document<'a>(
+    uri: &'a str,
+    locator: &'a str,
+    data: &'a SessionData,
+    range: std::ops::Range<usize>,
+    incomplete: bool,
+) -> impl serde::Serialize + 'a {
+    let start = range.start;
+    let end = range.end;
+    ContextDocument {
+        schema_version: 1,
+        kind: "context",
+        status: if incomplete { "partial" } else { "ok" },
+        data: ContextData {
+            uri,
+            locator,
+            total_messages: data.messages.len(),
+            start: start + 1,
+            end,
+            messages: ContextMessages {
+                messages: &data.messages[range],
+                start,
+            },
+        },
+    }
+}
+
 pub fn context_json(
     uri: &str,
     locator: &str,
@@ -1283,5 +1356,64 @@ mod tests {
             vec![Part::tool("read", "c2", serde_json::json!({"p": "a"}), 1)],
         );
         assert!(reader_message(&tool_only, true).starts_with("\n\n[read]\n{"));
+    }
+
+    #[test]
+    fn context_json_document_matches_value_dom_byte_for_byte() {
+        fn to_pretty_bytes(value: &impl serde::Serialize) -> Vec<u8> {
+            let mut buf = Vec::new();
+            value
+                .serialize(&mut serde_json::Serializer::with_formatter(
+                    &mut buf,
+                    crate::compat::json::Formatter::default(),
+                ))
+                .unwrap();
+            buf
+        }
+
+        let mut msg1 = crate::session::Message::new(
+            "m1".into(),
+            "user",
+            10,
+            vec![Part::text("hello".into(), 10)],
+        );
+        msg1.cost = crate::compat::json::float(f64::NAN);
+        let mut msg2 = crate::session::Message::new(
+            "m2".into(),
+            "assistant",
+            20,
+            vec![Part::tool(
+                "Bash",
+                "c1",
+                serde_json::json!({
+                    "input": {"cmd": "echo hi"},
+                    "output": "hi",
+                    "score": crate::compat::json::float(f64::INFINITY)
+                }),
+                20,
+            )],
+        );
+        msg2.extra
+            .insert("custom".into(), serde_json::json!({"nested": [1, 2]}));
+        let data = sample_session_data(vec![msg1, msg2]);
+
+        for (range, incomplete) in [(0..2, false), (1..2, true), (0..0, false)]
+        {
+            let dom = context_json(
+                "codex://s1",
+                "rev:1",
+                &data,
+                range.clone(),
+                incomplete,
+            );
+            let stream = context_json_document(
+                "codex://s1",
+                "rev:1",
+                &data,
+                range,
+                incomplete,
+            );
+            assert_eq!(to_pretty_bytes(&stream), to_pretty_bytes(&dom));
+        }
     }
 }
