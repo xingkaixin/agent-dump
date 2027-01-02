@@ -1685,6 +1685,7 @@ impl Provider for Claude {
                 |path| self.parse(path, Self::scan(path)?, diagnostics),
             );
         }
+        let _root_scope = crate::providers::registry::root_snapshot_scope();
         let (stores, failures) = self.claude_stores()?;
         let mut lookup = Lookup {
             session: None,

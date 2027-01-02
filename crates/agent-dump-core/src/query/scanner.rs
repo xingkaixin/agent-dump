@@ -98,6 +98,7 @@ fn discover_registrations(
                 .is_none_or(|names| names.contains(registration.info.name))
         })
         .collect();
+    let _root_scope = crate::providers::registry::root_snapshot_scope();
     let mut scan = Scan::default();
     match selected.as_slice() {
         [] => {}

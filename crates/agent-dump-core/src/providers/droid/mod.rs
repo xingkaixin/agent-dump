@@ -738,6 +738,7 @@ impl Provider for Droid {
         window: Window,
         _diagnostics: &mut DiagnosticSink<'_>,
     ) -> crate::Result<Discovery> {
+        let _root_scope = crate::providers::registry::root_snapshot_scope();
         self.models = None;
         let stores = self.select_stores()?;
         let mut discovery = Discovery::default();
@@ -785,6 +786,7 @@ impl Provider for Droid {
         id: &str,
         _diagnostics: &mut DiagnosticSink<'_>,
     ) -> crate::Result<Lookup> {
+        let _root_scope = crate::providers::registry::root_snapshot_scope();
         self.models = None;
         let stores = self.select_stores()?;
         let mut lookup = Lookup::default();

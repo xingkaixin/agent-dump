@@ -777,6 +777,7 @@ impl Provider for AntigravityCli {
         window: Window,
         _diagnostics: &mut DiagnosticSink<'_>,
     ) -> crate::Result<Discovery> {
+        let _root_scope = crate::providers::registry::root_snapshot_scope();
         let (stores, failures) = self.stores()?;
         let mut discovery = Discovery {
             failures,
@@ -821,6 +822,7 @@ impl Provider for AntigravityCli {
         id: &str,
         _diagnostics: &mut DiagnosticSink<'_>,
     ) -> crate::Result<Lookup> {
+        let _root_scope = crate::providers::registry::root_snapshot_scope();
         let (stores, failures) = self.stores()?;
         let mut lookup = Lookup {
             failures,

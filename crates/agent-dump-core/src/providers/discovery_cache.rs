@@ -56,52 +56,16 @@ fn inside_selected_sources(
         return true;
     };
 
-    let mut provider_roots: HashSet<PathBuf> = HashSet::new();
-    for registration in crate::providers::registry::all() {
-        let mut provider = (registration.open)();
-        if let Ok(protected) = provider.protected_roots() {
-            for root in protected {
-                let archive = root.join("archived_sessions");
-                if archive.exists() {
-                    provider_roots.insert(archive);
-                }
-                provider_roots.insert(root);
-            }
-        }
-        if let Ok(search_roots) = provider.search_roots() {
-            for (_, root) in search_roots {
-                if root.exists() {
-                    provider_roots.insert(root);
-                }
-            }
-        }
+    let snapshot = crate::providers::registry::root_snapshot();
+    if snapshot.cache_guard_failed {
+        return true;
     }
-
-    let mut owned_roots: Vec<(PathBuf, usize)> =
-        Vec::with_capacity(provider_roots.len() * 2);
-    let mut seen_owned: HashSet<PathBuf> =
-        HashSet::with_capacity(provider_roots.len() * 2);
-    for root in provider_roots {
-        let Ok(resolved) =
-            crate::providers::registry::canonicalize_with_tail(&root)
-        else {
-            return true;
-        };
-        if crate::providers::registry::path_within(&target, &resolved) {
-            return true;
-        }
-        if let Ok(abs_root) = std::path::absolute(&root)
-            && seen_owned.insert(abs_root.clone())
-        {
-            let depth = abs_root.components().count();
-            owned_roots.push((abs_root, depth));
-        }
-        if seen_owned.insert(resolved.clone()) {
-            let depth = resolved.components().count();
-            owned_roots.push((resolved, depth));
-        }
+    if snapshot.cache_guard_canonical.iter().any(|resolved| {
+        crate::providers::registry::path_within(&target, resolved)
+    }) {
+        return true;
     }
-    owned_roots.sort_by(|a, b| b.1.cmp(&a.1));
+    let owned_roots = &snapshot.owned_roots;
 
     let home = crate::providers::files::home()
         .ok()
