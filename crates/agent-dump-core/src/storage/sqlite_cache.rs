@@ -25,6 +25,29 @@ impl From<rusqlite::Error> for OpenError {
     }
 }
 
+pub const fn is_corrupt_sqlite_error(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: rusqlite::ErrorCode::NotADatabase
+                    | rusqlite::ErrorCode::DatabaseCorrupt,
+                ..
+            },
+            _,
+        )
+    )
+}
+
+pub fn remove_sqlite_files(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_owned();
+        sidecar.push(suffix);
+        let _ = std::fs::remove_file(PathBuf::from(sidecar));
+    }
+}
+
 pub fn cache_path(filename: &str) -> crate::Result<PathBuf> {
     let root = match std::env::var_os("XDG_CACHE_HOME")
         .filter(|value| !value.is_empty())

@@ -1,54 +1,114 @@
 use crate::compat::value::text;
+use crate::providers::serde_stream::{KeySeed, OptStrSeed, ignore_other};
+use crate::providers::sqlite::cache::{
+    CachedWorkspaceRow, SqliteDiscoveryCache, SqliteFileSignature, db_key,
+    workspace_signature,
+};
+use crate::providers::sqlite::connection::Hasher64;
+use rusqlite::types::ValueRef;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
-use std::time::SystemTime;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct FileStamp {
-    len: u64,
-    modified: Option<SystemTime>,
-    #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
-}
-
-impl FileStamp {
-    fn from_path(path: &Path) -> Option<Self> {
-        let metadata = std::fs::metadata(path).ok()?;
-        #[cfg(unix)]
-        let (dev, ino) = {
-            use std::os::unix::fs::MetadataExt;
-            (metadata.dev(), metadata.ino())
-        };
-        Some(Self {
-            len: metadata.len(),
-            modified: metadata.modified().ok(),
-            #[cfg(unix)]
-            dev,
-            #[cfg(unix)]
-            ino,
-        })
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct WorkspaceMetadata {
-    workspace_json: FileStamp,
-    state_db: Option<FileStamp>,
-    state_wal: Option<FileStamp>,
-}
+type WorkspaceRecord = Option<(String, Vec<String>)>;
 
 #[derive(Clone)]
 struct CachedWorkspace {
-    metadata: WorkspaceMetadata,
-    entry: Option<(String, HashSet<String>)>,
+    stamp: String,
+    entry: WorkspaceRecord,
 }
 
 static CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedWorkspace>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub struct WorkspaceEntryMeta {
+    name: Option<String>,
+    path: PathBuf,
+    sig: Option<SqliteFileSignature>,
+}
+
+pub struct WorkspaceScan {
+    storage_root: PathBuf,
+    entries: Vec<WorkspaceEntryMeta>,
+    pub fingerprint: String,
+}
+
+fn list_workspace_dirs(ws_root: &Path) -> Vec<(OsString, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(ws_root) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<(OsString, PathBuf)> = entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| (entry.file_name(), entry.path()))
+        .collect();
+    dirs.sort_by(|a, b| b.0.cmp(&a.0));
+    dirs
+}
+
+fn compute_signatures(
+    dirs: Vec<(OsString, PathBuf)>,
+) -> Vec<WorkspaceEntryMeta> {
+    if dirs.len() >= 32 {
+        let mut out = Vec::with_capacity(dirs.len());
+        let _ = crate::parallel::ordered(
+            &dirs,
+            |(name, path)| {
+                let sig = workspace_signature(path);
+                (name.to_str().map(str::to_owned), path.clone(), sig)
+            },
+            |(name, path, sig)| {
+                out.push(WorkspaceEntryMeta { name, path, sig });
+                Ok(())
+            },
+        );
+        return out;
+    }
+    dirs.into_iter()
+        .map(|(name, path)| {
+            let sig = workspace_signature(&path);
+            WorkspaceEntryMeta {
+                name: name.to_str().map(str::to_owned),
+                path,
+                sig,
+            }
+        })
+        .collect()
+}
+
+pub fn scan(user: &Path) -> WorkspaceScan {
+    let storage_root = user.join("workspaceStorage");
+    let dirs = list_workspace_dirs(&storage_root);
+    if dirs.is_empty() {
+        return WorkspaceScan {
+            storage_root,
+            entries: Vec::new(),
+            fingerprint: "none".to_owned(),
+        };
+    }
+    let entries = compute_signatures(dirs);
+    let mut h = Hasher64::default();
+    for entry in &entries {
+        if let Some(name) = &entry.name {
+            h.write_str(name);
+        } else {
+            h.write_str(&entry.path.to_string_lossy());
+        }
+        if let Some(sig) = &entry.sig {
+            h.write_str(&sig.full);
+        } else {
+            h.write_u64(0);
+        }
+    }
+    let fingerprint = format!("{:016x}:{}", h.finish(), entries.len());
+    WorkspaceScan {
+        storage_root,
+        entries,
+        fingerprint,
+    }
+}
 
 pub fn directories(
     user: &Path,
@@ -58,78 +118,259 @@ pub fn directories(
     if target_ids.is_empty() {
         return result;
     }
-    let Ok(entries) = std::fs::read_dir(user.join("workspaceStorage")) else {
+    let storage_root = user.join("workspaceStorage");
+    let dirs = list_workspace_dirs(&storage_root);
+    if dirs.is_empty() {
         return result;
-    };
-    let mut entries: Vec<_> = entries.flatten().collect();
-    entries.sort_by_key(|entry| std::cmp::Reverse(entry.file_name()));
+    }
+    let storage_key = db_key(&storage_root);
+    let mut store = storage_key.as_ref().and_then(|_| {
+        SqliteDiscoveryCache::open_for_sources(std::slice::from_ref(
+            &storage_root,
+        ))
+    });
+    let db_cached = store
+        .as_ref()
+        .zip(storage_key.as_deref())
+        .map(|(s, k)| s.load_cursor_workspaces(k))
+        .unwrap_or_default();
     let mut remaining: HashSet<&str> = target_ids.iter().copied().collect();
-    for entry in entries {
-        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            continue;
-        }
-        let Some((directory, ids)) = load_workspace(&entry.path()) else {
-            continue;
-        };
-        let mut matched = Vec::new();
-        for &id in &remaining {
-            if ids.contains(id) {
-                matched.push(id);
-            }
-        }
-        for id in matched {
-            remaining.remove(id);
-            result.insert(id.to_owned(), directory.clone());
-        }
+    let mut new_rows: Vec<(String, CachedWorkspaceRow)> = Vec::new();
+
+    // Process in Reverse(file_name) chunks so single-ID lookups stop early
+    // without stating or opening later workspaces while preserving precedence.
+    for chunk in dirs.chunks(32) {
+        let metas = compute_signatures(chunk.to_vec());
+        resolve_chunk(
+            &metas,
+            &db_cached,
+            &mut remaining,
+            &mut result,
+            &mut new_rows,
+        );
         if remaining.is_empty() {
             break;
         }
     }
+
+    if let (Some(s), Some(k)) = (store.as_mut(), storage_key.as_deref()) {
+        s.put_cursor_workspaces(k, &new_rows);
+    }
     result
 }
 
-fn load_workspace(path: &Path) -> Option<(String, HashSet<String>)> {
-    let workspace_json_path = path.join("workspace.json");
-    let workspace_json = FileStamp::from_path(&workspace_json_path)?;
-    let state_db_path = path.join("state.vscdb");
-    let state_db = FileStamp::from_path(&state_db_path);
-    let mut wal_os = state_db_path.as_os_str().to_owned();
-    wal_os.push("-wal");
-    let state_wal = FileStamp::from_path(Path::new(&wal_os));
-    let metadata = WorkspaceMetadata {
-        workspace_json,
-        state_db,
-        state_wal,
-    };
-    if let Some(cached) = {
-        let cache = CACHE.lock().unwrap();
-        cache
-            .get(path)
-            .filter(|cached| cached.metadata == metadata)
-            .map(|cached| cached.entry.clone())
-    } {
-        return cached;
+pub fn directories_from_scan(
+    scan: &WorkspaceScan,
+    target_ids: &HashSet<&str>,
+    mut cache: Option<&mut SqliteDiscoveryCache>,
+) -> HashMap<String, String> {
+    let mut result = HashMap::new();
+    if target_ids.is_empty() || scan.entries.is_empty() {
+        return result;
     }
-    let entry = std::fs::read(&workspace_json_path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .and_then(|value| folder(&value))
-        .map(|directory| {
-            let ids = if metadata.state_db.is_some() {
-                composer_ids(&state_db_path)
-            } else {
-                HashSet::new()
-            };
-            (directory, ids)
-        });
-    CACHE.lock().unwrap().insert(
-        path.to_path_buf(),
-        CachedWorkspace {
-            metadata,
-            entry: entry.clone(),
-        },
+    let storage_key = db_key(&scan.storage_root);
+    let db_cached = cache
+        .as_deref()
+        .zip(storage_key.as_deref())
+        .map(|(s, k)| s.load_cursor_workspaces(k))
+        .unwrap_or_default();
+    let mut remaining: HashSet<&str> = target_ids.iter().copied().collect();
+    let mut new_rows: Vec<(String, CachedWorkspaceRow)> = Vec::new();
+    resolve_chunk(
+        &scan.entries,
+        &db_cached,
+        &mut remaining,
+        &mut result,
+        &mut new_rows,
     );
-    entry
+    if let (Some(s), Some(k)) = (cache.as_mut(), storage_key.as_deref()) {
+        s.put_cursor_workspaces(k, &new_rows);
+    }
+    result
+}
+
+fn resolve_chunk(
+    metas: &[WorkspaceEntryMeta],
+    db_cached: &HashMap<String, CachedWorkspaceRow>,
+    remaining: &mut HashSet<&str>,
+    result: &mut HashMap<String, String>,
+    new_rows: &mut Vec<(String, CachedWorkspaceRow)>,
+) {
+    let mut resolved: Vec<Option<WorkspaceRecord>> = vec![None; metas.len()];
+    let mut misses: Vec<usize> = Vec::new();
+    let mut mem_updates: Vec<(PathBuf, CachedWorkspace)> = Vec::new();
+    {
+        let mem_cache = CACHE.lock().unwrap();
+        for (idx, meta) in metas.iter().enumerate() {
+            let Some(sig) = &meta.sig else {
+                resolved[idx] = Some(None);
+                continue;
+            };
+            if let Some(hit) = mem_cache
+                .get(&meta.path)
+                .filter(|cached| cached.stamp == sig.full)
+            {
+                resolved[idx] = Some(hit.entry.clone());
+                continue;
+            }
+            if let Some(name) = meta.name.as_deref()
+                && let Some(row) = db_cached.get(name)
+                && row.stamp == sig.full
+            {
+                let entry = row
+                    .directory
+                    .clone()
+                    .map(|dir| (dir, row.composer_ids.clone()));
+                mem_updates.push((
+                    meta.path.clone(),
+                    CachedWorkspace {
+                        stamp: sig.full.clone(),
+                        entry: entry.clone(),
+                    },
+                ));
+                resolved[idx] = Some(entry);
+                continue;
+            }
+            misses.push(idx);
+        }
+        drop(mem_cache);
+    }
+    if !mem_updates.is_empty() {
+        let mut mem_cache = CACHE.lock().unwrap();
+        for (path, entry) in mem_updates {
+            mem_cache.insert(path, entry);
+        }
+        drop(mem_cache);
+    }
+
+    // If an earlier cached prefix already matched every target, skip misses.
+    let first_miss = misses.first().copied().unwrap_or(metas.len());
+    for slot in &resolved[..first_miss] {
+        if let Some(Some((directory, ids))) = slot {
+            apply_workspace(directory, ids, remaining, result);
+            if remaining.is_empty() {
+                return;
+            }
+        }
+    }
+
+    if !misses.is_empty() {
+        let mut loaded: Vec<(usize, WorkspaceRecord, Option<String>)> =
+            Vec::with_capacity(misses.len());
+        if misses.len() >= 2 {
+            let _ = crate::parallel::ordered(
+                &misses,
+                |&idx| {
+                    let meta = &metas[idx];
+                    let entry = load_workspace_disk(&meta.path);
+                    let final_stamp = meta.sig.as_ref().and_then(|before| {
+                        workspace_signature(&meta.path).and_then(|after| {
+                            (before.core == after.core).then_some(after.full)
+                        })
+                    });
+                    (idx, entry, final_stamp)
+                },
+                |item| {
+                    loaded.push(item);
+                    Ok(())
+                },
+            );
+        } else {
+            for &idx in &misses {
+                let meta = &metas[idx];
+                let entry = load_workspace_disk(&meta.path);
+                let final_stamp = meta.sig.as_ref().and_then(|before| {
+                    workspace_signature(&meta.path).and_then(|after| {
+                        (before.core == after.core).then_some(after.full)
+                    })
+                });
+                loaded.push((idx, entry, final_stamp));
+            }
+        }
+        let mut mem_inserts: Vec<(PathBuf, CachedWorkspace)> =
+            Vec::with_capacity(loaded.len());
+        for (idx, entry, final_stamp) in loaded {
+            let meta = &metas[idx];
+            if let Some(stamp) = final_stamp {
+                mem_inserts.push((
+                    meta.path.clone(),
+                    CachedWorkspace {
+                        stamp: stamp.clone(),
+                        entry: entry.clone(),
+                    },
+                ));
+                if let Some(name) = &meta.name {
+                    let (directory, composer_ids) = match &entry {
+                        Some((dir, ids)) => (Some(dir.clone()), ids.clone()),
+                        None => (None, Vec::new()),
+                    };
+                    new_rows.push((
+                        name.clone(),
+                        CachedWorkspaceRow {
+                            stamp,
+                            directory,
+                            composer_ids,
+                        },
+                    ));
+                }
+            }
+            resolved[idx] = Some(entry);
+        }
+        if !mem_inserts.is_empty() {
+            let mut mem_cache = CACHE.lock().unwrap();
+            for (path, entry) in mem_inserts {
+                mem_cache.insert(path, entry);
+            }
+            drop(mem_cache);
+        }
+    }
+
+    for slot in &resolved[first_miss..] {
+        if let Some(Some((directory, ids))) = slot {
+            apply_workspace(directory, ids, remaining, result);
+            if remaining.is_empty() {
+                return;
+            }
+        }
+    }
+}
+
+fn apply_workspace(
+    directory: &str,
+    ids: &[String],
+    remaining: &mut HashSet<&str>,
+    result: &mut HashMap<String, String>,
+) {
+    if ids.is_empty() {
+        return;
+    }
+    let mut matched = Vec::new();
+    for &id in remaining.iter() {
+        if ids
+            .binary_search_by(|candidate| candidate.as_str().cmp(id))
+            .is_ok()
+        {
+            matched.push(id);
+        }
+    }
+    for id in matched {
+        remaining.remove(id);
+        result.insert(id.to_owned(), directory.to_owned());
+    }
+}
+
+fn load_workspace_disk(path: &Path) -> Option<(String, Vec<String>)> {
+    let workspace_json_path = path.join("workspace.json");
+    let bytes = std::fs::read(&workspace_json_path).ok()?;
+    let value = serde_json::from_slice::<Value>(&bytes).ok()?;
+    let directory = folder(&value)?;
+    let state_db_path = path.join("state.vscdb");
+    let ids = if state_db_path.is_file() {
+        composer_ids(&state_db_path)
+    } else {
+        Vec::new()
+    };
+    Some((directory, ids))
 }
 
 fn folder(workspace: &Value) -> Option<String> {
@@ -141,35 +382,180 @@ fn folder(workspace: &Value) -> Option<String> {
         .map(|path| normalize(&path))
 }
 
-fn composer_ids(database: &Path) -> HashSet<String> {
+struct ComposerEntrySeed;
+impl<'de> serde::de::DeserializeSeed<'de> for ComposerEntrySeed {
+    type Value = Option<String>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Option<String>, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Option<String>;
+
+            fn expecting(
+                &self,
+                formatter: &mut std::fmt::Formatter<'_>,
+            ) -> std::fmt::Result {
+                formatter.write_str("a composer entry")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Option<String>, A::Error> {
+                let mut composer_id: Option<String> = None;
+                let mut id: Option<String> = None;
+                while let Some(key) = map.next_key_seed(KeySeed)? {
+                    match key.as_ref() {
+                        "composerId" => {
+                            composer_id = map
+                                .next_value_seed(OptStrSeed)?
+                                .filter(|s| !s.is_empty())
+                                .map(std::borrow::Cow::into_owned);
+                        }
+                        "id" => {
+                            id = map
+                                .next_value_seed(OptStrSeed)?
+                                .filter(|s| !s.is_empty())
+                                .map(std::borrow::Cow::into_owned);
+                        }
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(composer_id.or(id))
+            }
+
+            ignore_other!(None, int, bool, str, seq);
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct ComposerListSeed;
+impl<'de> serde::de::DeserializeSeed<'de> for ComposerListSeed {
+    type Value = Option<Vec<String>>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Option<Vec<String>>, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Option<Vec<String>>;
+
+            fn expecting(
+                &self,
+                formatter: &mut std::fmt::Formatter<'_>,
+            ) -> std::fmt::Result {
+                formatter.write_str("a composer array")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Option<Vec<String>>, A::Error> {
+                let mut ids = Vec::new();
+                while let Some(entry) =
+                    seq.next_element_seed(ComposerEntrySeed)?
+                {
+                    if let Some(id) = entry {
+                        ids.push(id);
+                    }
+                }
+                Ok(Some(ids))
+            }
+
+            ignore_other!(None, int, bool, str, map);
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+fn parse_composer_ids_stream(bytes: &[u8]) -> Vec<String> {
+    struct RootVisitor;
+    impl<'de> serde::de::Visitor<'de> for RootVisitor {
+        type Value = Vec<String>;
+
+        fn expecting(
+            &self,
+            formatter: &mut std::fmt::Formatter<'_>,
+        ) -> std::fmt::Result {
+            formatter.write_str("composer.composerData JSON")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Vec<String>, A::Error> {
+            let mut ids: Option<Vec<String>> = None;
+            while let Some(key) = map.next_key_seed(KeySeed)? {
+                if key.as_ref() == "allComposers" {
+                    ids = map.next_value_seed(ComposerListSeed)?;
+                } else {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+            Ok(ids.unwrap_or_default())
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Vec<String>, A::Error> {
+            let mut ids = Vec::new();
+            while let Some(entry) = seq.next_element_seed(ComposerEntrySeed)? {
+                if let Some(id) = entry {
+                    ids.push(id);
+                }
+            }
+            Ok(ids)
+        }
+
+        ignore_other!(Vec::new(), int, bool, str);
+    }
+
+    let Ok(text_str) = std::str::from_utf8(bytes) else {
+        return Vec::new();
+    };
+    let mut de = serde_json::Deserializer::from_str(text_str);
+    let Ok(mut ids) =
+        serde::Deserializer::deserialize_any(&mut de, RootVisitor)
+    else {
+        return Vec::new();
+    };
+    if de.end().is_err() {
+        return Vec::new();
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+fn composer_ids(database: &Path) -> Vec<String> {
     let Ok(connection) =
         crate::providers::sqlite::connection::connect(database)
     else {
-        return HashSet::new();
+        return Vec::new();
     };
-    let Ok(raw) = connection.query_row(
+    let Ok(mut stmt) = connection.prepare(
         "SELECT value FROM ItemTable WHERE key = 'composer.composerData'",
-        [],
-        |row| row.get::<_, String>(0),
     ) else {
-        return HashSet::new();
+        return Vec::new();
     };
-    let Ok(data) = serde_json::from_str::<Value>(&raw) else {
-        return HashSet::new();
+    let Ok(mut rows) = stmt.query([]) else {
+        return Vec::new();
     };
-    data["allComposers"]
-        .as_array()
-        .or_else(|| data.as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(|composer| {
-            [&composer["composerId"], &composer["id"]]
-                .into_iter()
-                .map(text)
-                .find(|id| !id.is_empty())
-                .map(str::to_owned)
-        })
-        .collect()
+    let Ok(Some(row)) = rows.next() else {
+        return Vec::new();
+    };
+    match row.get_ref(0) {
+        Ok(ValueRef::Text(bytes)) => parse_composer_ids_stream(bytes),
+        _ => Vec::new(),
+    }
 }
 
 fn decode(value: &str) -> Option<String> {
@@ -210,4 +596,21 @@ fn normalize(value: &str) -> String {
         result.push(std::path::MAIN_SEPARATOR);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_composer_ids_stream_handles_object_array_and_fallback_id() {
+        let obj = br#"{"allComposers":[{"composerId":"c2","extra":{"nested":[1,2]}},{"id":"c1","composerId":""},{"composerId":"c2"},123]}"#;
+        assert_eq!(parse_composer_ids_stream(obj), vec!["c1", "c2"]);
+
+        let arr = br#"[{"id":"a1"},{"composerId":"a2","id":"ignored"}]"#;
+        assert_eq!(parse_composer_ids_stream(arr), vec!["a1", "a2"]);
+
+        assert!(parse_composer_ids_stream(b"not json").is_empty());
+        assert!(parse_composer_ids_stream(b"{} trailing").is_empty());
+    }
 }
