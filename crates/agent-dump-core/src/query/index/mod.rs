@@ -12,7 +12,8 @@ use crate::session::usage_cache::{
 use crate::storage::sqlite_cache::{self, OpenError};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
 
@@ -31,6 +32,17 @@ struct IndexedRow {
     rowid: i64,
     observed: f64,
     content_hash: Vec<u8>,
+    last_seen_at: f64,
+}
+
+struct PendingFtsRow {
+    rowid: i64,
+    agent: &'static str,
+    session_id: String,
+    cjk_title: String,
+    cjk_content: String,
+    trigram_title: String,
+    trigram_content: String,
 }
 
 struct PendingSession<'a> {
@@ -71,6 +83,8 @@ enum SearchPlan {
     Both { cjk: String, trigram: String },
 }
 
+pub type ExactTimes<'a> = HashMap<(&'a str, &'a str), (i64, i64)>;
+
 pub struct SearchResult {
     pub provider: String,
     pub id: String,
@@ -101,7 +115,6 @@ const BATCH_BYTES: usize = 64 << 20;
 const REBUILD_BATCH_BYTES: usize = 8 << 20;
 const UNKNOWN_EXPANDED_CAP: usize = BATCH_BYTES / 4;
 const BULK_DELETE_THRESHOLD: usize = 32;
-const BULK_DELETE_FORCE_THRESHOLD: usize = 128;
 const SCHEMA_VERSION: i64 = 7;
 const DAY_SECONDS: f64 = 86_400.0;
 const EXPIRY_SECONDS: f64 = 30.0 * DAY_SECONDS;
@@ -670,11 +683,12 @@ fn last_cleanup_at(connection: &Connection) -> crate::Result<Option<f64>> {
         .optional()?)
 }
 
+// Rebuild FTS5 only when deleting >= 40% of indexed rows above the small-batch
+// threshold, eliminating the 128-row full-rebuild cliff on large corpora.
 const fn should_bulk_rebuild(to_delete: usize, remaining: usize) -> bool {
     remaining == 0
         || (to_delete > BULK_DELETE_THRESHOLD
-            && (to_delete >= BULK_DELETE_FORCE_THRESHOLD
-                || to_delete.saturating_mul(8) >= remaining))
+            && to_delete.saturating_mul(3) >= remaining.saturating_mul(2))
 }
 
 fn estimate_session_bytes(
@@ -920,9 +934,7 @@ fn run_expiry_cleanup(
                 )?
                 .query_map([cutoff], |r| r.get(0))?
                 .collect::<Result<_, _>>()?;
-            for rowid in expired {
-                delete(connection, rowid)?;
-            }
+            delete_batch(connection, expired)?;
         }
     }
     connection.execute(
@@ -933,20 +945,40 @@ fn run_expiry_cleanup(
     Ok(())
 }
 
-fn delete(connection: &Connection, rowid: i64) -> crate::Result<()> {
-    connection
-        .execute("DELETE FROM index_state WHERE fts_rowid = ?", [rowid])?;
-    connection
-        .execute("DELETE FROM session_facets WHERE fts_rowid = ?", [rowid])?;
-    delete_text(connection, rowid)
-}
-
-fn delete_text(connection: &Connection, rowid: i64) -> crate::Result<()> {
-    connection
-        .execute("DELETE FROM session_content WHERE fts_rowid = ?", [rowid])?;
-    connection.execute("DELETE FROM sessions_fts WHERE rowid = ?", [rowid])?;
-    connection
-        .execute("DELETE FROM sessions_fts_trigram WHERE rowid = ?", [rowid])?;
+fn delete_batch(
+    connection: &Connection,
+    mut rowids: Vec<i64>,
+) -> crate::Result<()> {
+    if rowids.is_empty() {
+        return Ok(());
+    }
+    rowids.sort_unstable();
+    rowids.dedup();
+    for chunk in rowids.chunks(500) {
+        let ph = vec!["?"; chunk.len()].join(", ");
+        let params: Vec<&dyn rusqlite::ToSql> =
+            chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+        connection.execute(
+            &format!("DELETE FROM index_state WHERE fts_rowid IN ({ph})"),
+            params.as_slice(),
+        )?;
+        connection.execute(
+            &format!("DELETE FROM session_facets WHERE fts_rowid IN ({ph})"),
+            params.as_slice(),
+        )?;
+        connection.execute(
+            &format!("DELETE FROM session_content WHERE fts_rowid IN ({ph})"),
+            params.as_slice(),
+        )?;
+    }
+    let mut del_fts =
+        connection.prepare("DELETE FROM sessions_fts WHERE rowid = ?")?;
+    let mut del_trigram = connection
+        .prepare("DELETE FROM sessions_fts_trigram WHERE rowid = ?")?;
+    for rowid in rowids {
+        del_fts.execute([rowid])?;
+        del_trigram.execute([rowid])?;
+    }
     Ok(())
 }
 
@@ -1248,9 +1280,7 @@ impl SearchIndex {
                 )?
                 .collect::<Result<_, _>>()?;
             drop(select);
-            for rowid in rows {
-                delete(&transaction, rowid)?;
-            }
+            delete_batch(&transaction, rows)?;
         }
         transaction.commit()?;
         Ok(())
@@ -1572,7 +1602,7 @@ impl SearchIndex {
             };
             let mut select_latest = conn.prepare(
                 "SELECT updated_signature, fts_rowid, indexed_at, \
-                 content_hash FROM index_state WHERE \
+                 content_hash, last_seen_at FROM index_state WHERE \
                  agent = ? AND session_id = ?",
             )?;
             let mut update_state = conn.prepare(
@@ -1598,6 +1628,16 @@ impl SearchIndex {
                  has_error, has_subagent, files_json, models_json) \
                  VALUES (?, ?, ?, ?, ?)",
             )?;
+            let mut del_state =
+                conn.prepare("DELETE FROM index_state WHERE fts_rowid = ?")?;
+            let mut del_facets =
+                conn.prepare("DELETE FROM session_facets WHERE fts_rowid = ?")?;
+            let mut del_content = conn
+                .prepare("DELETE FROM session_content WHERE fts_rowid = ?")?;
+            let mut del_fts =
+                conn.prepare("DELETE FROM sessions_fts WHERE rowid = ?")?;
+            let mut del_trigram = conn
+                .prepare("DELETE FROM sessions_fts_trigram WHERE rowid = ?")?;
             let mut insert_fts = conn.prepare(
                 "INSERT INTO sessions_fts (rowid, agent_name, \
                  session_id, title, content) VALUES (?, ?, ?, ?, ?)",
@@ -1608,6 +1648,13 @@ impl SearchIndex {
             )?;
             let mut fallback_cjk: Option<CjkScratch> = None;
             let mut fallback_trigram: Option<TrigramScratch> = None;
+            // Buffer FTS5 inserts until batch commit only when the batch can
+            // delete existing rows; pure cold inserts stream inline to overlap
+            // FTS5 indexing with parallel worker encoding.
+            let defer_fts = has_duplicates
+                || pending.iter().any(|item| item.known_content_hash.is_some());
+            let mut pending_fts: Vec<PendingFtsRow> = Vec::new();
+            let mut pending_fts_bytes = 0usize;
             for (idx, reserved, prepared, diagnostics) in receiver {
                 let _release = BudgetPermit {
                     budget: &budget,
@@ -1635,6 +1682,7 @@ impl SearchIndex {
                                 rowid: r.get(1)?,
                                 observed: r.get(2)?,
                                 content_hash: r.get(3)?,
+                                last_seen_at: r.get(4)?,
                             })
                         })
                         .optional()?;
@@ -1647,7 +1695,18 @@ impl SearchIndex {
                     }
                     let Ok(prepared) = prepared else {
                         if let Some(row) = latest {
-                            delete(tx_guard.conn, row.rowid)?;
+                            del_state.execute([row.rowid])?;
+                            del_facets.execute([row.rowid])?;
+                            del_content.execute([row.rowid])?;
+                            if let Some(pos) = pending_fts
+                                .iter()
+                                .position(|queued| queued.rowid == row.rowid)
+                            {
+                                pending_fts.remove(pos);
+                            } else {
+                                del_fts.execute([row.rowid])?;
+                                del_trigram.execute([row.rowid])?;
+                            }
                         }
                         failed_by_idx.push((idx, g, session.id.clone()));
                         return Ok(());
@@ -1660,23 +1719,54 @@ impl SearchIndex {
                     let (rowid, changed) = if let Some(row) = latest {
                         let unchanged = row.content_hash.as_slice()
                             == prepared.hash.as_slice();
-                        if !unchanged {
-                            delete_text(tx_guard.conn, row.rowid)?;
+                        if unchanged {
+                            update_state.execute(params![
+                                crate::storage::source_io::path_text(
+                                    &session.source_path
+                                ),
+                                signature,
+                                prepared.hash.as_slice(),
+                                prepared.content_bytes,
+                                observed,
+                                observed,
+                                session.updated_at.as_microsecond() as f64
+                                    / 1e6,
+                                session.created_at.as_microsecond() as f64
+                                    / 1e6,
+                                row.rowid
+                            ])?;
+                            (row.rowid, false)
+                        } else {
+                            del_state.execute([row.rowid])?;
+                            del_facets.execute([row.rowid])?;
+                            del_content.execute([row.rowid])?;
+                            if let Some(pos) = pending_fts
+                                .iter()
+                                .position(|queued| queued.rowid == row.rowid)
+                            {
+                                pending_fts.remove(pos);
+                            } else {
+                                del_fts.execute([row.rowid])?;
+                                del_trigram.execute([row.rowid])?;
+                            }
+                            insert_state.execute(params![
+                                info.name,
+                                session.id,
+                                crate::storage::source_io::path_text(
+                                    &session.source_path
+                                ),
+                                signature,
+                                prepared.hash.as_slice(),
+                                prepared.content_bytes,
+                                observed,
+                                row.last_seen_at.max(observed),
+                                session.updated_at.as_microsecond() as f64
+                                    / 1e6,
+                                session.created_at.as_microsecond() as f64
+                                    / 1e6
+                            ])?;
+                            (tx_guard.conn.last_insert_rowid(), true)
                         }
-                        update_state.execute(params![
-                            crate::storage::source_io::path_text(
-                                &session.source_path
-                            ),
-                            signature,
-                            prepared.hash.as_slice(),
-                            prepared.content_bytes,
-                            observed,
-                            observed,
-                            session.updated_at.as_microsecond() as f64 / 1e6,
-                            session.created_at.as_microsecond() as f64 / 1e6,
-                            row.rowid
-                        ])?;
-                        (row.rowid, !unchanged)
                     } else {
                         insert_state.execute(params![
                             info.name,
@@ -1735,20 +1825,37 @@ impl SearchIndex {
                             session.title,
                             prepared.raw
                         ])?;
-                        insert_fts.execute(params![
-                            rowid,
-                            info.name,
-                            session.id,
-                            cjk_title,
-                            cjk_content
-                        ])?;
-                        insert_trigram.execute(params![
-                            rowid,
-                            info.name,
-                            session.id,
-                            trigram_title,
-                            trigram_content
-                        ])?;
+                        if defer_fts {
+                            pending_fts_bytes = pending_fts_bytes
+                                .saturating_add(cjk_title.len())
+                                .saturating_add(cjk_content.len())
+                                .saturating_add(trigram_title.len())
+                                .saturating_add(trigram_content.len());
+                            pending_fts.push(PendingFtsRow {
+                                rowid,
+                                agent: info.name,
+                                session_id: session.id.clone(),
+                                cjk_title,
+                                cjk_content,
+                                trigram_title,
+                                trigram_content,
+                            });
+                        } else {
+                            insert_fts.execute(params![
+                                rowid,
+                                info.name,
+                                session.id,
+                                cjk_title,
+                                cjk_content
+                            ])?;
+                            insert_trigram.execute(params![
+                                rowid,
+                                info.name,
+                                session.id,
+                                trigram_title,
+                                trigram_content
+                            ])?;
+                        }
                     }
                     if let Some(usage) = prepared.usage {
                         usage_entries.push(UsageCacheEntry {
@@ -1760,7 +1867,26 @@ impl SearchIndex {
                     }
                     added[g] += 1;
                     batch_bytes += doc_bytes;
-                    if batch_bytes >= BATCH_BYTES {
+                    if batch_bytes >= BATCH_BYTES
+                        || pending_fts_bytes >= BATCH_BYTES / 2
+                    {
+                        for row in std::mem::take(&mut pending_fts) {
+                            insert_fts.execute(params![
+                                row.rowid,
+                                row.agent,
+                                row.session_id,
+                                row.cjk_title,
+                                row.cjk_content
+                            ])?;
+                            insert_trigram.execute(params![
+                                row.rowid,
+                                row.agent,
+                                row.session_id,
+                                row.trigram_title,
+                                row.trigram_content
+                            ])?;
+                        }
+                        pending_fts_bytes = 0;
                         tx_guard.conn.execute_batch("COMMIT")?;
                         tx_guard.active = false;
                         in_tx = false;
@@ -1774,6 +1900,22 @@ impl SearchIndex {
                 }
             }
             if in_tx {
+                for row in pending_fts {
+                    insert_fts.execute(params![
+                        row.rowid,
+                        row.agent,
+                        row.session_id,
+                        row.cjk_title,
+                        row.cjk_content
+                    ])?;
+                    insert_trigram.execute(params![
+                        row.rowid,
+                        row.agent,
+                        row.session_id,
+                        row.trigram_title,
+                        row.trigram_content
+                    ])?;
+                }
                 tx_guard.conn.execute_batch("COMMIT")?;
                 tx_guard.active = false;
             }
@@ -1878,7 +2020,7 @@ impl SearchIndex {
         query: &TextQuery,
         keys: &HashSet<(String, String)>,
     ) -> crate::Result<Vec<SearchResult>> {
-        self.search_impl(query, None, keys)
+        self.search_impl(query, None, keys, None, None)
     }
 
     pub fn search_with_facets(
@@ -1887,8 +2029,25 @@ impl SearchIndex {
         query: &Query,
         keys: &HashSet<(String, String)>,
     ) -> crate::Result<Vec<SearchResult>> {
+        self.search_with_facets_and_times(text, query, keys, None)
+    }
+
+    pub fn search_with_facets_and_times(
+        &self,
+        text: &TextQuery,
+        query: &Query,
+        keys: &HashSet<(String, String)>,
+        exact_times: Option<&ExactTimes<'_>>,
+    ) -> crate::Result<Vec<SearchResult>> {
         let facets = query.has_facets().then_some(query);
-        self.search_impl(text, facets, keys)
+        let early_stop =
+            query.limit.filter(|_| query.roles.is_none()).map(|limit| {
+                EarlyStopConfig {
+                    limit,
+                    mode: query.mode,
+                }
+            });
+        self.search_impl(text, facets, keys, early_stop, exact_times)
     }
 
     fn search_impl(
@@ -1896,20 +2055,32 @@ impl SearchIndex {
         query: &TextQuery,
         facets: Option<&Query>,
         keys: &HashSet<(String, String)>,
+        early_stop: Option<EarlyStopConfig>,
+        exact_times: Option<&ExactTimes<'_>>,
     ) -> crate::Result<Vec<SearchResult>> {
-        if keys.is_empty() {
+        if keys.is_empty() || early_stop.is_some_and(|cfg| cfg.limit == 0) {
             return Ok(Vec::new());
         }
         let snapshot = self.connection.unchecked_transaction()?;
-        let (mut candidates, matched_docs) = match search_plan(query) {
+        let plan = search_plan(query);
+        let (candidates, matched_docs) = match &plan {
             SearchPlan::Fallback => {
                 let results = if let Some(facet_query) = facets {
                     let filtered = self.filter_facets(facet_query, keys)?;
                     if filtered.is_empty() {
                         Vec::new()
+                    } else if let Some(cfg) = early_stop {
+                        self.literal_search_limited(
+                            query,
+                            &filtered,
+                            cfg,
+                            exact_times,
+                        )?
                     } else {
                         self.literal_search(query, &filtered)?
                     }
+                } else if let Some(cfg) = early_stop {
+                    self.literal_search_limited(query, keys, cfg, exact_times)?
                 } else {
                     self.literal_search(query, keys)?
                 };
@@ -1917,53 +2088,20 @@ impl SearchIndex {
                 return Ok(results);
             }
             SearchPlan::Cjk(expression) => {
-                self.single_fts_candidates("sessions_fts", &expression, keys)?
+                self.single_fts_candidates("sessions_fts", expression, keys)?
             }
             SearchPlan::Trigram(expression) => self.single_fts_candidates(
                 "sessions_fts_trigram",
-                &expression,
+                expression,
                 keys,
             )?,
             SearchPlan::Both { cjk, trigram } => {
-                self.mixed_fts_candidates(&cjk, &trigram, keys)?
+                self.mixed_fts_candidates(cjk, trigram, keys)?
             }
         };
         if candidates.is_empty() {
             snapshot.commit()?;
             return Ok(Vec::new());
-        }
-        if let Some(facet_query) = facets {
-            let mut facet_stmt = snapshot.prepare(
-                "SELECT has_error, has_subagent, files_json, models_json \
-                 FROM session_facets WHERE fts_rowid = ?",
-            )?;
-            let mut filtered = Vec::with_capacity(candidates.len());
-            for candidate in candidates {
-                let mut rows = facet_stmt.query([candidate.rowid])?;
-                let matched = if let Some(row) = rows.next()? {
-                    let has_error: i64 = row.get(0)?;
-                    let has_subagent: i64 = row.get(1)?;
-                    (!facet_query.requires_error() || has_error != 0)
-                        && (!facet_query.requires_subagent()
-                            || has_subagent != 0)
-                        && row_matches_json_facets(
-                            facet_query,
-                            row.get_ref(2)?.as_str()?,
-                            row.get_ref(3)?.as_str()?,
-                        )?
-                } else {
-                    false
-                };
-                if matched {
-                    filtered.push(candidate);
-                }
-            }
-            drop(facet_stmt);
-            candidates = filtered;
-            if candidates.is_empty() {
-                snapshot.commit()?;
-                return Ok(Vec::new());
-            }
         }
         let total_docs = usize::try_from(
             snapshot
@@ -1973,11 +2111,44 @@ impl SearchIndex {
                 .max(0),
         )
         .unwrap_or(usize::MAX);
+
+        if let Some(cfg) = early_stop
+            && candidates.len() > cfg.limit
+        {
+            let results = search_fts_early_stop(
+                &snapshot,
+                query,
+                &plan,
+                facets,
+                candidates,
+                total_docs,
+                matched_docs,
+                cfg,
+                exact_times,
+            )?;
+            snapshot.commit()?;
+            return Ok(results);
+        }
+
+        let mut facet_stmt = facets
+            .map(|_| {
+                snapshot.prepare(
+                    "SELECT has_error, has_subagent, files_json, models_json \
+                     FROM session_facets WHERE fts_rowid = ?",
+                )
+            })
+            .transpose()?;
         let mut text = snapshot.prepare(
             "SELECT title, content FROM session_content WHERE fts_rowid = ?",
         )?;
         let mut scored = Vec::with_capacity(candidates.len());
         for candidate in candidates {
+            if let (Some(facet_query), Some(stmt)) =
+                (facets, facet_stmt.as_mut())
+                && !rowid_matches_facets(stmt, candidate.rowid, facet_query)?
+            {
+                continue;
+            }
             let Some((title, content)) = text
                 .query_row([candidate.rowid], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -2008,6 +2179,7 @@ impl SearchIndex {
             ));
         }
         drop(text);
+        drop(facet_stmt);
         snapshot.commit()?;
         scored.sort_by(|a, b| {
             a.0.total_cmp(&b.0)
@@ -2119,6 +2291,537 @@ impl SearchIndex {
         }
         Ok(results)
     }
+
+    fn literal_search_limited(
+        &self,
+        query: &TextQuery,
+        keys: &HashSet<(String, String)>,
+        cfg: EarlyStopConfig,
+        exact_times: Option<&ExactTimes<'_>>,
+    ) -> crate::Result<Vec<SearchResult>> {
+        if cfg.limit == 0 || keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        if cfg.mode == Mode::Phrase {
+            let mut candidates: Vec<(String, String, i64, SortTime)> =
+                Vec::with_capacity(keys.len());
+            let mut stmt = self.connection.prepare(
+                "SELECT s.agent, s.session_id, s.fts_rowid, \
+                 s.session_updated_at, s.session_created_at \
+                 FROM index_state s \
+                 WHERE s.agent = ? AND s.session_id IN \
+                 (SELECT value FROM json_each(?))",
+            )?;
+            for (agent, ids) in group_keys_by_agent(keys) {
+                let ids_json = serde_json::to_string(&ids)?;
+                let mut rows = stmt.query(params![agent, ids_json])?;
+                while let Some(row) = rows.next()? {
+                    let provider: String = row.get(0)?;
+                    let id: String = row.get(1)?;
+                    let rowid: i64 = row.get(2)?;
+                    let time = SortTime::resolve(
+                        &provider,
+                        &id,
+                        row.get(3)?,
+                        row.get(4)?,
+                        exact_times,
+                    );
+                    candidates.push((provider, id, rowid, time));
+                }
+            }
+            drop(stmt);
+            candidates.sort_by(|a, b| {
+                cmp_time_desc(a.3, b.3)
+                    .then_with(|| a.0.cmp(&b.0))
+                    .then_with(|| a.1.cmp(&b.1))
+            });
+            let mut content_stmt = self.connection.prepare(
+                "SELECT title, content FROM session_content WHERE fts_rowid = ?",
+            )?;
+            let mut heap: BinaryHeap<HeapMatch> =
+                BinaryHeap::with_capacity(cfg.limit + 1);
+            for (provider, id, rowid, time) in candidates {
+                if heap.len() == cfg.limit
+                    && let Some(worst) = heap.peek()
+                    && strictly_worse_time_and_key(
+                        time,
+                        &provider,
+                        &id,
+                        worst.time,
+                        &worst.result.provider,
+                        &worst.result.id,
+                    )
+                {
+                    break;
+                }
+                let Some((title, content)) = content_stmt
+                    .query_row([rowid], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })
+                    .optional()?
+                else {
+                    continue;
+                };
+                if let Some(evidence) = query.find(&[&title, &content]) {
+                    let entry = HeapMatch {
+                        mode: Mode::Phrase,
+                        time,
+                        result: SearchResult {
+                            provider,
+                            id,
+                            snippet: evidence.snippet,
+                            rank: if evidence.title_matches {
+                                1.0
+                            } else {
+                                0.0
+                            },
+                        },
+                    };
+                    push_top_k(&mut heap, cfg.limit, entry);
+                }
+            }
+            let mut out = heap.into_vec();
+            out.sort();
+            return Ok(out.into_iter().map(|m| m.result).collect());
+        }
+
+        // Mode::Terms literal search ranks title hits (1.0) strictly above
+        // body-only hits (0.0). Reading c.title without c.content avoids
+        // loading SQLite overflow pages for non-matching sessions.
+        let mut title_hits: Vec<HeapMatch> = Vec::new();
+        let mut body_candidates: Vec<(String, String, i64, SortTime, String)> =
+            Vec::new();
+        let mut stmt = self.connection.prepare(
+            "SELECT s.agent, s.session_id, s.fts_rowid, \
+             s.session_updated_at, s.session_created_at, c.title \
+             FROM index_state s JOIN session_content c ON c.fts_rowid = \
+             s.fts_rowid WHERE s.agent = ? AND s.session_id IN \
+             (SELECT value FROM json_each(?))",
+        )?;
+        for (agent, ids) in group_keys_by_agent(keys) {
+            let ids_json = serde_json::to_string(&ids)?;
+            let mut rows = stmt.query(params![agent, ids_json])?;
+            while let Some(row) = rows.next()? {
+                let provider: String = row.get(0)?;
+                let id: String = row.get(1)?;
+                let rowid: i64 = row.get(2)?;
+                let time = SortTime::resolve(
+                    &provider,
+                    &id,
+                    row.get(3)?,
+                    row.get(4)?,
+                    exact_times,
+                );
+                let title: String = row.get(5)?;
+                if let Some(evidence) = query.find(&[&title]) {
+                    title_hits.push(HeapMatch {
+                        mode: Mode::Terms,
+                        time,
+                        result: SearchResult {
+                            provider,
+                            id,
+                            snippet: evidence.snippet,
+                            rank: 1.0,
+                        },
+                    });
+                } else {
+                    body_candidates.push((provider, id, rowid, time, title));
+                }
+            }
+        }
+        drop(stmt);
+        title_hits.sort();
+        if title_hits.len() >= cfg.limit {
+            title_hits.truncate(cfg.limit);
+            return Ok(title_hits.into_iter().map(|m| m.result).collect());
+        }
+        let need_body = cfg.limit - title_hits.len();
+        body_candidates.sort_by(|a, b| {
+            cmp_time_desc(a.3, b.3)
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        let mut content_stmt = self.connection.prepare(
+            "SELECT content FROM session_content WHERE fts_rowid = ?",
+        )?;
+        let mut body_heap: BinaryHeap<HeapMatch> =
+            BinaryHeap::with_capacity(need_body + 1);
+        for (provider, id, rowid, time, title) in body_candidates {
+            if body_heap.len() == need_body
+                && let Some(worst) = body_heap.peek()
+                && strictly_worse_time_and_key(
+                    time,
+                    &provider,
+                    &id,
+                    worst.time,
+                    &worst.result.provider,
+                    &worst.result.id,
+                )
+            {
+                break;
+            }
+            let Some(content) = content_stmt
+                .query_row([rowid], |r| r.get::<_, String>(0))
+                .optional()?
+            else {
+                continue;
+            };
+            if let Some(evidence) = query.find(&[&title, &content]) {
+                let entry = HeapMatch {
+                    mode: Mode::Terms,
+                    time,
+                    result: SearchResult {
+                        provider,
+                        id,
+                        snippet: evidence.snippet,
+                        rank: 0.0,
+                    },
+                };
+                push_top_k(&mut body_heap, need_body, entry);
+            }
+        }
+        let mut body_out = body_heap.into_vec();
+        body_out.sort();
+        title_hits.extend(body_out);
+        Ok(title_hits.into_iter().map(|m| m.result).collect())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct EarlyStopConfig {
+    limit: usize,
+    mode: Mode,
+}
+
+#[derive(Clone, Copy)]
+enum SortTime {
+    Exact(i64, i64),
+    Approx(f64, f64),
+}
+
+impl SortTime {
+    fn resolve(
+        provider: &str,
+        id: &str,
+        updated_at: f64,
+        created_at: f64,
+        exact_times: Option<&ExactTimes<'_>>,
+    ) -> Self {
+        if let Some(map) = exact_times
+            && let Some(&(updated_us, created_us)) = map.get(&(provider, id))
+        {
+            return Self::Exact(updated_us, created_us);
+        }
+        Self::Approx(updated_at, created_at)
+    }
+}
+
+fn cmp_time_desc(a: SortTime, b: SortTime) -> Ordering {
+    match (a, b) {
+        (SortTime::Exact(ua, ca), SortTime::Exact(ub, cb)) => {
+            ub.cmp(&ua).then_with(|| cb.cmp(&ca))
+        }
+        (SortTime::Approx(ua, ca), SortTime::Approx(ub, cb)) => {
+            ub.total_cmp(&ua).then_with(|| cb.total_cmp(&ca))
+        }
+        _ => Ordering::Equal,
+    }
+}
+
+fn strictly_worse_time_and_key(
+    cand_time: SortTime,
+    cand_provider: &str,
+    cand_id: &str,
+    worst_time: SortTime,
+    worst_provider: &str,
+    worst_id: &str,
+) -> bool {
+    match (cand_time, worst_time) {
+        (SortTime::Exact(_, _), SortTime::Exact(_, _)) => {
+            cmp_time_desc(cand_time, worst_time)
+                .then_with(|| cand_provider.cmp(worst_provider))
+                .then_with(|| cand_id.cmp(worst_id))
+                == Ordering::Greater
+        }
+        // as_microsecond() as f64 / 1e6 is monotone, so strict < guarantees
+        // the exact Timestamp is strictly older even with 1-ULP collapse.
+        (SortTime::Approx(cu, _), SortTime::Approx(wu, _)) => {
+            cu.total_cmp(&wu) == Ordering::Less
+        }
+        _ => false,
+    }
+}
+
+struct HeapMatch {
+    mode: Mode,
+    time: SortTime,
+    result: SearchResult,
+}
+
+impl HeapMatch {
+    fn cmp_key(&self, other: &Self) -> Ordering {
+        let rank_ord = if self.mode == Mode::Terms {
+            other.result.rank.total_cmp(&self.result.rank)
+        } else {
+            Ordering::Equal
+        };
+        rank_ord
+            .then_with(|| cmp_time_desc(self.time, other.time))
+            .then_with(|| self.result.provider.cmp(&other.result.provider))
+            .then_with(|| self.result.id.cmp(&other.result.id))
+    }
+}
+
+impl PartialEq for HeapMatch {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp_key(other) == Ordering::Equal
+    }
+}
+
+impl Eq for HeapMatch {}
+
+impl PartialOrd for HeapMatch {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for HeapMatch {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.cmp_key(other)
+    }
+}
+
+fn push_top_k(heap: &mut BinaryHeap<HeapMatch>, k: usize, entry: HeapMatch) {
+    if heap.len() < k {
+        heap.push(entry);
+    } else if let Some(worst) = heap.peek()
+        && entry < *worst
+    {
+        heap.pop();
+        heap.push(entry);
+    }
+}
+
+fn rowid_matches_facets(
+    facet_stmt: &mut rusqlite::Statement<'_>,
+    rowid: i64,
+    facet_query: &Query,
+) -> crate::Result<bool> {
+    let mut rows = facet_stmt.query([rowid])?;
+    let Some(row) = rows.next()? else {
+        return Ok(false);
+    };
+    let has_error: i64 = row.get(0)?;
+    let has_subagent: i64 = row.get(1)?;
+    Ok((!facet_query.requires_error() || has_error != 0)
+        && (!facet_query.requires_subagent() || has_subagent != 0)
+        && row_matches_json_facets(
+            facet_query,
+            row.get_ref(2)?.as_str()?,
+            row.get_ref(3)?.as_str()?,
+        )?)
+}
+
+fn single_fts_title_rowids(
+    connection: &Connection,
+    table: &str,
+    expression: &str,
+) -> crate::Result<HashSet<i64>> {
+    let title_expr = format!("title : ({expression})");
+    let sql = format!("SELECT rowid FROM {table} WHERE {table} MATCH ?");
+    let mut stmt = connection.prepare(&sql)?;
+    let mut rows = stmt.query([&title_expr])?;
+    let mut out = HashSet::new();
+    while let Some(r) = rows.next()? {
+        out.insert(r.get(0)?);
+    }
+    Ok(out)
+}
+
+fn title_matching_rowids(
+    connection: &Connection,
+    plan: &SearchPlan,
+) -> crate::Result<HashSet<i64>> {
+    match plan {
+        SearchPlan::Fallback => Ok(HashSet::new()),
+        SearchPlan::Cjk(expr) => {
+            single_fts_title_rowids(connection, "sessions_fts", expr)
+        }
+        SearchPlan::Trigram(expr) => {
+            single_fts_title_rowids(connection, "sessions_fts_trigram", expr)
+        }
+        SearchPlan::Both { cjk, trigram } => {
+            let cjk_ids =
+                single_fts_title_rowids(connection, "sessions_fts", cjk)?;
+            if cjk_ids.is_empty() {
+                return Ok(cjk_ids);
+            }
+            let tri_ids = single_fts_title_rowids(
+                connection,
+                "sessions_fts_trigram",
+                trigram,
+            )?;
+            Ok(cjk_ids
+                .into_iter()
+                .filter(|id| tri_ids.contains(id))
+                .collect())
+        }
+    }
+}
+
+struct BoundedCandidate {
+    cand: CandidateRow,
+    time: SortTime,
+    max_rank: f64,
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Early-stop search shares snapshot, FTS plan, scoring counts, and scope timestamps"
+)]
+fn search_fts_early_stop(
+    snapshot: &Connection,
+    query: &TextQuery,
+    plan: &SearchPlan,
+    facets: Option<&Query>,
+    candidates: Vec<CandidateRow>,
+    total_docs: usize,
+    matched_docs: usize,
+    cfg: EarlyStopConfig,
+    exact_times: Option<&ExactTimes<'_>>,
+) -> crate::Result<Vec<SearchResult>> {
+    // FTS5 detail=column gives an exact superset of candidates that can earn
+    // the 2x title weight, letting us bound every candidate's max rank tightly.
+    let title_rowids = if cfg.mode == Mode::Terms {
+        title_matching_rowids(snapshot, plan)?
+    } else {
+        HashSet::new()
+    };
+
+    let mut ordered: Vec<BoundedCandidate> = candidates
+        .into_iter()
+        .map(|cand| {
+            let time = SortTime::resolve(
+                &cand.provider,
+                &cand.id,
+                cand.updated_at,
+                cand.created_at,
+                exact_times,
+            );
+            let max_rank = if cfg.mode == Mode::Terms {
+                let can_match_title = title_rowids.contains(&cand.rowid);
+                -candidate_score(
+                    total_docs,
+                    matched_docs,
+                    cand.content_bytes,
+                    can_match_title,
+                )
+            } else {
+                0.0
+            };
+            BoundedCandidate {
+                cand,
+                time,
+                max_rank,
+            }
+        })
+        .collect();
+
+    ordered.sort_by(|a, b| {
+        let rank_ord = if cfg.mode == Mode::Terms {
+            b.max_rank.total_cmp(&a.max_rank)
+        } else {
+            Ordering::Equal
+        };
+        rank_ord
+            .then_with(|| cmp_time_desc(a.time, b.time))
+            .then_with(|| a.cand.provider.cmp(&b.cand.provider))
+            .then_with(|| a.cand.id.cmp(&b.cand.id))
+    });
+
+    let mut facet_stmt = facets
+        .map(|_| {
+            snapshot.prepare(
+                "SELECT has_error, has_subagent, files_json, models_json \
+                 FROM session_facets WHERE fts_rowid = ?",
+            )
+        })
+        .transpose()?;
+    let mut text = snapshot.prepare(
+        "SELECT title, content FROM session_content WHERE fts_rowid = ?",
+    )?;
+    let mut heap: BinaryHeap<HeapMatch> =
+        BinaryHeap::with_capacity(cfg.limit + 1);
+
+    for item in ordered {
+        if heap.len() == cfg.limit
+            && let Some(worst) = heap.peek()
+        {
+            let can_stop = if cfg.mode == Mode::Terms {
+                match item.max_rank.total_cmp(&worst.result.rank) {
+                    Ordering::Less => true,
+                    Ordering::Equal => strictly_worse_time_and_key(
+                        item.time,
+                        &item.cand.provider,
+                        &item.cand.id,
+                        worst.time,
+                        &worst.result.provider,
+                        &worst.result.id,
+                    ),
+                    Ordering::Greater => false,
+                }
+            } else {
+                strictly_worse_time_and_key(
+                    item.time,
+                    &item.cand.provider,
+                    &item.cand.id,
+                    worst.time,
+                    &worst.result.provider,
+                    &worst.result.id,
+                )
+            };
+            if can_stop {
+                break;
+            }
+        }
+        if let (Some(facet_query), Some(stmt)) = (facets, facet_stmt.as_mut())
+            && !rowid_matches_facets(stmt, item.cand.rowid, facet_query)?
+        {
+            continue;
+        }
+        let Some((title, content)) = text
+            .query_row([item.cand.rowid], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .optional()?
+        else {
+            continue;
+        };
+        let Some(evidence) = query.find(&[&title, &content]) else {
+            continue;
+        };
+        let score = candidate_score(
+            total_docs,
+            matched_docs,
+            item.cand.content_bytes,
+            evidence.title_matches,
+        );
+        let entry = HeapMatch {
+            mode: cfg.mode,
+            time: item.time,
+            result: SearchResult {
+                provider: item.cand.provider,
+                id: item.cand.id,
+                snippet: evidence.snippet,
+                rank: -score,
+            },
+        };
+        push_top_k(&mut heap, cfg.limit, entry);
+    }
+    let mut out = heap.into_vec();
+    out.sort();
+    Ok(out.into_iter().map(|m| m.result).collect())
 }
 
 fn group_keys_by_agent(
