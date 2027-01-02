@@ -602,3 +602,130 @@ fn secondary_root_sets_source_root_and_fallback_only_when_empty() {
     assert_eq!(provider.select_source().unwrap(), Some(fallback.as_path()));
     assert_eq!(provider.source_root(), fallback.as_path());
 }
+
+#[test]
+fn subagents_dir_children_map_is_scanned_once_per_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("claude-cfg");
+    let project = cfg.join("projects/-work");
+    let parent_path = project.join("parent-1.jsonl");
+    write_jsonl(
+        &parent_path,
+        &[
+            user_record("u1", "Launch agents"),
+            json!({
+                "type": "assistant",
+                "uuid": "a1",
+                "requestId": "req-1",
+                "timestamp": STAMP,
+                "cwd": "/work",
+                "message": {
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-6",
+                    "content": [
+                        {"type": "tool_use", "id": "tool-0", "name": "Task", "input": {}},
+                        {"type": "tool_use", "id": "tool-1", "name": "Task", "input": {}}
+                    ]
+                }
+            }),
+        ],
+    );
+    let sub_dir = project.join("parent-1/subagents");
+    for i in 0..4usize {
+        let sub_path = sub_dir.join(format!("agent-sub-{i}.jsonl"));
+        write_jsonl(&sub_path, &[user_record("su", &format!("Subtask {i}"))]);
+        std::fs::write(
+            sub_dir.join(format!("agent-sub-{i}.meta.json")),
+            json!({
+                "agentId": format!("sub-{i}"),
+                "toolUseId": format!("tool-{i}"),
+                "name": format!("Worker {i}")
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    let mut env = base_env(dir.path());
+    env.config_dir = Some(cfg.into_os_string());
+    let mut provider = Claude::open_claude(move || env.clone());
+    let sessions = discover_map(&mut provider);
+    assert_eq!(sessions.len(), 5);
+
+    let parent_data = provider
+        .read(&sessions["parent-1"], false, &mut |_| Ok(()))
+        .unwrap();
+    let sub_ids: Vec<_> = parent_data.messages[1]
+        .parts
+        .iter()
+        .filter_map(|p| match p {
+            crate::session::Part::Tool(t) => t.subagent_id.clone(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sub_ids, vec!["sub-0", "sub-1"]);
+
+    for i in 0..4usize {
+        let _ = provider
+            .read(&sessions[&format!("sub-{i}")], false, &mut |_| Ok(()))
+            .unwrap();
+    }
+    assert_eq!(
+        provider
+            .children_scans
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+}
+
+#[test]
+fn scan_counts_user_visibility_after_prompt_window_without_changing_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("claude-cfg");
+    let path = cfg.join("projects/-work/s-many.jsonl");
+    let mut records = Vec::new();
+    records.push(user_record("u0", "First prompt title"));
+    for i in 1..25usize {
+        records
+            .push(user_record(&format!("u{i}"), &format!("Prompt line {i}")));
+    }
+    records.push(user_record(
+        "u-tag-only",
+        "<system-reminder>invisible</system-reminder>",
+    ));
+    records.push(json!({
+        "type": "user",
+        "uuid": "u-arr-tag-only",
+        "timestamp": STAMP,
+        "cwd": "/work",
+        "message": {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "<system-reminder>"},
+                {"type": "text", "text": "hidden</system-reminder>"}
+            ]
+        }
+    }));
+    records.push(json!({
+        "type": "user",
+        "uuid": "u-arr-vis",
+        "timestamp": STAMP,
+        "cwd": "/work",
+        "message": {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "<system-reminder>skip</system-reminder>"},
+                {"type": "text", "text": "visible tail"}
+            ]
+        }
+    }));
+    write_jsonl(&path, &records);
+
+    let mut env = base_env(dir.path());
+    env.config_dir = Some(cfg.into_os_string());
+    let mut provider = Claude::open_claude(move || env.clone());
+    let sessions = discover_map(&mut provider);
+    let session = &sessions["s-many"];
+    assert_eq!(session.title, "First prompt title");
+    assert_eq!(session.message_count, Some(26));
+}

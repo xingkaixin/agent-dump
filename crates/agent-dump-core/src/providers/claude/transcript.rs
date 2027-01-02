@@ -8,6 +8,7 @@ use crate::session::{
 };
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 #[derive(Default)]
 pub struct Decoder {
@@ -16,7 +17,7 @@ pub struct Decoder {
     pending: HashMap<String, (usize, usize)>,
     assistant_calls: HashMap<String, Vec<String>>,
     requests: HashMap<String, usize>,
-    children: HashMap<String, String>,
+    children: Arc<HashMap<String, String>>,
     current: Option<usize>,
     assistant_fold: AssistantFold,
     latest_text: Option<usize>,
@@ -118,7 +119,10 @@ fn has_visible_assistant_content(content: &Value) -> bool {
 }
 
 impl Decoder {
-    pub fn new(agent: &'static str, children: HashMap<String, String>) -> Self {
+    pub fn new(
+        agent: &'static str,
+        children: Arc<HashMap<String, String>>,
+    ) -> Self {
         Self {
             agent,
             children,
@@ -476,7 +480,7 @@ fn add_usage_object(
 pub fn read(
     session: &Session,
     agent: &'static str,
-    children: HashMap<String, String>,
+    children: Arc<HashMap<String, String>>,
     diagnostics: &mut DiagnosticSink<'_>,
 ) -> crate::Result<SessionData> {
     let mut decoder = Decoder::new(agent, children);

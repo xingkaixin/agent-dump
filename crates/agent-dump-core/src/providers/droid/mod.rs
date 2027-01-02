@@ -380,7 +380,7 @@ fn transcript(
 ) -> crate::Result<Transcript> {
     let mut start = None;
     let mut figures = TurnFigures::default();
-    let mut decoder = Decoder::new("droid", HashMap::new());
+    let mut decoder = Decoder::new("droid", std::sync::Arc::default());
     crate::providers::jsonl::scan_numbered(
         path,
         diagnostics,
