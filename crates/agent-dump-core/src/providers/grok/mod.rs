@@ -45,7 +45,7 @@ fn valid_summary_id(summary_path: &Path) -> Option<String> {
         return None;
     }
     let bytes = crate::storage::source_io::read(summary_path).ok()?;
-    let summary = crate::compat::json::from_slice(&bytes).ok()?;
+    let summary = crate::compat::json::from_slice_opt(&bytes)?;
     let info = &summary["info"];
     let id = string(&info["id"])?;
     string(&info["cwd"])?;
@@ -166,7 +166,7 @@ fn scan_updates_for_parent(
         return None;
     }
     for raw in &spawn_lines {
-        if let Ok(value) = crate::compat::json::from_slice(raw)
+        if let Some(value) = crate::compat::json::from_slice_opt(raw)
             && value.is_object()
             && let Some(parent) = match_spawn(&value)
         {
@@ -310,7 +310,7 @@ impl Grok {
     }
 
     fn session(path: &Path) -> crate::Result<Option<Session>> {
-        let Ok(summary) = crate::compat::json::from_slice(
+        let Some(summary) = crate::compat::json::from_slice_opt(
             &crate::storage::source_io::read(path)?,
         ) else {
             return Ok(None);

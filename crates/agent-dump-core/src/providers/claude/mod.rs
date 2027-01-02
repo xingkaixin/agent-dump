@@ -607,9 +607,8 @@ fn line(
     {
         return Some(record);
     }
-    let record = crate::compat::json::from_slice(bytes)
-        .ok()
-        .filter(Value::is_object)?;
+    let record =
+        crate::compat::json::from_slice_opt(bytes).filter(Value::is_object)?;
     let opt_str = |value: &Value| value.as_str().map(|s| Cow::Owned(s.into()));
     let message = &record["message"];
     let content = match &message["content"] {
@@ -1179,7 +1178,7 @@ fn read_desktop_sidecar_title(path: &Path) -> Option<String> {
     let (sidecar_path, local_id) = desktop_sidecar_path(path)?;
     let stem = path.file_stem()?.to_str()?;
     let bytes = std::fs::read(&sidecar_path).ok()?;
-    let value: Value = crate::compat::json::from_slice(&bytes).ok()?;
+    let value: Value = crate::compat::json::from_slice_opt(&bytes)?;
     if value["sessionId"].as_str() != Some(local_id.as_str())
         || value["cliSessionId"].as_str() != Some(stem)
     {

@@ -107,7 +107,7 @@ struct Scan {
 fn json_file(path: &Path) -> Value {
     crate::storage::source_io::read(path)
         .ok()
-        .and_then(|bytes| crate::compat::json::from_slice(&bytes).ok())
+        .and_then(|bytes| crate::compat::json::from_slice_opt(&bytes))
         .unwrap_or_default()
 }
 
@@ -210,8 +210,7 @@ fn tool_input(value: &Value) -> Value {
         .filter(|v| !v.is_null())
         .or_else(|| value.get("arguments").filter(|v| !v.is_null()));
     match raw {
-        Some(Value::String(text)) => crate::compat::json::from_str(text)
-            .ok()
+        Some(Value::String(text)) => crate::compat::json::from_str_opt(text)
             .filter(|parsed| {
                 matches!(parsed, Value::Object(_) | Value::Array(_))
             })

@@ -2,7 +2,9 @@ pub(super) mod transcript;
 pub(super) mod wire;
 
 use crate::compat::value::{field, string, text};
-use crate::providers::contract::{Provider, RawExport, Window};
+use crate::providers::contract::{
+    DiagnosticSink, Provider, RawExport, RecoverableDiagnostic, Window,
+};
 use crate::providers::files::{
     self as file_sessions, SourceFiles, SourceRoots,
 };
@@ -33,7 +35,7 @@ impl Settings {
         let mut settings = Self::default();
         if let Some(raw) = std::fs::read(data.join("kimi.json"))
             .ok()
-            .and_then(|bytes| crate::compat::json::from_slice(&bytes).ok())
+            .and_then(|bytes| crate::compat::json::from_slice_opt(&bytes))
             && let Some(directories) = raw["work_dirs"].as_array()
         {
             for entry in directories {
@@ -139,7 +141,7 @@ fn first_user_title_in(path: &Path, is_wire: bool) -> Option<String> {
         if reader.read_until(b'\n', &mut line).ok()? == 0 {
             break;
         }
-        let Ok(record) = crate::compat::json::from_slice(&line) else {
+        let Some(record) = crate::compat::json::from_slice_opt(&line) else {
             continue;
         };
         let content = if is_wire {
@@ -195,7 +197,7 @@ fn scan_context_meta(
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let Ok(record) = crate::compat::json::from_slice(&line) else {
+        let Some(record) = crate::compat::json::from_slice_opt(&line) else {
             continue;
         };
         if !record.is_object() {
@@ -295,6 +297,79 @@ fn subagent_wires(session: &Path) -> Vec<PathBuf> {
         .collect();
     wires.sort();
     wires
+}
+
+fn scan_wire_usage(
+    path: &Path,
+    stats: &mut Stats,
+    diagnostics: &mut DiagnosticSink<'_>,
+) -> crate::Result<()> {
+    let mut reader = std::io::BufReader::with_capacity(
+        64 * 1024,
+        crate::storage::source_io::open(path)?,
+    );
+    let mut line = Vec::new();
+    let mut number = 0usize;
+    let mut skipped = Vec::new();
+    let mut count = 0usize;
+    loop {
+        line.clear();
+        if crate::storage::source_io::at(
+            path,
+            reader.read_until(b'\n', &mut line),
+        )? == 0
+        {
+            break;
+        }
+        number += 1;
+        let start = line
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .unwrap_or(line.len());
+        if start == line.len() {
+            continue;
+        }
+        let end = line
+            .iter()
+            .rposition(|b| !b.is_ascii_whitespace())
+            .map_or(start, |idx| idx + 1);
+        let trimmed = &line[start..end];
+        let terminated = matches!(line.last(), Some(b'\n' | b'\r'));
+        if trimmed.first() != Some(&b'{') || trimmed.last() != Some(&b'}') {
+            if terminated {
+                count += 1;
+                if skipped.len() < 5 {
+                    skipped.push(number);
+                }
+            }
+            continue;
+        }
+        if !crate::compat::json::contains_bytes(trimmed, b"StatusUpdate")
+            || !crate::compat::json::contains_bytes(trimmed, b"token_usage")
+        {
+            continue;
+        }
+        if let Some(record) = crate::compat::json::from_slice_opt(trimmed)
+            .filter(Value::is_object)
+        {
+            if let Some(usage) = crate::providers::kimi::wire::usage(&record) {
+                stats.add_tokens(&usage.input.into(), &usage.output.into())?;
+            }
+        } else if terminated {
+            count += 1;
+            if skipped.len() < 5 {
+                skipped.push(number);
+            }
+        }
+    }
+    if count > 0 {
+        diagnostics(RecoverableDiagnostic::JsonlRecordsSkipped {
+            path: path.to_owned(),
+            count,
+            lines: skipped,
+        })?;
+    }
+    Ok(())
 }
 
 impl Kimi {
@@ -507,8 +582,22 @@ impl Provider for Kimi {
     ) -> crate::Result<SessionData> {
         let context = session.source_path.join("context.jsonl");
         let wire = session.source_path.join("wire.jsonl");
+        let mut stats = Stats {
+            total_tokens: Some(0.into()),
+            ..Stats::default()
+        };
         let mut messages = if context.exists() {
-            crate::providers::kimi::transcript::read(&context, diagnostics)?
+            let ctx = crate::providers::kimi::transcript::read(
+                &context,
+                diagnostics,
+            )?;
+            if let Some(total) = ctx.total_tokens {
+                stats.total_tokens = Some(total);
+            }
+            if wire.exists() {
+                scan_wire_usage(&wire, &mut stats, diagnostics)?;
+            }
+            ctx.messages
         } else {
             if !wire.exists() {
                 return Err(crate::providers::error::ProviderError::missing(
@@ -531,44 +620,26 @@ impl Provider for Kimi {
                             "如果只有 `context.jsonl`，请改走 context 导出路径。",
                         ],
                     ],
-                ).into());
+                )
+                .into());
             }
-            crate::providers::kimi::wire::read(
+            let wire_data = crate::providers::kimi::wire::read(
                 &wire,
                 (!session.model.is_empty()).then_some(session.model.as_str()),
                 diagnostics,
-            )?
+            )?;
+            stats.total_input_tokens = wire_data.total_input_tokens;
+            stats.total_output_tokens = wire_data.total_output_tokens;
+            if let Some(total) = wire_data.total_tokens {
+                stats.total_tokens = Some(total);
+            }
+            wire_data.messages
         };
         crate::providers::text::clean_messages(&mut messages);
-        let mut stats = Stats {
-            message_count: messages.len(),
-            total_tokens: Some(0.into()),
-            ..Stats::default()
-        };
-        let wires = wire
-            .exists()
-            .then(|| wire.clone())
-            .into_iter()
-            .chain(subagent_wires(&session.source_path));
-        for path in wires {
-            crate::providers::jsonl::scan(&path, diagnostics, |record, _| {
-                match crate::providers::kimi::wire::usage(&record) {
-                    Some(usage) => stats
-                        .add_tokens(&usage.input.into(), &usage.output.into()),
-                    None => Ok(()),
-                }
-            })?;
+        stats.message_count = messages.len();
+        for path in subagent_wires(&session.source_path) {
+            scan_wire_usage(&path, &mut stats, diagnostics)?;
         }
-        let raw = if context.exists() { &context } else { &wire };
-        crate::providers::jsonl::scan(raw, diagnostics, |record, _| {
-            if record["role"] == "_usage" && record["token_count"].is_number() {
-                stats.total_tokens =
-                    Some(crate::compat::value::integer_number(
-                        &record["token_count"],
-                    ));
-            }
-            Ok(())
-        })?;
         Ok(session.payload(messages, stats))
     }
 
@@ -725,7 +796,7 @@ mod tests {
             .unwrap();
         let (count, found_title) =
             scan_context_meta(&active_ctx, true).unwrap();
-        assert_eq!(count, full.len());
+        assert_eq!(count, full.messages.len());
         assert_eq!(found_title.as_deref(), Some("Hello active"));
 
         let mut provider = Kimi {
@@ -743,5 +814,138 @@ mod tests {
         let ids: Vec<&str> =
             recent.sessions.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, vec!["active"]);
+    }
+
+    #[test]
+    fn wire_tool_call_parts_stream_without_quadratic_reparsing() {
+        let dir = tempfile::tempdir().unwrap();
+        let wire_path = dir.path().join("wire.jsonl");
+        let mut lines = Vec::new();
+        lines.push(
+            json!({
+                "timestamp": 1_768_478_400.0,
+                "message": {
+                    "type": "TurnBegin",
+                    "payload": {"user_input": [{"text": "Write file"}]}
+                }
+            })
+            .to_string(),
+        );
+        lines.push(
+            json!({
+                "timestamp": 1_768_478_401.0,
+                "message": {
+                    "type": "ToolCall",
+                    "payload": {
+                        "id": "call-big",
+                        "function": {"name": "WriteFile", "arguments": r#"{"path":"a.txt","content":""#}
+                    }
+                }
+            })
+            .to_string(),
+        );
+        for i in 0..2_000usize {
+            let chunk = if i % 50 == 0 {
+                r#"line \"}\" with braces\n"#
+            } else {
+                "abcdefghij"
+            };
+            lines.push(
+                json!({
+                    "timestamp": 1_768_478_401.0,
+                    "message": {
+                        "type": "ToolCallPart",
+                        "payload": {"arguments_part": chunk}
+                    }
+                })
+                .to_string(),
+            );
+        }
+        lines.push(
+            json!({
+                "timestamp": 1_768_478_401.0,
+                "message": {
+                    "type": "ToolCallPart",
+                    "payload": {"arguments_part": r#""}"#}
+                }
+            })
+            .to_string(),
+        );
+        // Trailing invalid fragment after completed JSON keeps parsed object.
+        lines.push(
+            json!({
+                "timestamp": 1_768_478_401.0,
+                "message": {
+                    "type": "ToolCallPart",
+                    "payload": {"arguments_part": " trailing"}
+                }
+            })
+            .to_string(),
+        );
+        // Primitive JSON split across ToolCallPart chunks flushes on segment end.
+        lines.push(
+            json!({
+                "timestamp": 1_768_478_402.0,
+                "message": {
+                    "type": "ToolCall",
+                    "payload": {
+                        "id": "call-prim",
+                        "function": {"name": "Shell", "arguments": ""}
+                    }
+                }
+            })
+            .to_string(),
+        );
+        for chunk in ["tr", "ue"] {
+            lines.push(
+                json!({
+                    "timestamp": 1_768_478_402.0,
+                    "message": {
+                        "type": "ToolCallPart",
+                        "payload": {"arguments_part": chunk}
+                    }
+                })
+                .to_string(),
+            );
+        }
+        lines.push(
+            json!({
+                "timestamp": 1_768_478_403.0,
+                "message": {
+                    "type": "StatusUpdate",
+                    "payload": {
+                        "token_usage": {
+                            "input_other": 10,
+                            "output": 5,
+                            "input_cache_read": 3,
+                            "input_cache_creation": 2
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        );
+        std::fs::write(&wire_path, format!("{}\n", lines.join("\n"))).unwrap();
+
+        let data =
+            wire::read(&wire_path, Some("kimi-k2"), &mut |_| Ok(())).unwrap();
+        assert_eq!(data.total_input_tokens, 15.into());
+        assert_eq!(data.total_output_tokens, 5.into());
+        assert_eq!(data.messages.len(), 2);
+        let crate::session::Part::Tool(big) = &data.messages[1].parts[0] else {
+            panic!("expected tool part");
+        };
+        assert_eq!(big.state["arguments"]["path"], "a.txt");
+        assert!(
+            big.state["arguments"]["content"]
+                .as_str()
+                .unwrap()
+                .contains(r#"line "}" with braces"#)
+        );
+        let crate::session::Part::Tool(prim) = &data.messages[1].parts[1]
+        else {
+            panic!("expected second tool part");
+        };
+        assert_eq!(prim.state["arguments"], json!(true));
     }
 }

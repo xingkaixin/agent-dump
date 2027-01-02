@@ -2075,9 +2075,8 @@ pub fn scan(
         }
         let record = if let Some(fast) = parse_scan_record(&line) {
             fast
-        } else if let Some(value) = crate::compat::json::from_slice(&line)
-            .ok()
-            .filter(Value::is_object)
+        } else if let Some(value) =
+            crate::compat::json::from_slice_opt(&line).filter(Value::is_object)
         {
             scan_record_from_value(&value)
         } else {
