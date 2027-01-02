@@ -4,26 +4,30 @@ use crate::workflows::uri as uri_workflow;
 use agent_dump_core::output::diagnostics::{self, Diagnostic};
 use agent_dump_core::output::formats::OutputFormat;
 use agent_dump_core::output::{i18n, render};
-use agent_dump_core::providers::contract::{Provider, ProviderInfo, Window};
+use agent_dump_core::providers::contract::{
+    DiagnosticSink, Discovery, Lookup, Provider, ProviderInfo, RawExport,
+    RecoverableDiagnostic, SearchRoots, Window,
+};
 use agent_dump_core::providers::registry::{self, Registration};
 use agent_dump_core::query::filter::{self, Match, Selection};
 use agent_dump_core::query::index::{IndexGroup, SearchIndex};
 use agent_dump_core::query::read::{Options as ReadOptions, Order, Request};
 use agent_dump_core::query::scanner::{ScannedProvider, WindowScope};
 use agent_dump_core::query::{
-    self, Query, TimeField, context, text as query_text,
+    self, Query, TimeField, context, text as query_text, transcript,
 };
-use agent_dump_core::session::Session;
 use agent_dump_core::session::cache as session_cache;
 use agent_dump_core::session::timestamp::Timestamp;
+use agent_dump_core::session::usage::SessionUsage;
+use agent_dump_core::session::{Session, SessionData};
 use agent_dump_core::storage::source_io::path_text;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, BufRead, BufWriter, Write};
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -35,6 +39,8 @@ const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
 const JSONRPC_INVALID_PARAMS: i64 = -32602;
 
 const INDEX_SKIP_TTL: Duration = Duration::from_secs(3600);
+const MAX_DISCOVERIES_PER_PROVIDER: usize = 4;
+const MAX_INDEXED_SNAPSHOTS_PER_PROVIDER: usize = 16;
 
 #[derive(Debug)]
 struct RpcError {
@@ -89,27 +95,253 @@ enum RpcResponse {
     ToolCall { id: Value, result: ToolResult },
 }
 
-const fn window_key(window: Window) -> (u8, i64) {
-    match window {
-        Window::All => (0, 0),
-        Window::Created(days) => (1, days),
-        Window::Updated(days) => (2, days),
+struct SharedProvider(Arc<dyn Provider>);
+
+impl Provider for SharedProvider {
+    fn discover(
+        &mut self,
+        _: Window,
+        _: &mut DiagnosticSink<'_>,
+    ) -> crate::Result<Discovery> {
+        Err("shared provider is read-only".into())
+    }
+
+    fn find(
+        &mut self,
+        _: &str,
+        _: &mut DiagnosticSink<'_>,
+    ) -> crate::Result<Lookup> {
+        Err("shared provider is read-only".into())
+    }
+
+    fn read(
+        &self,
+        session: &Session,
+        zh: bool,
+        diagnostics: &mut DiagnosticSink<'_>,
+    ) -> crate::Result<SessionData> {
+        self.0.read(session, zh, diagnostics)
+    }
+
+    fn source_root(&self) -> &Path {
+        self.0.source_root()
+    }
+
+    fn select_source(&mut self) -> crate::Result<Option<&Path>> {
+        Err("shared provider is read-only".into())
+    }
+
+    fn search_roots(&self) -> crate::Result<SearchRoots> {
+        self.0.search_roots()
+    }
+
+    fn change_sources(&self, session: &Session) -> Vec<PathBuf> {
+        self.0.change_sources(session)
+    }
+
+    fn session_fingerprint(&self, session: &Session) -> Option<String> {
+        self.0.session_fingerprint(session)
+    }
+
+    fn read_usages_bulk(
+        &self,
+        sessions: &[&Session],
+        zh: bool,
+        diagnostics: &mut DiagnosticSink<'_>,
+    ) -> Option<Vec<crate::Result<SessionUsage>>> {
+        self.0.read_usages_bulk(sessions, zh, diagnostics)
+    }
+
+    fn json_payload(&self, data: &SessionData) -> Value {
+        self.0.json_payload(data)
+    }
+
+    fn write_json_payload(
+        &self,
+        data: &SessionData,
+        summary: Option<&str>,
+        writer: &mut dyn Write,
+    ) -> crate::Result<()> {
+        self.0.write_json_payload(data, summary, writer)
+    }
+
+    fn supports_format(&self, format: OutputFormat) -> bool {
+        self.0.supports_format(format)
+    }
+
+    fn raw_export(&self, session: &Session) -> crate::Result<RawExport> {
+        self.0.raw_export(session)
+    }
+}
+
+#[derive(Debug)]
+struct CacheMissError;
+
+impl std::fmt::Display for CacheMissError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cache miss")
+    }
+}
+
+impl std::error::Error for CacheMissError {}
+
+// Lets MCP probe `uri::SessionCache` without touching disk on a miss.
+struct ProbeMissProvider;
+
+impl Provider for ProbeMissProvider {
+    fn discover(
+        &mut self,
+        _: Window,
+        _: &mut DiagnosticSink<'_>,
+    ) -> crate::Result<Discovery> {
+        Err(Box::new(CacheMissError))
+    }
+
+    fn find(
+        &mut self,
+        _: &str,
+        _: &mut DiagnosticSink<'_>,
+    ) -> crate::Result<Lookup> {
+        Err(Box::new(CacheMissError))
+    }
+
+    fn read(
+        &self,
+        _: &Session,
+        _: bool,
+        _: &mut DiagnosticSink<'_>,
+    ) -> crate::Result<SessionData> {
+        Err(Box::new(CacheMissError))
+    }
+
+    fn source_root(&self) -> &Path {
+        Path::new(".")
+    }
+
+    fn select_source(&mut self) -> crate::Result<Option<&Path>> {
+        Ok(None)
+    }
+
+    fn search_roots(&self) -> crate::Result<SearchRoots> {
+        Ok(Vec::new())
+    }
+
+    fn change_sources(&self, _: &Session) -> Vec<PathBuf> {
+        Vec::new()
+    }
+}
+
+struct PreloadedProvider {
+    sources: Vec<PathBuf>,
+    data: Mutex<Option<SessionData>>,
+    diagnostics: Mutex<Vec<RecoverableDiagnostic>>,
+}
+
+impl Provider for PreloadedProvider {
+    fn discover(
+        &mut self,
+        _: Window,
+        _: &mut DiagnosticSink<'_>,
+    ) -> crate::Result<Discovery> {
+        Err("preloaded provider is read-only".into())
+    }
+
+    fn find(
+        &mut self,
+        _: &str,
+        _: &mut DiagnosticSink<'_>,
+    ) -> crate::Result<Lookup> {
+        Err("preloaded provider is read-only".into())
+    }
+
+    fn read(
+        &self,
+        _: &Session,
+        _: bool,
+        diagnostics: &mut DiagnosticSink<'_>,
+    ) -> crate::Result<SessionData> {
+        let captured = std::mem::take(&mut *self.diagnostics.lock().unwrap());
+        for diagnostic in captured {
+            diagnostics(diagnostic)?;
+        }
+        self.data
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or_else(|| "preloaded session already consumed".into())
+    }
+
+    fn source_root(&self) -> &Path {
+        Path::new(".")
+    }
+
+    fn select_source(&mut self) -> crate::Result<Option<&Path>> {
+        Ok(None)
+    }
+
+    fn search_roots(&self) -> crate::Result<SearchRoots> {
+        Ok(Vec::new())
+    }
+
+    fn change_sources(&self, _: &Session) -> Vec<PathBuf> {
+        self.sources.clone()
+    }
+}
+
+fn window_subsumes(
+    cached_window: Window,
+    cached_cutoff: Option<Timestamp>,
+    req_window: Window,
+    req_cutoff: Option<Timestamp>,
+) -> bool {
+    match (cached_window, req_window) {
+        (Window::All, _) => true,
+        (Window::Created(_), Window::Created(_))
+        | (Window::Updated(_), Window::Updated(_)) => {
+            match (cached_cutoff, req_cutoff) {
+                (Some(cached), Some(requested)) => cached <= requested,
+                _ => false,
+            }
+        }
+        _ => false,
     }
 }
 
 struct CachedProviderDiscovery {
-    snapshot: uri_workflow::ProviderTreeSnapshot,
+    window: Window,
+    cutoff: Option<Timestamp>,
+    provider: Arc<dyn Provider>,
+    snapshot: Arc<uri_workflow::ProviderTreeSnapshot>,
     available: bool,
     sessions: Arc<Vec<Session>>,
+    id_index: Option<HashMap<String, usize>>,
     has_failures: bool,
     warnings: Vec<u8>,
     zh: bool,
+    last_used: u64,
 }
 
-type IndexSnapshotKey = (&'static str, (u8, i64), Option<String>);
-type IndexSnapshotValue = (String, usize, Instant);
+struct IndexedSnapshot {
+    window: Window,
+    cutoff: Option<Timestamp>,
+    path_scope: Option<String>,
+    fingerprint: String,
+    session_count: usize,
+    indexed_at: Instant,
+}
+
+struct IndexSnapshotCheck<'a> {
+    name: &'static str,
+    window: Window,
+    req_cutoff: Option<Timestamp>,
+    path_scope: Option<&'a str>,
+    fingerprint: &'a str,
+    session_count: usize,
+    now: Instant,
+}
 
 struct CachedDiscoveryHit {
+    provider: Arc<dyn Provider>,
     available: bool,
     sessions: Arc<Vec<Session>>,
     has_failures: bool,
@@ -120,7 +352,7 @@ struct CachedDiscoveryHit {
 struct McpGroup {
     info: &'static ProviderInfo,
     open: fn() -> Box<dyn Provider>,
-    provider: Option<Box<dyn Provider>>,
+    provider: Option<Arc<dyn Provider>>,
     sessions: Arc<Vec<Session>>,
     // When Some, only these indices in `sessions` pass date/window retention.
     kept: Option<Vec<usize>>,
@@ -147,9 +379,17 @@ impl McpGroup {
         }
     }
 
+    fn provider_arc(&mut self) -> Arc<dyn Provider> {
+        Arc::clone(
+            self.provider
+                .get_or_insert_with(|| Arc::from((self.open)())),
+        )
+    }
+
     fn take_scanned(&mut self) -> ScannedProvider {
         let sessions = self.materialize_sessions().into_owned();
-        let provider = self.provider.take().unwrap_or_else(|| (self.open)());
+        let provider: Box<dyn Provider> =
+            Box::new(SharedProvider(self.provider_arc()));
         ScannedProvider {
             info: self.info,
             provider,
@@ -168,11 +408,17 @@ struct McpState {
     cache: uri_workflow::SessionCache,
     search_index: Option<SearchIndex>,
     search_index_stats: Vec<(PathBuf, session_cache::StatEntry)>,
-    indexed_snapshots: HashMap<IndexSnapshotKey, IndexSnapshotValue>,
-    discoveries: HashMap<(&'static str, (u8, i64)), CachedProviderDiscovery>,
+    indexed_snapshots: HashMap<&'static str, Vec<IndexedSnapshot>>,
+    discoveries: HashMap<&'static str, Vec<CachedProviderDiscovery>>,
+    discovery_clock: u64,
 }
 
 impl McpState {
+    const fn next_clock(&mut self) -> u64 {
+        self.discovery_clock = self.discovery_clock.wrapping_add(1);
+        self.discovery_clock
+    }
+
     fn snapshot_index_stats() -> Vec<(PathBuf, session_cache::StatEntry)> {
         let Some(path) = uri_workflow::cache_path("search-index.db") else {
             return Vec::new();
@@ -203,6 +449,256 @@ impl McpState {
         self.search_index_stats.clear();
         self.indexed_snapshots.clear();
     }
+
+    fn invalidate_provider(&mut self, name: &'static str) {
+        self.discoveries.remove(name);
+        self.indexed_snapshots.remove(name);
+    }
+
+    fn lookup_cached_discovery(
+        &mut self,
+        name: &'static str,
+        window: Window,
+        req_cutoff: Option<Timestamp>,
+        zh: bool,
+    ) -> Option<CachedDiscoveryHit> {
+        let candidate_idx = {
+            let entries = self.discoveries.get(name)?;
+            let exact = entries.iter().position(|entry| {
+                let lang_ok = entry.warnings.is_empty() || entry.zh == zh;
+                entry.window == window
+                    && lang_ok
+                    && window_subsumes(
+                        entry.window,
+                        entry.cutoff,
+                        window,
+                        req_cutoff,
+                    )
+            });
+            exact.or_else(|| {
+                entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, entry)| {
+                        !entry.has_failures
+                            && entry.warnings.is_empty()
+                            && (!entry.available
+                                || window_subsumes(
+                                    entry.window,
+                                    entry.cutoff,
+                                    window,
+                                    req_cutoff,
+                                ))
+                    })
+                    .max_by_key(|(_, entry)| entry.last_used)
+                    .map(|(idx, _)| idx)
+            })
+        };
+        let idx = candidate_idx?;
+        let unchanged = self.discoveries[name][idx].snapshot.is_unchanged();
+        if !unchanged {
+            self.invalidate_provider(name);
+            return None;
+        }
+        let tick = self.next_clock();
+        let entry = &mut self.discoveries.get_mut(name).unwrap()[idx];
+        entry.last_used = tick;
+        Some(CachedDiscoveryHit {
+            provider: Arc::clone(&entry.provider),
+            available: entry.available,
+            sessions: Arc::clone(&entry.sessions),
+            has_failures: entry.has_failures,
+            warnings: entry.warnings.clone(),
+            fingerprint: entry.snapshot.fingerprint.clone(),
+        })
+    }
+
+    fn store_discovery(
+        &mut self,
+        name: &'static str,
+        mut entry: CachedProviderDiscovery,
+    ) {
+        entry.last_used = self.next_clock();
+        let clean = !entry.has_failures && entry.warnings.is_empty();
+        let fp = entry.snapshot.fingerprint.clone();
+        let entries = self.discoveries.entry(name).or_default();
+        if let Some(shared) = entries
+            .iter()
+            .find(|existing| existing.snapshot.fingerprint == fp)
+            .map(|existing| Arc::clone(&existing.snapshot))
+        {
+            entry.snapshot = shared;
+        } else {
+            entries.clear();
+        }
+        entries.retain(|existing| {
+            if existing.window == entry.window {
+                return false;
+            }
+            if clean
+                && (!entry.available
+                    || window_subsumes(
+                        entry.window,
+                        entry.cutoff,
+                        existing.window,
+                        existing.cutoff,
+                    ))
+            {
+                return false;
+            }
+            true
+        });
+        entries.push(entry);
+        while entries.len() > MAX_DISCOVERIES_PER_PROVIDER {
+            if let Some((oldest, _)) = entries
+                .iter()
+                .enumerate()
+                .take(entries.len() - 1)
+                .min_by_key(|(_, e)| e.last_used)
+            {
+                entries.remove(oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn lookup_discovered_session(
+        &mut self,
+        info: &'static ProviderInfo,
+        id: &str,
+    ) -> Option<(Session, Arc<dyn Provider>)> {
+        let entries = self.discoveries.get_mut(info.name)?;
+        let mut order: Vec<usize> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                e.available && !e.has_failures && e.warnings.is_empty()
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        order.sort_by(|&a, &b| entries[b].last_used.cmp(&entries[a].last_used));
+        for idx in order {
+            let entry = &mut entries[idx];
+            let pos = {
+                let index = entry.id_index.get_or_insert_with(|| {
+                    entry
+                        .sessions
+                        .iter()
+                        .enumerate()
+                        .map(|(i, s)| (s.id.clone(), i))
+                        .collect()
+                });
+                index.get(id).copied()
+            };
+            let Some(pos) = pos else {
+                continue;
+            };
+            let session = &entry.sessions[pos];
+            let paths = validation_paths_for_session(
+                info.scheme,
+                entry.provider.as_ref(),
+                &entry.snapshot,
+                session,
+            );
+            if entry.snapshot.paths_unchanged(&paths) {
+                return Some((session.clone(), Arc::clone(&entry.provider)));
+            }
+            return None;
+        }
+        None
+    }
+
+    fn is_indexed_snapshot_valid(
+        &self,
+        query: &IndexSnapshotCheck<'_>,
+    ) -> bool {
+        let Some(entries) = self.indexed_snapshots.get(query.name) else {
+            return false;
+        };
+        entries.iter().any(|entry| {
+            entry.fingerprint == query.fingerprint
+                && query.now.duration_since(entry.indexed_at) < INDEX_SKIP_TTL
+                && (entry.path_scope.is_none()
+                    || entry.path_scope.as_deref() == query.path_scope)
+                && ((entry.window == query.window
+                    && entry.session_count == query.session_count)
+                    || window_subsumes(
+                        entry.window,
+                        entry.cutoff,
+                        query.window,
+                        query.req_cutoff,
+                    ))
+        })
+    }
+
+    fn record_indexed_snapshot(
+        &mut self,
+        name: &'static str,
+        snapshot: IndexedSnapshot,
+    ) {
+        let entries = self.indexed_snapshots.entry(name).or_default();
+        entries.retain(|existing| {
+            if existing.fingerprint != snapshot.fingerprint {
+                return false;
+            }
+            let same_or_narrower_scope = snapshot.path_scope.is_none()
+                || existing.path_scope == snapshot.path_scope;
+            if same_or_narrower_scope
+                && (existing.window == snapshot.window
+                    || window_subsumes(
+                        snapshot.window,
+                        snapshot.cutoff,
+                        existing.window,
+                        existing.cutoff,
+                    ))
+            {
+                return false;
+            }
+            true
+        });
+        entries.push(snapshot);
+        if entries.len() > MAX_INDEXED_SNAPSHOTS_PER_PROVIDER {
+            let excess = entries.len() - MAX_INDEXED_SNAPSHOTS_PER_PROVIDER;
+            entries.drain(..excess);
+        }
+    }
+}
+
+fn validation_paths_for_session(
+    scheme: &str,
+    provider: &dyn Provider,
+    snapshot: &uri_workflow::ProviderTreeSnapshot,
+    session: &Session,
+) -> Vec<PathBuf> {
+    let mut paths = provider.change_sources(session);
+    if session.source_path.is_dir() && !paths.contains(&session.source_path) {
+        paths.push(session.source_path.clone());
+    }
+    for watched in snapshot.watched_file_roots() {
+        if !paths.contains(watched) {
+            paths.push(watched.clone());
+        }
+    }
+    if matches!(scheme, "claude" | "qoder" | "qoder-cn") {
+        if let Some(parent) = session.source_path.parent() {
+            let direct_index = parent.join("sessions-index.json");
+            if !paths.contains(&direct_index) {
+                paths.push(direct_index);
+            }
+            if let Some(grand) = parent.parent().and_then(Path::parent) {
+                let parent_index = grand.join("sessions-index.json");
+                if !paths.contains(&parent_index) {
+                    paths.push(parent_index);
+                }
+            }
+        }
+        let meta = session.source_path.with_extension("meta.json");
+        if !paths.contains(&meta) {
+            paths.push(meta);
+        }
+    }
+    paths
 }
 
 pub fn run(
@@ -1031,39 +1527,52 @@ fn scan_fresh_provider(
     }
 }
 
+struct DiscoveryOutcome {
+    scan: McpScan,
+    window: Window,
+    cutoff: Option<Timestamp>,
+    fingerprints: HashMap<&'static str, String>,
+}
+
 fn discover_with_state(
     state: &mut McpState,
     query: &Query,
     scope: WindowScope,
     zh: bool,
     warnings: &mut impl Write,
-) -> crate::Result<(McpScan, Window, HashMap<&'static str, String>)> {
+) -> crate::Result<DiscoveryOutcome> {
     let time_field = query.time_field;
-    let (window, created_since, updated_since, date_range) = match scope {
-        WindowScope::Days(days) => match time_field {
-            TimeField::Created => (
-                Window::Created(days),
-                Some(Timestamp::days_ago(days)?),
-                None,
-                None,
-            ),
-            TimeField::Updated => (
-                Window::Updated(days),
-                None,
-                Some(Timestamp::days_ago(days)?),
-                None,
-            ),
-        },
-        WindowScope::Range(since, until) => {
-            let days = WindowScope::discovery_days(since);
-            let window = match time_field {
-                TimeField::Created => Window::Created(days),
-                TimeField::Updated => Window::Updated(days),
-            };
-            (window, None, None, Some(since..=until))
-        }
-    };
-    let wkey = window_key(window);
+    let (window, req_cutoff, created_since, updated_since, date_range) =
+        match scope {
+            WindowScope::Days(days) => {
+                let cutoff = Timestamp::days_ago(days)?;
+                match time_field {
+                    TimeField::Created => (
+                        Window::Created(days),
+                        Some(cutoff),
+                        Some(cutoff),
+                        None,
+                        None,
+                    ),
+                    TimeField::Updated => (
+                        Window::Updated(days),
+                        Some(cutoff),
+                        None,
+                        Some(cutoff),
+                        None,
+                    ),
+                }
+            }
+            WindowScope::Range(since, until) => {
+                let days = WindowScope::discovery_days(since);
+                let cutoff = Timestamp::days_ago(days).ok();
+                let window = match time_field {
+                    TimeField::Created => Window::Created(days),
+                    TimeField::Updated => Window::Updated(days),
+                };
+                (window, cutoff, None, None, Some(since..=until))
+            }
+        };
     let selected: Vec<&'static Registration> = registry::all()
         .iter()
         .filter(|registration| {
@@ -1078,23 +1587,15 @@ fn discover_with_state(
         Vec::with_capacity(selected.len());
     let mut misses: Vec<(usize, &'static Registration)> = Vec::new();
     for (idx, &registration) in selected.iter().enumerate() {
-        let key = (registration.info.name, wkey);
-        let hit = state.discoveries.get(&key).and_then(|entry| {
-            let lang_ok = entry.warnings.is_empty() || entry.zh == zh;
-            (lang_ok && entry.snapshot.is_unchanged()).then(|| {
-                CachedDiscoveryHit {
-                    available: entry.available,
-                    sessions: Arc::clone(&entry.sessions),
-                    has_failures: entry.has_failures,
-                    warnings: entry.warnings.clone(),
-                    fingerprint: entry.snapshot.fingerprint.clone(),
-                }
-            })
-        });
+        let hit = state.lookup_cached_discovery(
+            registration.info.name,
+            window,
+            req_cutoff,
+            zh,
+        );
         if hit.is_some() {
             cached_hits.push(hit);
         } else {
-            state.discoveries.remove(&key);
             cached_hits.push(None);
             misses.push((idx, registration));
         }
@@ -1130,6 +1631,7 @@ fn discover_with_state(
 
     for (idx, &registration) in selected.iter().enumerate() {
         if let Some(CachedDiscoveryHit {
+            provider,
             available,
             sessions,
             has_failures,
@@ -1155,7 +1657,7 @@ fn discover_with_state(
                 scan.groups.push(McpGroup {
                     info: &registration.info,
                     open: registration.open,
-                    provider: None,
+                    provider: Some(provider),
                     sessions,
                     kept,
                 });
@@ -1189,19 +1691,26 @@ fn discover_with_state(
                 if !provider_warnings.is_empty() {
                     warnings.write_all(&provider_warnings)?;
                 }
+                let provider: Arc<dyn Provider> = Arc::from(provider);
                 let sessions = Arc::new(discovery.sessions);
                 if let Some(snapshot) = snapshot {
+                    let snapshot = Arc::new(snapshot);
                     fingerprints
                         .insert(fresh.info.name, snapshot.fingerprint.clone());
-                    state.discoveries.insert(
-                        (fresh.info.name, wkey),
+                    state.store_discovery(
+                        fresh.info.name,
                         CachedProviderDiscovery {
+                            window,
+                            cutoff: req_cutoff,
+                            provider: Arc::clone(&provider),
                             snapshot,
                             available: discovery.available,
                             sessions: Arc::clone(&sessions),
+                            id_index: None,
                             has_failures,
                             warnings: provider_warnings,
                             zh,
+                            last_used: 0,
                         },
                     );
                 }
@@ -1223,6 +1732,7 @@ fn discover_with_state(
                 }
             }
             Err(error) => {
+                state.invalidate_provider(fresh.info.name);
                 scan.failed_providers.push(fresh.info.name.into());
                 let error_text = render::safe_line(
                     &agent_dump_core::providers::error::operation_message(
@@ -1247,7 +1757,12 @@ fn discover_with_state(
         }
     }
 
-    Ok((scan, window, fingerprints))
+    Ok(DiscoveryOutcome {
+        scan,
+        window,
+        cutoff: req_cutoff,
+        fingerprints,
+    })
 }
 
 fn filter_session_indices(
@@ -1301,6 +1816,7 @@ fn collect_scoped_groups<'a>(
 ) -> ScopedGroups<'a> {
     let mut positions = HashMap::new();
     let mut scoped_groups = Vec::with_capacity(groups.len());
+    let mut path_cache = HashMap::new();
     let filter_by_path = query.path.is_some();
     let scope_indexing = scope_indexing_by_path(query, text);
     for (g, group) in groups.iter().enumerate() {
@@ -1322,7 +1838,9 @@ fn collect_scoped_groups<'a>(
         if !scope_indexing {
             for s in 0..count {
                 let session = group.session(s);
-                if query.includes_path(&session.directory) {
+                if query
+                    .includes_path_cached(&session.directory, &mut path_cache)
+                {
                     positions.insert(
                         (group.info.name.to_owned(), session.id.clone()),
                         (g, s),
@@ -1337,7 +1855,7 @@ fn collect_scoped_groups<'a>(
         let mut matched = Vec::new();
         for s in 0..count {
             let session = group.session(s);
-            if query.includes_path(&session.directory) {
+            if query.includes_path_cached(&session.directory, &mut path_cache) {
                 positions.insert(
                     (group.info.name.to_owned(), session.id.clone()),
                     (g, s),
@@ -1362,7 +1880,7 @@ fn sort_and_limit_selection(
     text: &query_text::TextQuery,
     indexed: bool,
 ) {
-    selection.matches.sort_by(|a, b| {
+    let cmp = |a: &Match, b: &Match| {
         let sa = groups[a.group].session(a.session);
         let sb = groups[b.group].session(b.session);
         let time = || {
@@ -1373,6 +1891,8 @@ fn sort_and_limit_selection(
                     groups[a.group].info.name.cmp(groups[b.group].info.name)
                 })
                 .then_with(|| sa.id.cmp(&sb.id))
+                .then_with(|| a.group.cmp(&b.group))
+                .then_with(|| a.session.cmp(&b.session))
         };
         if query.mode == query_text::Mode::Terms {
             b.rank.total_cmp(&a.rank).then_with(time)
@@ -1390,7 +1910,20 @@ fn sort_and_limit_selection(
                 .cmp(&b.group)
                 .then_with(|| a.session.cmp(&b.session))
         }
-    });
+    };
+    if let Some(limit) = query.limit {
+        if limit == 0 {
+            selection.matches.clear();
+            return;
+        }
+        if limit < selection.matches.len() / 2 {
+            selection.matches.select_nth_unstable_by(limit, cmp);
+            selection.matches.truncate(limit);
+            selection.matches.sort_unstable_by(cmp);
+            return;
+        }
+    }
+    selection.matches.sort_by(cmp);
     if let Some(limit) = query.limit {
         selection.matches.truncate(limit);
     }
@@ -1398,11 +1931,12 @@ fn sort_and_limit_selection(
 
 fn select_plain_list(groups: &[McpGroup], query: &Query) -> Selection {
     let mut selection = Selection::default();
+    let mut path_cache = HashMap::new();
     for (g, group) in groups.iter().enumerate() {
         let count = group.session_count();
         for s in 0..count {
             let session = group.session(s);
-            if query.includes_path(&session.directory) {
+            if query.includes_path_cached(&session.directory, &mut path_cache) {
                 selection.matches.push(Match {
                     group: g,
                     session: s,
@@ -1417,10 +1951,415 @@ fn select_plain_list(groups: &[McpGroup], query: &Query) -> Selection {
     selection
 }
 
+fn compare_mcp_session_time(
+    groups: &[McpGroup],
+    ga: usize,
+    sa_idx: usize,
+    gb: usize,
+    sb_idx: usize,
+) -> std::cmp::Ordering {
+    let sa = groups[ga].session(sa_idx);
+    let sb = groups[gb].session(sb_idx);
+    sb.updated_at
+        .cmp(&sa.updated_at)
+        .then_with(|| sb.created_at.cmp(&sa.created_at))
+        .then_with(|| groups[ga].info.name.cmp(groups[gb].info.name))
+        .then_with(|| sa.id.cmp(&sb.id))
+}
+
+type CachedProbeHit = (Arc<SessionData>, String, Vec<u8>);
+
+fn probe_session_cache(
+    cache: &mut uri_workflow::SessionCache,
+    scheme: &str,
+    session: &Session,
+    zh: bool,
+) -> Option<CachedProbeHit> {
+    let mut captured = Vec::new();
+    cache
+        .get_or_load_for_locate_with(
+            scheme,
+            || Box::new(ProbeMissProvider),
+            session,
+            zh,
+            &mut captured,
+        )
+        .ok()
+        .map(|(data, revision)| (data, revision, captured))
+}
+
+struct ParallelLoad {
+    slot: usize,
+    result: crate::Result<SessionData>,
+    sources: Vec<PathBuf>,
+    before_stats: Vec<(PathBuf, session_cache::StatEntry)>,
+    diagnostics: Vec<RecoverableDiagnostic>,
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Cache insertion forwards preloaded session, stats, and diagnostics"
+)]
+fn insert_preloaded_into_cache(
+    cache: &mut uri_workflow::SessionCache,
+    scheme: &str,
+    provider: &Arc<dyn Provider>,
+    session: &Session,
+    data: SessionData,
+    sources: Vec<PathBuf>,
+    before_stats: &[(PathBuf, session_cache::StatEntry)],
+    diagnostics: Vec<RecoverableDiagnostic>,
+    zh: bool,
+    warnings: &mut impl Write,
+) -> crate::Result<(Arc<SessionData>, String)> {
+    let unchanged = before_stats
+        .iter()
+        .all(|(path, stat)| session_cache::stat_path(path) == *stat);
+    if !unchanged {
+        return cache.get_or_load_for_locate_with(
+            scheme,
+            || Box::new(SharedProvider(Arc::clone(provider))),
+            session,
+            zh,
+            warnings,
+        );
+    }
+    let preloaded = PreloadedProvider {
+        sources,
+        data: Mutex::new(Some(data)),
+        diagnostics: Mutex::new(diagnostics),
+    };
+    cache.get_or_load_for_locate_with(
+        scheme,
+        || Box::new(preloaded),
+        session,
+        zh,
+        warnings,
+    )
+}
+
+fn eval_evidence(
+    provider: &str,
+    data: &SessionData,
+    session: &Session,
+    query: &Query,
+    text: &query_text::TextQuery,
+    facets_checked: bool,
+) -> Option<(String, f64)> {
+    if query.has_facets() && !facets_checked {
+        let facets =
+            transcript::SessionFacets::extract(provider, session, data);
+        if !query.matches_facets(&facets) {
+            return None;
+        }
+    }
+    if query.roles.is_none() && text.literals.is_empty() {
+        return Some((session.title.clone(), 0.0));
+    }
+    if let Some(roles) = &query.roles {
+        data.messages
+            .iter()
+            .filter(|message| roles.contains(&message.role.to_lowercase()))
+            .find_map(|message| {
+                if text.literals.is_empty() {
+                    let content = transcript::message_texts(message).join("\n");
+                    let normalized = query_text::normalize(&content);
+                    let excerpt: String = normalized.chars().take(96).collect();
+                    let snippet = if normalized.chars().count() > 96 {
+                        format!("{}...", excerpt.trim_end())
+                    } else {
+                        excerpt
+                    };
+                    Some((snippet, 0.0))
+                } else {
+                    let content = transcript::searchable_message(message);
+                    text.find(&[&content]).map(|e| (e.snippet, 0.0))
+                }
+            })
+    } else {
+        text.find(&[&session.title, &transcript::searchable(data)])
+            .map(|e| (e.snippet, if e.title_matches { 1.0 } else { 0.0 }))
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Candidate evaluator shares cache, providers, query, and warning sink"
+)]
+fn eval_candidates_with_cache(
+    state: &mut McpState,
+    groups: &mut [McpGroup],
+    mut candidates: Vec<(usize, usize)>,
+    query: &Query,
+    text: &query_text::TextQuery,
+    facets_checked: bool,
+    zh: bool,
+    warnings: &mut impl Write,
+) -> crate::Result<Selection> {
+    let mut selection = Selection::default();
+    if candidates.is_empty() {
+        return Ok(selection);
+    }
+    let early_limit = query.limit.filter(|_| {
+        query.mode == query_text::Mode::Phrase
+            || query.roles.is_some()
+            || text.literals.is_empty()
+    });
+    if early_limit == Some(0) {
+        return Ok(selection);
+    }
+    if early_limit.is_some() {
+        candidates.sort_by(|&(ga, sa), &(gb, sb)| {
+            compare_mcp_session_time(groups, ga, sa, gb, sb)
+        });
+    } else {
+        candidates.sort_unstable();
+    }
+    if let Some(limit) = early_limit {
+        let mut offset = 0;
+        let mut multiplier = 1usize;
+        while offset < candidates.len() && selection.matches.len() < limit {
+            let needed = limit - selection.matches.len();
+            let batch_len = needed
+                .saturating_mul(multiplier)
+                .min(256.max(needed))
+                .min(candidates.len() - offset);
+            let stopped = eval_candidate_slice_with_cache(
+                state,
+                groups,
+                &candidates[offset..offset + batch_len],
+                query,
+                text,
+                facets_checked,
+                early_limit,
+                zh,
+                &mut selection,
+                warnings,
+            )?;
+            offset += batch_len;
+            if stopped {
+                break;
+            }
+            multiplier = multiplier.saturating_mul(2).min(16);
+        }
+    } else {
+        eval_candidate_slice_with_cache(
+            state,
+            groups,
+            &candidates,
+            query,
+            text,
+            facets_checked,
+            None,
+            zh,
+            &mut selection,
+            warnings,
+        )?;
+    }
+    Ok(selection)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Slice evaluator coordinates cache probe, parallel misses, and ordered output"
+)]
+fn eval_candidate_slice_with_cache(
+    state: &mut McpState,
+    groups: &mut [McpGroup],
+    slice: &[(usize, usize)],
+    query: &Query,
+    text: &query_text::TextQuery,
+    facets_checked: bool,
+    early_limit: Option<usize>,
+    zh: bool,
+    selection: &mut Selection,
+    warnings: &mut impl Write,
+) -> crate::Result<bool> {
+    let mut hits: Vec<Option<(Arc<SessionData>, Vec<u8>)>> =
+        Vec::with_capacity(slice.len());
+    let mut misses: Vec<usize> = Vec::new();
+    for (slot, &(g, s)) in slice.iter().enumerate() {
+        let group = &groups[g];
+        let session = group.session(s);
+        if let Some((data, _, hit_warnings)) = probe_session_cache(
+            &mut state.cache,
+            group.info.scheme,
+            session,
+            zh,
+        ) {
+            hits.push(Some((data, hit_warnings)));
+        } else {
+            hits.push(None);
+            misses.push(slot);
+        }
+    }
+
+    let mut loaded: Vec<Option<ParallelLoad>> =
+        (0..slice.len()).map(|_| None).collect();
+    let mut group_providers: Vec<Option<Arc<dyn Provider>>> =
+        vec![None; groups.len()];
+    if !misses.is_empty() {
+        for &slot in &misses {
+            let g = slice[slot].0;
+            if group_providers[g].is_none() {
+                group_providers[g] = Some(groups[g].provider_arc());
+            }
+        }
+        let providers_ref = &group_providers;
+        let groups_ref: &[McpGroup] = groups;
+        agent_dump_core::parallel::ordered(
+            &misses,
+            |&slot| {
+                let (g, s) = slice[slot];
+                let provider = providers_ref[g].as_ref().unwrap();
+                let session = groups_ref[g].session(s);
+                let sources = provider.change_sources(session);
+                let before_stats: Vec<_> = sources
+                    .iter()
+                    .map(|p| (p.clone(), session_cache::stat_path(p)))
+                    .collect();
+                let mut diagnostics = Vec::new();
+                let result = provider.read(session, zh, &mut |d| {
+                    diagnostics.push(d);
+                    Ok(())
+                });
+                ParallelLoad {
+                    slot,
+                    result,
+                    sources,
+                    before_stats,
+                    diagnostics,
+                }
+            },
+            |item| {
+                let slot = item.slot;
+                loaded[slot] = Some(item);
+                Ok(())
+            },
+        )?;
+    }
+
+    for (slot, &(g, s)) in slice.iter().enumerate() {
+        let group = &groups[g];
+        let session = group.session(s);
+        let data = if let Some((data, hit_warnings)) = hits[slot].take() {
+            if !hit_warnings.is_empty() {
+                warnings.write_all(&hit_warnings)?;
+            }
+            Some(data)
+        } else if let Some(item) = loaded[slot].take() {
+            match item.result {
+                Ok(data) => {
+                    let provider = group_providers[g].as_ref().unwrap();
+                    match insert_preloaded_into_cache(
+                        &mut state.cache,
+                        group.info.scheme,
+                        provider,
+                        session,
+                        data,
+                        item.sources,
+                        &item.before_stats,
+                        item.diagnostics,
+                        zh,
+                        warnings,
+                    ) {
+                        Ok((cached_data, _)) => Some(cached_data),
+                        Err(error) => {
+                            selection.failures.insert((
+                                group.info.name.into(),
+                                session.id.clone(),
+                            ));
+                            writeln!(
+                                warnings,
+                                "{}",
+                                i18n::terminal(
+                                    "WARN_SESSION_READ_SKIPPED",
+                                    zh,
+                                    &[
+                                        (
+                                            "uri",
+                                            format!(
+                                                "{}://{}",
+                                                group.info.scheme, session.id
+                                            ),
+                                        ),
+                                        ("error", error.to_string()),
+                                    ],
+                                )
+                            )?;
+                            None
+                        }
+                    }
+                }
+                Err(error) => {
+                    for diagnostic in &item.diagnostics {
+                        writeln!(
+                            warnings,
+                            "{}",
+                            diagnostics::record_warning(diagnostic, zh)
+                        )?;
+                    }
+                    selection
+                        .failures
+                        .insert((group.info.name.into(), session.id.clone()));
+                    writeln!(
+                        warnings,
+                        "{}",
+                        i18n::terminal(
+                            "WARN_SESSION_READ_SKIPPED",
+                            zh,
+                            &[
+                                (
+                                    "uri",
+                                    format!(
+                                        "{}://{}",
+                                        group.info.scheme, session.id
+                                    ),
+                                ),
+                                ("error", error.to_string()),
+                            ],
+                        )
+                    )?;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(data) = data
+            && let Some((snippet, rank)) = eval_evidence(
+                group.info.name,
+                &data,
+                session,
+                query,
+                text,
+                facets_checked,
+            )
+        {
+            selection.matches.push(Match {
+                group: g,
+                session: s,
+                snippet,
+                rank,
+            });
+            if early_limit.is_some_and(|limit| selection.matches.len() >= limit)
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Selection coordinates state, groups, window metadata, query, and warnings"
+)]
 fn select_with_state(
     state: &mut McpState,
     groups: &mut [McpGroup],
     window: Window,
+    req_cutoff: Option<Timestamp>,
     fingerprints: &HashMap<&'static str, String>,
     query: &Query,
     zh: bool,
@@ -1434,11 +2373,28 @@ fn select_with_state(
     {
         return Ok(select_plain_list(groups, query));
     }
-    let wants_index = query.roles.is_none() && !groups.is_empty();
+    if groups.is_empty() {
+        return Ok(Selection::default());
+    }
+    let wants_index = !text.literals.is_empty() || query.has_facets();
     if !wants_index {
-        let scanned: Vec<ScannedProvider> =
-            groups.iter_mut().map(McpGroup::take_scanned).collect();
-        return filter::select(&scanned, query, zh, warnings);
+        let mut candidates = Vec::new();
+        let mut path_cache = HashMap::new();
+        for (g, group) in groups.iter().enumerate() {
+            for s in 0..group.session_count() {
+                let session = group.session(s);
+                if query
+                    .includes_path_cached(&session.directory, &mut path_cache)
+                {
+                    candidates.push((g, s));
+                }
+            }
+        }
+        let mut selection = eval_candidates_with_cache(
+            state, groups, candidates, query, &text, false, zh, warnings,
+        )?;
+        sort_and_limit_selection(groups, &mut selection, query, &text, false);
+        return Ok(selection);
     }
 
     let scoped = collect_scoped_groups(groups, query, &text);
@@ -1463,7 +2419,6 @@ fn select_with_state(
         state.indexed_snapshots.clear();
     }
 
-    let wkey = window_key(window);
     let path_scope = scope_indexing_by_path(query, &text)
         .then(|| query.path.as_ref().map(|p| path_text(p)))
         .flatten();
@@ -1474,30 +2429,35 @@ fn select_with_state(
         let info = groups[g].info;
         let can_skip = index_unchanged
             && fingerprints.get(info.name).is_some_and(|fp| {
-                let key = (info.name, wkey, path_scope.clone());
-                state.indexed_snapshots.get(&key).is_some_and(
-                    |(cached_fp, cached_len, ts)| {
-                        cached_fp == fp
-                            && *cached_len == sessions.len()
-                            && now.duration_since(*ts) < INDEX_SKIP_TTL
-                    },
-                )
+                state.is_indexed_snapshot_valid(&IndexSnapshotCheck {
+                    name: info.name,
+                    window,
+                    req_cutoff,
+                    path_scope: path_scope.as_deref(),
+                    fingerprint: fp,
+                    session_count: sessions.len(),
+                    now,
+                })
             });
         if !can_skip {
             dirty_indices.push(idx);
         }
     }
 
+    let mut dirty_providers: Vec<Arc<dyn Provider>> =
+        Vec::with_capacity(dirty_indices.len());
+    for &idx in &dirty_indices {
+        let g = scoped.groups[idx].0;
+        let provider = groups[g]
+            .provider
+            .as_ref()
+            .map_or_else(|| Arc::from((groups[g].open)()), Arc::clone);
+        dirty_providers.push(provider);
+    }
+
     let indexed_result = (|| -> crate::Result<Selection> {
         let mut selection = Selection::default();
         if !dirty_indices.is_empty() {
-            let dirty_providers: Vec<Box<dyn Provider>> = dirty_indices
-                .iter()
-                .map(|&idx| {
-                    let g = scoped.groups[idx].0;
-                    (groups[g].open)()
-                })
-                .collect();
             let index_groups: Vec<_> = dirty_indices
                 .iter()
                 .zip(dirty_providers.iter())
@@ -1518,9 +2478,16 @@ fn select_with_state(
                 if failed.is_empty()
                     && let Some(fp) = fingerprints.get(info.name)
                 {
-                    state.indexed_snapshots.insert(
-                        (info.name, wkey, path_scope.clone()),
-                        (fp.clone(), sessions.len(), now),
+                    state.record_indexed_snapshot(
+                        info.name,
+                        IndexedSnapshot {
+                            window,
+                            cutoff: req_cutoff,
+                            path_scope: path_scope.clone(),
+                            fingerprint: fp.clone(),
+                            session_count: sessions.len(),
+                            indexed_at: now,
+                        },
                     );
                 }
                 for id in failed {
@@ -1534,15 +2501,14 @@ fn select_with_state(
         }
 
         let index = state.search_index.as_ref().unwrap();
-        let mut keys: HashSet<(String, String)> =
+        let keys: HashSet<(String, String)> =
             scoped.positions.keys().cloned().collect();
-        if query.has_facets() {
-            keys = index.filter_facets(query, &keys)?;
-            if keys.is_empty() {
-                return Ok(selection);
-            }
-        }
         if text.literals.is_empty() {
+            let keys = if query.has_facets() {
+                index.filter_facets(query, &keys)?
+            } else {
+                keys
+            };
             for key in keys {
                 if let Some(&(group, session)) = scoped.positions.get(&key) {
                     let title = groups[group].session(session).title.clone();
@@ -1556,7 +2522,7 @@ fn select_with_state(
             }
             return Ok(selection);
         }
-        for result in index.search(&text, &keys)? {
+        for result in index.search_with_facets(&text, query, &keys)? {
             if let Some(&(group, session)) =
                 scoped.positions.get(&(result.provider, result.id))
             {
@@ -1573,6 +2539,25 @@ fn select_with_state(
 
     drop(scoped);
     if let Ok(mut selection) = indexed_result {
+        if query.roles.is_some() {
+            let candidates: Vec<(usize, usize)> = selection
+                .matches
+                .iter()
+                .map(|m| (m.group, m.session))
+                .collect();
+            let mut evaluated = eval_candidates_with_cache(
+                state, groups, candidates, query, &text, true, zh, warnings,
+            )?;
+            evaluated.failures.extend(selection.failures);
+            sort_and_limit_selection(
+                groups,
+                &mut evaluated,
+                query,
+                &text,
+                false,
+            );
+            return Ok(evaluated);
+        }
         sort_and_limit_selection(groups, &mut selection, query, &text, true);
         Ok(selection)
     } else {
@@ -1644,6 +2629,175 @@ fn write_mcp_list_json(
     Ok(success)
 }
 
+fn locate_matches(
+    state: &mut McpState,
+    groups: &mut [McpGroup],
+    selection: &mut Selection,
+    query: &Query,
+    zh: bool,
+    warnings: &mut impl Write,
+) -> crate::Result<BTreeMap<(usize, usize), Vec<context::Location>>> {
+    let mut locations = BTreeMap::new();
+    if selection.matches.is_empty() {
+        return Ok(locations);
+    }
+    let mut hits: Vec<Option<CachedProbeHit>> =
+        Vec::with_capacity(selection.matches.len());
+    let mut misses: Vec<usize> = Vec::new();
+    for (idx, matched) in selection.matches.iter().enumerate() {
+        let group = &groups[matched.group];
+        let session = group.session(matched.session);
+        if let Some(hit) = probe_session_cache(
+            &mut state.cache,
+            group.info.scheme,
+            session,
+            zh,
+        ) {
+            hits.push(Some(hit));
+        } else {
+            hits.push(None);
+            misses.push(idx);
+        }
+    }
+
+    let mut loaded: Vec<Option<ParallelLoad>> =
+        (0..selection.matches.len()).map(|_| None).collect();
+    let mut group_providers: Vec<Option<Arc<dyn Provider>>> =
+        vec![None; groups.len()];
+    if !misses.is_empty() {
+        for &idx in &misses {
+            let g = selection.matches[idx].group;
+            if group_providers[g].is_none() {
+                group_providers[g] = Some(groups[g].provider_arc());
+            }
+        }
+        let providers_ref = &group_providers;
+        let groups_ref: &[McpGroup] = groups;
+        let matches_ref = &selection.matches;
+        agent_dump_core::parallel::ordered(
+            &misses,
+            |&idx| {
+                let matched = &matches_ref[idx];
+                let provider = providers_ref[matched.group].as_ref().unwrap();
+                let session =
+                    groups_ref[matched.group].session(matched.session);
+                let sources = provider.change_sources(session);
+                let before_stats: Vec<_> = sources
+                    .iter()
+                    .map(|p| (p.clone(), session_cache::stat_path(p)))
+                    .collect();
+                let mut diagnostics = Vec::new();
+                let result = provider.read(session, zh, &mut |d| {
+                    diagnostics.push(d);
+                    Ok(())
+                });
+                ParallelLoad {
+                    slot: idx,
+                    result,
+                    sources,
+                    before_stats,
+                    diagnostics,
+                }
+            },
+            |item| {
+                let slot = item.slot;
+                loaded[slot] = Some(item);
+                Ok(())
+            },
+        )?;
+    }
+
+    let mut ready: Vec<((usize, usize), Arc<SessionData>, String)> =
+        Vec::with_capacity(selection.matches.len());
+    let mut failures = Vec::new();
+    for (idx, matched) in selection.matches.iter().enumerate() {
+        let group = &groups[matched.group];
+        let session = group.session(matched.session);
+        if let Some((data, revision, hit_warnings)) = hits[idx].take() {
+            if !hit_warnings.is_empty() {
+                warnings.write_all(&hit_warnings)?;
+            }
+            ready.push(((matched.group, matched.session), data, revision));
+        } else if let Some(item) = loaded[idx].take() {
+            match item.result {
+                Ok(data) => {
+                    let provider =
+                        group_providers[matched.group].as_ref().unwrap();
+                    match insert_preloaded_into_cache(
+                        &mut state.cache,
+                        group.info.scheme,
+                        provider,
+                        session,
+                        data,
+                        item.sources,
+                        &item.before_stats,
+                        item.diagnostics,
+                        zh,
+                        warnings,
+                    ) {
+                        Ok((cached_data, revision)) => {
+                            ready.push((
+                                (matched.group, matched.session),
+                                cached_data,
+                                revision,
+                            ));
+                        }
+                        Err(error) => {
+                            failures.push((
+                                group.info.name.into(),
+                                session.id.clone(),
+                            ));
+                            writeln!(
+                                warnings,
+                                "{}",
+                                Diagnostic::unexpected(error.as_ref(), zh)
+                                    .render(zh)
+                            )?;
+                        }
+                    }
+                }
+                Err(error) => {
+                    for diagnostic in &item.diagnostics {
+                        writeln!(
+                            warnings,
+                            "{}",
+                            diagnostics::record_warning(diagnostic, zh)
+                        )?;
+                    }
+                    failures.push((group.info.name.into(), session.id.clone()));
+                    writeln!(
+                        warnings,
+                        "{}",
+                        Diagnostic::unexpected(error.as_ref(), zh).render(zh)
+                    )?;
+                }
+            }
+        }
+    }
+    selection.failures.extend(failures);
+
+    if ready.len() > 4 {
+        agent_dump_core::parallel::ordered(
+            &ready,
+            |(key, data, revision)| {
+                (*key, context::locate_with_revision(data, revision, query))
+            },
+            |(key, found)| {
+                locations.insert(key, found);
+                Ok(())
+            },
+        )?;
+    } else {
+        for (key, data, revision) in &ready {
+            locations.insert(
+                *key,
+                context::locate_with_revision(data, revision, query),
+            );
+        }
+    }
+    Ok(locations)
+}
+
 fn run_list_tool(
     kind: &str,
     query: &Query,
@@ -1654,52 +2808,34 @@ fn run_list_tool(
     warnings: &mut impl Write,
 ) -> ToolResult {
     let result = (|| -> crate::Result<(bool, Vec<u8>)> {
-        let (mut scan, window, fingerprints) =
-            discover_with_state(state, query, scope, zh, warnings)?;
+        let DiscoveryOutcome {
+            mut scan,
+            window,
+            cutoff,
+            fingerprints,
+        } = discover_with_state(state, query, scope, zh, warnings)?;
         let mut selection = select_with_state(
             state,
             &mut scan.groups,
             window,
+            cutoff,
             &fingerprints,
             query,
             zh,
             warnings,
         )?;
-        let mut locations: BTreeMap<(usize, usize), Vec<context::Location>> =
-            BTreeMap::new();
-        if locate {
-            let mut failures = Vec::new();
-            for matched in &selection.matches {
-                let group = &scan.groups[matched.group];
-                let session = group.session(matched.session);
-                match state.cache.get_or_load_for_locate_with(
-                    group.info.scheme,
-                    group.open,
-                    session,
-                    zh,
-                    warnings,
-                ) {
-                    Ok((data, revision)) => {
-                        let found = context::locate_with_revision(
-                            &data, &revision, query,
-                        );
-                        locations
-                            .insert((matched.group, matched.session), found);
-                    }
-                    Err(error) => {
-                        failures
-                            .push((group.info.name.into(), session.id.clone()));
-                        writeln!(
-                            warnings,
-                            "{}",
-                            Diagnostic::unexpected(error.as_ref(), zh)
-                                .render(zh)
-                        )?;
-                    }
-                }
-            }
-            selection.failures.extend(failures);
-        }
+        let locations = if locate {
+            locate_matches(
+                state,
+                &mut scan.groups,
+                &mut selection,
+                query,
+                zh,
+                warnings,
+            )?
+        } else {
+            BTreeMap::new()
+        };
         let mut output = Vec::new();
         let success = write_mcp_list_json(
             &scan,
@@ -1716,6 +2852,27 @@ fn run_list_tool(
     }
 }
 
+fn prewarm_discovered_uri(uri: &str, state: &mut McpState, zh: bool) {
+    let Some((registration, id)) = registry::for_uri(uri) else {
+        return;
+    };
+    let Some((session, provider)) =
+        state.lookup_discovered_session(&registration.info, id)
+    else {
+        return;
+    };
+    // Pre-warming `state.cache` skips `provider.find(id)` inside `run_uri_tool`;
+    // captured warnings replay when `run_uri_tool` reads the cached entry.
+    let mut sink = io::sink();
+    let _ = state.cache.get_or_load_for_locate_with(
+        registration.info.scheme,
+        || Box::new(SharedProvider(provider)),
+        &session,
+        zh,
+        &mut sink,
+    );
+}
+
 fn call_head_session(
     arguments: Value,
     state: &mut McpState,
@@ -1728,6 +2885,29 @@ fn call_head_session(
             return tool_error("head", "invalid_arguments", error.to_string());
         }
     };
+    if let Some((registration, id)) = registry::for_uri(&args.uri)
+        && let Some((session, _provider)) =
+            state.lookup_discovered_session(&registration.info, id)
+    {
+        let mut record = machine::session_record(&registration.info, &session);
+        record["project"] = json!(session.project);
+        record["version"] = session.version.clone();
+        record["subtargets"] = json!(session.subtargets);
+        let mut output = Vec::new();
+        if serde_json::to_writer(
+            &mut output,
+            &json!({
+                "schema_version": 1,
+                "kind": "head",
+                "status": "ok",
+                "data": record
+            }),
+        )
+        .is_ok()
+        {
+            return tool_raw_json(output, "head", false);
+        }
+    }
     let operation = uri_workflow::UriOperation {
         uri: args.uri,
         head: true,
@@ -1761,6 +2941,7 @@ fn call_read_session_page(
         Ok(request) => request,
         Err(error) => return tool_error("read", "invalid_arguments", error),
     };
+    prewarm_discovered_uri(&args.uri, state, zh);
     let operation = uri_workflow::UriOperation {
         uri: args.uri,
         head: false,
@@ -1886,6 +3067,7 @@ fn call_get_message_context(
         Ok(value) => value,
         Err(error) => return tool_error("context", "invalid_arguments", error),
     };
+    prewarm_discovered_uri(&args.uri, state, zh);
     let operation = uri_workflow::UriOperation {
         uri: args.uri,
         head: false,
@@ -2258,5 +3440,225 @@ mod tests {
         let from_text: Value = serde_json::from_str(text).unwrap();
         assert_eq!(from_text, parsed["result"]["structuredContent"]);
         assert_eq!(from_text["data"]["text"], "line1\n\"quoted\" 中文");
+    }
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("agent-dump-mcp-test-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct DirProvider {
+        root: PathBuf,
+        is_file_root: bool,
+    }
+
+    impl Provider for DirProvider {
+        fn discover(
+            &mut self,
+            _: Window,
+            _: &mut DiagnosticSink<'_>,
+        ) -> crate::Result<Discovery> {
+            Ok(Discovery::default())
+        }
+
+        fn find(
+            &mut self,
+            _: &str,
+            _: &mut DiagnosticSink<'_>,
+        ) -> crate::Result<Lookup> {
+            Ok(Lookup::default())
+        }
+
+        fn read(
+            &self,
+            _: &Session,
+            _: bool,
+            _: &mut DiagnosticSink<'_>,
+        ) -> crate::Result<SessionData> {
+            unreachable!()
+        }
+
+        fn source_root(&self) -> &Path {
+            &self.root
+        }
+
+        fn select_source(&mut self) -> crate::Result<Option<&Path>> {
+            Ok(Some(&self.root))
+        }
+
+        fn search_roots(&self) -> crate::Result<SearchRoots> {
+            Ok(vec![("root", self.root.clone())])
+        }
+
+        fn protected_roots(&mut self) -> crate::Result<Vec<PathBuf>> {
+            let _ = self.is_file_root;
+            Ok(vec![self.root.clone()])
+        }
+    }
+
+    #[test]
+    fn tree_snapshot_scales_past_8192_and_detects_all_fs_mutations() {
+        let tmp = TestDir::new();
+        let sessions_dir = tmp.path().join("sessions");
+        for bucket in 0..42 {
+            let dir = sessions_dir.join(format!("2026/01/{bucket:02}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            for i in 0..200 {
+                std::fs::write(
+                    dir.join(format!("rollout-{bucket:02}-{i:03}.jsonl")),
+                    "{}",
+                )
+                .unwrap();
+            }
+        }
+        // Deep path (> depth 6) must also snapshot cleanly.
+        let deep = sessions_dir.join("a/b/c/d/e/f/g/h");
+        std::fs::create_dir_all(&deep).unwrap();
+        let deep_file = deep.join("nested.jsonl");
+        std::fs::write(&deep_file, "v1").unwrap();
+
+        let mut provider = DirProvider {
+            root: sessions_dir,
+            is_file_root: false,
+        };
+        let snap = uri_workflow::snapshot_provider_tree("codex", &mut provider)
+            .expect("8400+ files and depth >6 must snapshot");
+        assert!(snap.is_unchanged());
+        assert!(snap.paths_unchanged(std::slice::from_ref(&deep_file)));
+
+        // 1. Modify existing deep file
+        std::fs::write(&deep_file, "v2-edited").unwrap();
+        assert!(!snap.is_unchanged());
+        assert!(!snap.paths_unchanged(std::slice::from_ref(&deep_file)));
+
+        let snap2 =
+            uri_workflow::snapshot_provider_tree("codex", &mut provider)
+                .unwrap();
+        assert!(snap2.is_unchanged());
+
+        // 2. Create new file in deep nested dir
+        let added = deep.join("added.jsonl");
+        std::fs::write(&added, "new").unwrap();
+        assert!(!snap2.is_unchanged());
+
+        let snap3 =
+            uri_workflow::snapshot_provider_tree("codex", &mut provider)
+                .unwrap();
+        assert!(snap3.is_unchanged());
+
+        // 3. Delete file
+        std::fs::remove_file(&added).unwrap();
+        assert!(!snap3.is_unchanged());
+
+        // 4. SQLite DB + WAL mutation detection
+        let db = tmp.path().join("opencode.db");
+        std::fs::write(&db, "db-v1").unwrap();
+        let mut db_provider = DirProvider {
+            root: db.clone(),
+            is_file_root: true,
+        };
+        let db_snap =
+            uri_workflow::snapshot_provider_tree("opencode", &mut db_provider)
+                .unwrap();
+        assert!(db_snap.is_unchanged());
+        let wal = tmp.path().join("opencode.db-wal");
+        std::fs::write(&wal, "wal-bytes").unwrap();
+        assert!(!db_snap.is_unchanged());
+        assert!(!db_snap.paths_unchanged(&[db, wal]));
+
+        // 5. Claude skips tool-results/ noise
+        let claude_root = tmp.path().join("claude_owner");
+        let proj = claude_root.join("projects/p1/s1");
+        let tool_res = proj.join("tool-results");
+        std::fs::create_dir_all(&tool_res).unwrap();
+        let main_jsonl = claude_root.join("projects/p1/s1.jsonl");
+        std::fs::write(&main_jsonl, "{}").unwrap();
+        let mut claude_provider = DirProvider {
+            root: claude_root,
+            is_file_root: false,
+        };
+        let claude_snap = uri_workflow::snapshot_provider_tree(
+            "claude",
+            &mut claude_provider,
+        )
+        .unwrap();
+        std::fs::write(tool_res.join("noisy.txt"), "ignored").unwrap();
+        assert!(claude_snap.is_unchanged());
+        std::fs::write(&main_jsonl, "{\"updated\":true}").unwrap();
+        assert!(!claude_snap.is_unchanged());
+    }
+
+    #[test]
+    fn discovery_cache_subsumes_narrower_windows_and_bounds_entries() {
+        let tmp = TestDir::new();
+        let file = tmp.path().join("s1.jsonl");
+        std::fs::write(&file, "{}").unwrap();
+        let mut provider = DirProvider {
+            root: tmp.path().to_path_buf(),
+            is_file_root: false,
+        };
+        let snap = Arc::new(
+            uri_workflow::snapshot_provider_tree("codex", &mut provider)
+                .unwrap(),
+        );
+        let provider_arc: Arc<dyn Provider> = Arc::new(provider);
+        let mut state = McpState::default();
+        let now = Timestamp::now();
+        let session =
+            Session::new("s1".into(), "title".into(), file.clone(), now, now);
+        let sessions = Arc::new(vec![session]);
+
+        // Store 7-day window, then widen to 30-day and 365-day: wider subsumes narrower.
+        for days in [7_i64, 30, 365] {
+            let cutoff = Timestamp::days_ago(days).unwrap();
+            state.store_discovery(
+                "codex",
+                CachedProviderDiscovery {
+                    window: Window::Updated(days),
+                    cutoff: Some(cutoff),
+                    provider: Arc::clone(&provider_arc),
+                    snapshot: Arc::clone(&snap),
+                    available: true,
+                    sessions: Arc::clone(&sessions),
+                    id_index: None,
+                    has_failures: false,
+                    warnings: Vec::new(),
+                    zh: false,
+                    last_used: 0,
+                },
+            );
+        }
+        assert_eq!(state.discoveries["codex"].len(), 1);
+
+        // Narrower 14-day lookup reuses the cached 365-day discovery.
+        let hit = state.lookup_cached_discovery(
+            "codex",
+            Window::Updated(14),
+            Some(Timestamp::days_ago(14).unwrap()),
+            false,
+        );
+        assert!(hit.is_some());
+
+        // URI fast lookup hits before mutation and invalidates immediately after.
+        let codex_info = &registry::for_name("codex").unwrap().info;
+        assert!(state.lookup_discovered_session(codex_info, "s1").is_some());
+        std::fs::write(&file, "{\"changed\":1}").unwrap();
+        assert!(state.lookup_discovered_session(codex_info, "s1").is_none());
     }
 }
