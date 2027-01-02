@@ -158,14 +158,29 @@ const tabItems = [
   const dock = document.querySelector<HTMLElement>("[data-mobile-dock]");
   if (dock) {
     const mode = dock.dataset.mobileDock;
+    const mobileMq = window.matchMedia("(max-width: 1000px)");
     const reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
-    let lastY = window.scrollY;
+    let lastY = 0;
+    let hasScrolled = false;
     let downAcc = 0;
     let upAcc = 0;
     let folded = false;
     let lockUntil = 0;
     let pending: boolean | null = null;
     let timer = 0;
+    let scrollRafId = 0;
+    let scrollActive = false;
+    let maxScroll = 0;
+    let bodyRo: ResizeObserver | null = null;
+
+    const capEl = mode === "tabs" ? document.getElementById("capabilities") : null;
+    const instEl = mode === "tabs" ? document.getElementById("install") : null;
+    const tabs =
+      capEl && instEl
+        ? [...dock.querySelectorAll<HTMLAnchorElement>("[data-dock-tab]")]
+        : [];
+    let activeTabId =
+      tabs.find((tab) => tab.classList.contains("is-active"))?.dataset.dockTab ?? "";
 
     const applyFold = (next: boolean) => {
       if (next && dock.matches(":focus-within")) return;
@@ -192,41 +207,112 @@ const tabItems = [
       pending = null;
     };
 
-    window.addEventListener(
-      "scroll",
-      () => {
-        const y = window.scrollY;
-        const max = document.documentElement.scrollHeight - window.innerHeight;
-        // Ignore overscroll rubber-banding past either end of the document.
-        if (y < 0 || (max > 0 && y > max)) {
-          lastY = Math.max(0, Math.min(y, max));
-          return;
+    const setActive = (id: string) => {
+      if (id === activeTabId) return;
+      activeTabId = id;
+      for (const tab of tabs) {
+        const on = tab.dataset.dockTab === id;
+        tab.classList.toggle("is-active", on);
+        if (on) tab.setAttribute("aria-current", "page");
+        else tab.removeAttribute("aria-current");
+      }
+    };
+
+    const updateMaxScroll = () => {
+      maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+    };
+
+    const onScrollFrame = () => {
+      scrollRafId = 0;
+      const y = window.scrollY;
+      const vh = window.innerHeight;
+      let nextTabId = activeTabId;
+      if (capEl && instEl) {
+        const mid = vh * 0.45;
+        if (instEl.getBoundingClientRect().top <= mid) nextTabId = "install";
+        else if (capEl.getBoundingClientRect().top <= mid) nextTabId = "capabilities";
+        else nextTabId = "home";
+      }
+
+      if (capEl && instEl) {
+        setActive(nextTabId);
+      }
+
+      // Ignore overscroll rubber-banding past either end of the document.
+      if (y < 0 || (maxScroll > 0 && y > maxScroll)) {
+        lastY = Math.max(0, Math.min(y, maxScroll));
+        return;
+      }
+      const delta = y - lastY;
+      lastY = y;
+      if (Math.abs(delta) > vh) {
+        downAcc = 0;
+        upAcc = 0;
+        return;
+      }
+      if (y <= 48) {
+        downAcc = 0;
+        upAcc = 0;
+        applyFold(false);
+        return;
+      }
+      if (delta > 0) {
+        downAcc += delta;
+        upAcc = 0;
+        if (downAcc >= 8) applyFold(true);
+      } else if (delta < 0) {
+        upAcc += -delta;
+        downAcc = 0;
+        if (upAcc >= 8) applyFold(false);
+      }
+    };
+
+    const scheduleScroll = () => {
+      hasScrolled = true;
+      if (!scrollRafId) {
+        scrollRafId = window.requestAnimationFrame(onScrollFrame);
+      }
+    };
+
+    const syncViewport = (fromChange: boolean) => {
+      const shouldActivate = mobileMq.matches;
+      if (shouldActivate === scrollActive) return;
+      scrollActive = shouldActivate;
+      if (scrollActive) {
+        downAcc = 0;
+        upAcc = 0;
+        window.addEventListener("scroll", scheduleScroll, { passive: true });
+        window.addEventListener("resize", updateMaxScroll, { passive: true });
+        if ("ResizeObserver" in window && document.body) {
+          bodyRo = new ResizeObserver(updateMaxScroll);
+          bodyRo.observe(document.body);
         }
-        const delta = y - lastY;
-        lastY = y;
-        if (Math.abs(delta) > window.innerHeight) {
-          downAcc = 0;
-          upAcc = 0;
-          return;
+        if (fromChange) {
+          lastY = window.scrollY;
+          updateMaxScroll();
+        } else {
+          window.requestAnimationFrame(() => {
+            if (!scrollActive || hasScrolled) return;
+            lastY = window.scrollY;
+            updateMaxScroll();
+          });
         }
-        if (y <= 48) {
-          downAcc = 0;
-          upAcc = 0;
-          applyFold(false);
-          return;
+      } else {
+        window.removeEventListener("scroll", scheduleScroll);
+        window.removeEventListener("resize", updateMaxScroll);
+        bodyRo?.disconnect();
+        bodyRo = null;
+        if (scrollRafId) {
+          window.cancelAnimationFrame(scrollRafId);
+          scrollRafId = 0;
         }
-        if (delta > 0) {
-          downAcc += delta;
-          upAcc = 0;
-          if (downAcc >= 8) applyFold(true);
-        } else if (delta < 0) {
-          upAcc += -delta;
-          downAcc = 0;
-          if (upAcc >= 8) applyFold(false);
-        }
-      },
-      { passive: true },
-    );
+        window.clearTimeout(timer);
+        pending = null;
+      }
+    };
+
+    syncViewport(false);
+    mobileMq.addEventListener("change", () => syncViewport(true));
 
     dock.addEventListener("focusin", () => applyFold(false));
 
@@ -265,29 +351,5 @@ const tabItems = [
         }
       }
     });
-
-    // Keep landing section tab highlighted as the reader scrolls through capabilities or install.
-    if (mode === "tabs") {
-      const capEl = document.getElementById("capabilities");
-      const instEl = document.getElementById("install");
-      if (capEl && instEl) {
-        const tabs = [...dock.querySelectorAll<HTMLAnchorElement>("[data-dock-tab]")];
-        const setActive = (id: string) => {
-          for (const tab of tabs) {
-            const on = tab.dataset.dockTab === id;
-            tab.classList.toggle("is-active", on);
-            if (on) tab.setAttribute("aria-current", "page");
-            else tab.removeAttribute("aria-current");
-          }
-        };
-        const syncSection = () => {
-          const mid = window.innerHeight * 0.45;
-          if (instEl.getBoundingClientRect().top <= mid) setActive("install");
-          else if (capEl.getBoundingClientRect().top <= mid) setActive("capabilities");
-          else setActive("home");
-        };
-        window.addEventListener("scroll", syncSection, { passive: true });
-      }
-    }
   }
 </script>
