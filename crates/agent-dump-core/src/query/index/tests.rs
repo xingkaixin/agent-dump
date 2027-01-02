@@ -1245,3 +1245,251 @@ fn estimate_session_bytes_enables_parallel_budget_for_zst_and_zero_size() {
         estimate_session_bytes(Path::new("/tmp/plain.jsonl"), 1 << 20, 2);
     assert_eq!(plain, 1 << 20);
 }
+
+#[test]
+fn top_k_early_stop_matches_full_search_across_modes_and_plans() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut index =
+        SearchIndex::at(&directory.path().join("index.db")).unwrap();
+
+    // Mix short/long bodies, title hits (including trigram false-positive titles),
+    // CJK, 2-char fallback literals, ties, and facets.
+    let mut sessions = Vec::new();
+    let mut bodies: HashMap<String, (String, bool)> = HashMap::new();
+    for i in 0..80_i64 {
+        let id = format!("s-{i:03}");
+        let (title, body, has_error) = match i % 8 {
+            0 => (
+                "large title hit alpha 中文 zz".to_owned(),
+                format!(
+                    "alpha 中文 zz {}",
+                    "padding ".repeat(600 + usize::try_from(i).unwrap())
+                ),
+                true,
+            ),
+            1 => (
+                // Shares trigrams of "alpha" (alp/lph/pha) in scrambled order
+                // without matching literal "alpha" in title.
+                "pha lph alp fake".to_owned(),
+                format!("body has alpha 中文 zz {}", "x".repeat(400)),
+                false,
+            ),
+            2 => (
+                "plain title".to_owned(),
+                format!("short alpha 中文 zz {i}"),
+                true,
+            ),
+            3 => (
+                "plain title".to_owned(),
+                format!(
+                    "alpha 中文 zz {}",
+                    "filler ".repeat(20 + usize::try_from(i).unwrap())
+                ),
+                false,
+            ),
+            4 => (
+                "only zz title".to_owned(),
+                format!("zz body {}", "pad ".repeat(100)),
+                true,
+            ),
+            5 => (
+                "plain title".to_owned(),
+                format!("alpha only {}", "z".repeat(50)),
+                false,
+            ),
+            6 => (
+                "plain title".to_owned(),
+                format!("中文 only {}", "z".repeat(50)),
+                true,
+            ),
+            _ => (
+                "unrelated".to_owned(),
+                "nothing relevant here".to_owned(),
+                false,
+            ),
+        };
+        let rev = ((i * 29) % 80) * 1_000_000;
+        sessions.push(session_with_title(directory.path(), &id, &title, rev));
+        bodies.insert(id, (body, has_error));
+    }
+
+    let reader = DataReader(move |s: &Session| {
+        let (body, err) = &bodies[&s.id];
+        let mut parts = vec![Part::text(body.clone(), 1)];
+        if *err {
+            parts.push(Part::tool(
+                "bash",
+                "c1",
+                serde_json::json!({"status": "error"}),
+                1,
+            ));
+        }
+        Ok(s.payload(
+            vec![Message::new("m1".into(), "assistant", 1, parts)],
+            Stats::default(),
+        ))
+    });
+    update(&mut index, &reader, &sessions);
+
+    let scope: HashSet<(String, String)> = sessions
+        .iter()
+        .map(|s| ("codex".into(), s.id.clone()))
+        .collect();
+    let exact_times: HashMap<(&str, &str), (i64, i64)> = sessions
+        .iter()
+        .map(|s| {
+            (
+                ("codex", s.id.as_str()),
+                (s.updated_at.as_microsecond(), s.created_at.as_microsecond()),
+            )
+        })
+        .collect();
+
+    for mode in [Mode::Terms, Mode::Phrase] {
+        for term in ["alpha", "中文", "alpha 中文", "zz"] {
+            for with_facet in [false, true] {
+                let text = TextQuery::new(term, Mode::Terms);
+                let mut base_query = Query {
+                    keyword: Some(term.into()),
+                    mode,
+                    ..Query::default()
+                };
+                if with_facet {
+                    base_query.has.insert(crate::query::HasFlag::Error);
+                }
+                let mut full = index
+                    .search_with_facets_and_times(
+                        &text,
+                        &base_query,
+                        &scope,
+                        Some(&exact_times),
+                    )
+                    .unwrap();
+                full.sort_by(|a, b| {
+                    let rank_ord = if mode == Mode::Terms {
+                        b.rank.total_cmp(&a.rank)
+                    } else {
+                        std::cmp::Ordering::Equal
+                    };
+                    let ta = exact_times[&(a.provider.as_str(), a.id.as_str())];
+                    let tb = exact_times[&(b.provider.as_str(), b.id.as_str())];
+                    rank_ord
+                        .then_with(|| tb.0.cmp(&ta.0))
+                        .then_with(|| tb.1.cmp(&ta.1))
+                        .then_with(|| a.provider.cmp(&b.provider))
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+                let mut limited_query = base_query.clone();
+                limited_query.limit = Some(5);
+                let limited = index
+                    .search_with_facets_and_times(
+                        &text,
+                        &limited_query,
+                        &scope,
+                        Some(&exact_times),
+                    )
+                    .unwrap();
+                let expected = &full[..full.len().min(5)];
+                assert_eq!(
+                    limited.len(),
+                    expected.len(),
+                    "len mismatch mode={} term={term} facet={with_facet}",
+                    mode == Mode::Terms
+                );
+                for (actual, exp) in limited.iter().zip(expected) {
+                    assert_eq!(actual.provider, exp.provider);
+                    assert_eq!(actual.id, exp.id);
+                    assert_eq!(actual.rank.to_bits(), exp.rank.to_bits());
+                    assert_eq!(actual.snippet, exp.snippet);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn should_bulk_rebuild_avoids_128_cliff_and_incremental_updates_use_monotonic_rowids()
+ {
+    assert!(!should_bulk_rebuild(128, 1_872));
+    assert!(!should_bulk_rebuild(200, 10_000));
+    assert!(should_bulk_rebuild(800, 1_200));
+    assert!(should_bulk_rebuild(40, 20));
+    assert!(should_bulk_rebuild(1, 0));
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut index =
+        SearchIndex::at(&directory.path().join("index.db")).unwrap();
+
+    let sessions: Vec<_> = (0..200)
+        .map(|i| session(directory.path(), &format!("s-{i:03}"), 1))
+        .collect();
+    let reader = Reader(|s: &Session| Ok(format!("initial payload {}", s.id)));
+    update(&mut index, &reader, &sessions);
+
+    let max_before: i64 = index
+        .connection
+        .query_row("SELECT MAX(fts_rowid) FROM index_state", [], |r| r.get(0))
+        .unwrap();
+
+    // Expire 40 out of 200 (20% < 40%): takes incremental delete_batch path.
+    let current = now();
+    let old_ts = 35.0f64.mul_add(-DAY_SECONDS, current);
+    index
+        .connection
+        .execute(
+            "UPDATE index_state SET last_seen_at = ? WHERE session_id < 's-040'",
+            [old_ts],
+        )
+        .unwrap();
+    run_expiry_cleanup(&index.connection, current).unwrap();
+    let remaining: i64 = index
+        .connection
+        .query_row("SELECT COUNT(*) FROM index_state", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(remaining, 160);
+    let scope: HashSet<(String, String)> = sessions
+        .iter()
+        .map(|s| ("codex".into(), s.id.clone()))
+        .collect();
+    assert_eq!(
+        index
+            .search(&TextQuery::new("payload", Mode::Terms), &scope)
+            .unwrap()
+            .len(),
+        160
+    );
+
+    // Incrementally update 20 surviving sessions; new rowids must be strictly > max_before.
+    let updated_sessions: Vec<_> = (50..70)
+        .map(|i| session(directory.path(), &format!("s-{i:03}"), 2))
+        .collect();
+    let reader2 = Reader(|s: &Session| Ok(format!("refreshed token {}", s.id)));
+    update(&mut index, &reader2, &updated_sessions);
+
+    let updated_rowids: Vec<i64> = index
+        .connection
+        .prepare(
+            "SELECT fts_rowid FROM index_state              WHERE session_id >= 's-050' AND session_id < 's-070'",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(updated_rowids.len(), 20);
+    assert!(updated_rowids.iter().all(|&rid| rid > max_before));
+    assert_eq!(
+        index
+            .search(&TextQuery::new("refreshed", Mode::Terms), &scope)
+            .unwrap()
+            .len(),
+        20
+    );
+    assert_eq!(
+        index
+            .search(&TextQuery::new("payload", Mode::Terms), &scope)
+            .unwrap()
+            .len(),
+        140
+    );
+}

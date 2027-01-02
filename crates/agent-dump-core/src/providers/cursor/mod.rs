@@ -5,6 +5,10 @@ use crate::compat::value::{text, truthy};
 use crate::output::formats::OutputFormat;
 use crate::providers::contract::{Provider, Window};
 use crate::providers::serde_stream::{KeySeed, OptStrSeed, ignore_other};
+use crate::providers::sqlite::cache::{
+    SnapshotQuery, SqliteDiscoveryCache, WindowScopeKind, database_signature,
+    db_key,
+};
 use crate::providers::sqlite::connection::{
     ContentHash, Hasher64, Readers, hash_bytes,
 };
@@ -17,6 +21,9 @@ use std::path::{Path, PathBuf};
 
 const BUBBLE_VALUES_SQL: &str = "SELECT rowid, value FROM cursorDiskKV \
      WHERE key >= ? AND key < ?";
+
+type RequestMappings = Vec<(String, String)>;
+type RawComposer = (ComposerMeta, Vec<u8>);
 
 #[derive(Clone, Copy)]
 enum Cutoff {
@@ -50,37 +57,68 @@ impl Cursor {
             .unwrap_or_default()
     }
 
+    fn cache_sources(&self) -> Vec<PathBuf> {
+        let mut sources = vec![self.database.clone()];
+        if let Some(user) = self.database.parent().and_then(Path::parent) {
+            sources.push(user.join("workspaceStorage"));
+        }
+        sources
+    }
+
     fn sessions(
         &self,
         connection: &Connection,
         cutoff: Option<Cutoff>,
-    ) -> crate::Result<Vec<Session>> {
+        ws_scan: Option<&workspace::WorkspaceScan>,
+        discovery_cache: Option<&mut SqliteDiscoveryCache>,
+    ) -> crate::Result<(Vec<Session>, Option<RequestMappings>)> {
         let mut bubble_stmt = connection.prepare(BUBBLE_VALUES_SQL)?;
         let mut subagent_stmt = connection
             .prepare("SELECT value FROM cursorDiskKV WHERE key = ?")?;
         let mut stmt = connection.prepare(
-            "SELECT rowid, value FROM cursorDiskKV \
+            "SELECT rowid, key, value FROM cursorDiskKV \
              WHERE key >= 'composerData:' AND key < 'composerData;'",
         )?;
         let mut rows = stmt.query([])?;
         let mut ordered: Vec<(i64, Session, u64)> = Vec::new();
+        let mut request_map: HashMap<String, (i64, String)> = HashMap::new();
+        let mut skipped_by_cutoff = false;
         while let Some(row) = rows.next()? {
             let rowid: i64 = row.get(0)?;
+            let composer_key = match row.get_ref(1)? {
+                ValueRef::Text(b) => std::str::from_utf8(b).unwrap_or(""),
+                _ => "",
+            };
             let (ValueRef::Text(bytes) | ValueRef::Blob(bytes)) =
-                row.get_ref(1)?
+                row.get_ref(2)?
             else {
                 continue;
             };
             let Some(meta) = composer_meta_from_slice(bytes) else {
                 continue;
             };
-            if let Some((session, base_hash)) = self.session_from_meta(
+            let aliased_key = meta.resolved_id().is_some_and(|id| {
+                composer_key
+                    .strip_prefix("composerData:")
+                    .is_none_or(|suffix| suffix != id)
+            });
+            if aliased_key && !skipped_by_cutoff {
+                skipped_by_cutoff = true;
+                request_map.clear();
+            }
+            let (maybe_session, was_skipped) = self.session_from_meta(
                 &mut bubble_stmt,
                 &mut subagent_stmt,
                 &meta,
                 bytes,
                 cutoff,
-            )? {
+                (!skipped_by_cutoff).then_some(&mut request_map),
+            )?;
+            if was_skipped && !skipped_by_cutoff {
+                skipped_by_cutoff = true;
+                request_map.clear();
+            }
+            if let Some((session, base_hash)) = maybe_session {
                 ordered.push((rowid, session, base_hash));
             }
         }
@@ -94,7 +132,15 @@ impl Cursor {
         if !sessions.is_empty() {
             let target_ids: HashSet<&str> =
                 sessions.iter().map(|session| session.id.as_str()).collect();
-            let directories = self.directories(&target_ids);
+            let directories = if let Some(scan) = ws_scan {
+                workspace::directories_from_scan(
+                    scan,
+                    &target_ids,
+                    discovery_cache,
+                )
+            } else {
+                self.directories(&target_ids)
+            };
             for (session, base_hash) in sessions.iter_mut().zip(hashes) {
                 if let Some(directory) = directories.get(&session.id) {
                     session.directory.clone_from(directory);
@@ -108,7 +154,13 @@ impl Cursor {
                 }
             }
         }
-        Ok(sessions)
+        let requests = (!skipped_by_cutoff).then(|| {
+            request_map
+                .into_iter()
+                .map(|(req, (_, comp))| (req, comp))
+                .collect()
+        });
+        Ok((sessions, requests))
     }
 
     fn session_from_meta(
@@ -118,9 +170,10 @@ impl Cursor {
         meta: &ComposerMeta,
         composer_bytes: &[u8],
         cutoff: Option<Cutoff>,
-    ) -> crate::Result<Option<(Session, u64)>> {
+        request_map: Option<&mut HashMap<String, (i64, String)>>,
+    ) -> crate::Result<(Option<(Session, u64)>, bool)> {
         let Some(id) = meta.resolved_id() else {
-            return Ok(None);
+            return Ok((None, false));
         };
         let updated = meta.resolved_updated();
         let created =
@@ -130,7 +183,7 @@ impl Cursor {
             Cutoff::Created(cutoff) => created < cutoff,
             Cutoff::Updated(cutoff) => updated_at < cutoff,
         }) {
-            return Ok(None);
+            return Ok((None, true));
         }
         let composer_model = meta.resolved_model();
         let explicit_title = meta.explicit_title();
@@ -139,9 +192,10 @@ impl Cursor {
             id,
             composer_model,
             explicit_title.is_none(),
+            request_map,
         )?;
         if summary.message_count == 0 && !meta.has_subagent_object {
-            return Ok(None);
+            return Ok((None, false));
         }
         let title = explicit_title
             .or(summary.fallback_title)
@@ -175,7 +229,7 @@ impl Cursor {
         session.subtargets.clone_from(&meta.subtargets);
         session.source_metadata =
             json!({"composer_id": id, "usage_data": meta.usage_data});
-        Ok(Some((session, h.finish())))
+        Ok((Some((session, h.finish())), false))
     }
 }
 
@@ -198,11 +252,73 @@ impl Provider for Cursor {
                 Some(Cutoff::Updated(Timestamp::days_ago(days)?))
             }
         };
-        self.readers
-            .read(&self.database, |connection| {
-                self.sessions(connection, cutoff)
-            })
-            .map(crate::providers::contract::Discovery::available)
+        let snap_query = match cutoff {
+            None => SnapshotQuery {
+                kind: WindowScopeKind::All,
+                cutoff: i64::MIN,
+                cutoff_is_ms: false,
+            },
+            Some(Cutoff::Created(ts)) => SnapshotQuery {
+                kind: WindowScopeKind::Created,
+                cutoff: ts.as_microsecond(),
+                cutoff_is_ms: false,
+            },
+            Some(Cutoff::Updated(ts)) => SnapshotQuery {
+                kind: WindowScopeKind::Updated,
+                cutoff: ts.as_microsecond(),
+                cutoff_is_ms: false,
+            },
+        };
+        let ws_scan = self
+            .database
+            .parent()
+            .and_then(Path::parent)
+            .map(workspace::scan);
+        let ws_fp = ws_scan
+            .as_ref()
+            .map_or("none", |scan| scan.fingerprint.as_str());
+        let before_sig = database_signature(&self.database);
+        let key = db_key(&self.database);
+        let mut discovery_cache = if before_sig.is_some() && key.is_some() {
+            SqliteDiscoveryCache::open_for_sources(&self.cache_sources())
+        } else {
+            None
+        };
+        if let (Some(sig), Some(key), Some(store)) =
+            (&before_sig, &key, &discovery_cache)
+        {
+            let combined = format!("{}|ws:{ws_fp}", sig.full);
+            if let Some(sessions) =
+                store.get_snapshot("cursor", key, &combined, snap_query)
+            {
+                return Ok(crate::providers::contract::Discovery::available(
+                    sessions,
+                ));
+            }
+        }
+        let (sessions, request_mappings) =
+            self.readers.read(&self.database, |connection| {
+                self.sessions(
+                    connection,
+                    cutoff,
+                    ws_scan.as_ref(),
+                    discovery_cache.as_mut(),
+                )
+            })?;
+        if let (Some(before), Some(key), Some(store)) =
+            (&before_sig, &key, discovery_cache.as_mut())
+            && let Some(after) = database_signature(&self.database)
+            && before.core == after.core
+        {
+            let combined = format!("{}|ws:{ws_fp}", after.full);
+            store.put_snapshot(
+                "cursor", key, &combined, snap_query, false, &sessions,
+            );
+            if let Some(mappings) = request_mappings {
+                store.put_cursor_requests_full(key, &after.full, &mappings);
+            }
+        }
+        Ok(crate::providers::contract::Discovery::available(sessions))
     }
     fn find(
         &mut self,
@@ -213,13 +329,37 @@ impl Provider for Cursor {
         if !self.database.exists() {
             return Ok(crate::providers::contract::Lookup::default());
         }
-        let session_pair =
+        let before_sig = database_signature(&self.database);
+        let key = db_key(&self.database);
+        let mut discovery_cache = if before_sig.is_some() && key.is_some() {
+            SqliteDiscoveryCache::open_for_sources(&self.cache_sources())
+        } else {
+            None
+        };
+        let cached_request_composer =
+            match (&before_sig, &key, &discovery_cache) {
+                (Some(sig), Some(key), Some(store)) => {
+                    store.get_cursor_request_composer(key, &sig.full, id)
+                }
+                _ => None,
+            };
+        let (session_pair, newly_resolved_request) =
             self.readers.read(&self.database, |connection| {
                 let mut found = composer_raw(connection, id)?.filter(
                     |(meta, _)| meta.resolved_id() == Some(id),
                 );
-                if found.is_none() {
-                    found = request_composer_raw(connection, id)?;
+                let mut newly_resolved: Option<String> = None;
+                if found.is_none()
+                    && let Some(comp_id) = cached_request_composer.as_deref()
+                {
+                    found = composer_raw(connection, comp_id)?;
+                }
+                if found.is_none()
+                    && let Some((comp_id, pair)) =
+                        request_composer_raw(connection, id)?
+                {
+                    newly_resolved = Some(comp_id);
+                    found = Some(pair);
                 }
                 if found.is_none() {
                     let mut stmt = connection.prepare(
@@ -242,20 +382,32 @@ impl Provider for Cursor {
                     }
                 }
                 let Some((meta, raw_bytes)) = found else {
-                    return Ok(None);
+                    return Ok((None, newly_resolved));
                 };
                 let mut bubble_stmt = connection.prepare(BUBBLE_VALUES_SQL)?;
                 let mut subagent_stmt = connection.prepare(
                     "SELECT value FROM cursorDiskKV WHERE key = ?",
                 )?;
-                self.session_from_meta(
+                let (pair, _) = self.session_from_meta(
                     &mut bubble_stmt,
                     &mut subagent_stmt,
                     &meta,
                     &raw_bytes,
                     None,
-                )
+                    None,
+                )?;
+                Ok((pair, newly_resolved))
             })?;
+        if let (Some(comp_id), Some(before), Some(key), Some(store)) = (
+            newly_resolved_request.as_deref(),
+            &before_sig,
+            &key,
+            discovery_cache.as_mut(),
+        ) && let Some(after) = database_signature(&self.database)
+            && before.core == after.core
+        {
+            store.put_cursor_request_single(key, &after.full, id, comp_id);
+        }
         let session = session_pair.map(|(mut session, base_hash)| {
             let target_ids = HashSet::from([session.id.as_str()]);
             if let Some(directory) =
@@ -441,6 +593,7 @@ fn summarize_bubbles(
     id: &str,
     composer_model: Option<&str>,
     needs_title: bool,
+    mut request_map: Option<&mut HashMap<String, (i64, String)>>,
 ) -> crate::Result<(transcript::Summary, ContentHash)> {
     let start = format!("bubbleId:{id}:");
     let end = format!("bubbleId:{id};");
@@ -466,6 +619,16 @@ fn summarize_bubbles(
         if let Some(meta) =
             transcript::bubble_meta_from_slice(rowid, bytes, needs_title)
         {
+            if let (Some(map), Some(req_id)) =
+                (request_map.as_deref_mut(), meta.request_id.as_deref())
+            {
+                let replace = map
+                    .get(req_id)
+                    .is_none_or(|(best_rowid, _)| rowid > *best_rowid);
+                if replace {
+                    map.insert(req_id.to_owned(), (rowid, id.to_owned()));
+                }
+            }
             items.push(meta);
         }
     }
@@ -568,7 +731,7 @@ fn bubble_matches_request_id(bytes: &[u8], request: &str) -> bool {
 fn request_composer_raw(
     connection: &Connection,
     request: &str,
-) -> crate::Result<Option<(ComposerMeta, Vec<u8>)>> {
+) -> crate::Result<Option<(String, RawComposer)>> {
     let mut stmt = connection.prepare(
         "SELECT rowid, key, value FROM cursorDiskKV \
          WHERE key >= 'bubbleId:' AND key < 'bubbleId;' \
@@ -595,7 +758,8 @@ fn request_composer_raw(
         }
     }
     match best {
-        Some((_, composer_id)) => composer_raw(connection, &composer_id),
+        Some((_, composer_id)) => Ok(composer_raw(connection, &composer_id)?
+            .map(|pair| (composer_id, pair))),
         None => Ok(None),
     }
 }

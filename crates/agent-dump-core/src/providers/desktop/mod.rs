@@ -182,9 +182,73 @@ impl Provider for Desktop {
                 Timestamp::days_ago(days)?.as_millisecond(),
             )),
         };
-        self.with_database(&self.database, |connection| {
+        let provider_name = match self.kind {
+            Kind::DeepChat => "deepchat",
+            Kind::Cherry => "cherry",
+            Kind::MiniMax => "minimax",
+        };
+        let snap_query = match cutoff {
+            None => crate::providers::sqlite::cache::SnapshotQuery {
+                kind: crate::providers::sqlite::cache::WindowScopeKind::All,
+                cutoff: i64::MIN,
+                cutoff_is_ms: true,
+            },
+            Some(Cutoff::Created(ms)) => {
+                crate::providers::sqlite::cache::SnapshotQuery {
+                    kind: crate::providers::sqlite::cache::WindowScopeKind::Created,
+                    cutoff: ms,
+                    cutoff_is_ms: true,
+                }
+            }
+            Some(Cutoff::Updated(ms)) => {
+                crate::providers::sqlite::cache::SnapshotQuery {
+                    kind: crate::providers::sqlite::cache::WindowScopeKind::Updated,
+                    cutoff: ms,
+                    cutoff_is_ms: true,
+                }
+            }
+        };
+        let db_path = self.database.clone();
+        let before_sig =
+            crate::providers::sqlite::cache::database_signature(&db_path);
+        let key = crate::providers::sqlite::cache::db_key(&db_path);
+        let mut discovery_cache = if before_sig.is_some() && key.is_some() {
+            crate::providers::sqlite::cache::SqliteDiscoveryCache::open_for_sources(
+                std::slice::from_ref(&db_path),
+            )
+        } else {
+            None
+        };
+        if let (Some(sig), Some(key), Some(store)) =
+            (&before_sig, &key, &discovery_cache)
+            && let Some(sessions) =
+                store.get_snapshot(provider_name, key, &sig.full, snap_query)
+        {
+            return Ok(crate::providers::contract::Discovery::available(
+                sessions,
+            ));
+        }
+        let discovery = self.with_database(&db_path, |connection| {
             self.sessions(connection, None, cutoff)
-        })
+        })?;
+        if discovery.available
+            && discovery.failures.is_empty()
+            && let (Some(before), Some(key), Some(store)) =
+                (&before_sig, &key, discovery_cache.as_mut())
+            && let Some(after) =
+                crate::providers::sqlite::cache::database_signature(&db_path)
+            && before.core == after.core
+        {
+            store.put_snapshot(
+                provider_name,
+                key,
+                &after.full,
+                snap_query,
+                false,
+                &discovery.sessions,
+            );
+        }
+        Ok(discovery)
     }
 
     fn find(

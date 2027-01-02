@@ -1,3 +1,4 @@
+pub mod cache;
 pub mod connection;
 pub mod legacy;
 pub mod v2;
@@ -5,7 +6,8 @@ pub mod v2;
 use crate::compat::value::{json_object, string, text};
 use crate::providers::contract::{Provider, RawExport, Window};
 use crate::providers::sqlite::connection::{
-    ContentHash, Hasher64, Readers, has_column, has_table, rows, table_columns,
+    ConnectionMeta, ContentHash, Hasher64, Readers, has_column, has_table,
+    rows, table_columns,
 };
 use crate::session::timestamp::Timestamp;
 use crate::session::{Message, Part, Session, SessionData, epoch_seconds};
@@ -96,18 +98,31 @@ impl SqliteProvider {
     }
 
     fn layout(&self, connection: &Connection) -> crate::Result<Layout> {
-        let v2 =
-            self.kind == Kind::OpenCode && has_table(connection, "session_v2")?;
+        self.layout_with_meta(connection, None)
+    }
+
+    fn layout_with_meta(
+        &self,
+        connection: &Connection,
+        mut meta: Option<&mut ConnectionMeta>,
+    ) -> crate::Result<Layout> {
+        let mut table_exists = |name: &str| -> crate::Result<bool> {
+            match meta.as_deref_mut() {
+                Some(cache) => cache.has_table(connection, name),
+                None => has_table(connection, name),
+            }
+        };
+        let v2 = self.kind == Kind::OpenCode && table_exists("session_v2")?;
         if !v2 {
             return Ok(Layout {
                 v2,
                 legacy: Some(Legacy::All),
             });
         }
-        if !has_table(connection, "session")? {
+        if !table_exists("session")? {
             return Ok(Layout { v2, legacy: None });
         }
-        let state = if has_table(connection, "kv")? {
+        let state = if table_exists("kv")? {
             rows(
                 connection,
                 "SELECT value FROM kv WHERE key = 'migration.v1-v2'",
@@ -138,8 +153,21 @@ impl SqliteProvider {
         condition: &str,
         parameters: &[&dyn ToSql],
     ) -> crate::Result<Vec<Session>> {
+        Ok(self
+            .select_with_flags(connection, source, condition, parameters)?
+            .0)
+    }
+
+    fn select_with_flags(
+        &self,
+        connection: &Connection,
+        source: &Path,
+        condition: &str,
+        parameters: &[&dyn ToSql],
+    ) -> crate::Result<(Vec<Session>, bool)> {
         let layout = self.layout(connection)?;
         let mut sessions = Vec::new();
+        let mut has_parent_children = false;
         if layout.v2 {
             let v2_rows = query_v2_rows(connection, condition, parameters)?;
             let selected = if condition == "1" {
@@ -218,6 +246,9 @@ impl SqliteProvider {
                 None
             };
             let include_descendants = !layout.v2;
+            if include_descendants && !children_map.is_empty() {
+                has_parent_children = true;
+            }
             for row in legacy_rows {
                 sessions.extend(listed(
                     &row,
@@ -230,16 +261,17 @@ impl SqliteProvider {
             }
         }
         sessions.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-        Ok(sessions)
+        Ok((sessions, has_parent_children))
     }
 
     fn read_session(
         &self,
         connection: &Connection,
+        meta: &mut ConnectionMeta,
         session: &Session,
         diagnostics: &mut crate::providers::contract::DiagnosticSink<'_>,
     ) -> crate::Result<SessionData> {
-        let layout = self.layout(connection)?;
+        let layout = self.layout_with_meta(connection, Some(meta))?;
         if layout.v2 {
             if let Some(row) = rows(
                 connection,
@@ -249,8 +281,10 @@ impl SqliteProvider {
             .into_iter()
             .next()
             {
-                return crate::providers::sqlite::v2::read(
-                    connection, session, &row,
+                let lookup =
+                    v2::SessionPartLookup::detect_cached(connection, meta)?;
+                return crate::providers::sqlite::v2::read_with_lookup(
+                    connection, session, &row, lookup,
                 );
             }
         } else if session.source_metadata["schema"] == "v2" {
@@ -286,10 +320,12 @@ impl SqliteProvider {
                 format!("{name} session is missing: {}", session.id).into()
             );
         }
+        let include_descendants = !layout.v2
+            && meta.legacy_session_has_children(connection, &session.id)?;
         crate::providers::sqlite::legacy::read(
             connection,
             session,
-            !layout.v2,
+            include_descendants,
             diagnostics,
         )
     }
@@ -716,23 +752,76 @@ impl Provider for SqliteProvider {
                 Timestamp::days_ago(days)?.as_millisecond(),
             )),
         };
-        self.readers
-            .read(&path, |connection| match cutoff {
-                Some(Cutoff::Created(cutoff)) => self.select(
+        let provider_name = match self.kind {
+            Kind::OpenCode => "opencode",
+            Kind::ZCode => "zcode",
+        };
+        let snap_query = match cutoff {
+            None => cache::SnapshotQuery {
+                kind: cache::WindowScopeKind::All,
+                cutoff: i64::MIN,
+                cutoff_is_ms: true,
+            },
+            Some(Cutoff::Created(ms)) => cache::SnapshotQuery {
+                kind: cache::WindowScopeKind::Created,
+                cutoff: ms,
+                cutoff_is_ms: true,
+            },
+            Some(Cutoff::Updated(ms)) => cache::SnapshotQuery {
+                kind: cache::WindowScopeKind::Updated,
+                cutoff: ms,
+                cutoff_is_ms: true,
+            },
+        };
+        let before_sig = cache::database_signature(&path);
+        let key = cache::db_key(&path);
+        let mut discovery_cache = if before_sig.is_some() && key.is_some() {
+            cache::SqliteDiscoveryCache::open_for_sources(std::slice::from_ref(
+                &path,
+            ))
+        } else {
+            None
+        };
+        if let (Some(sig), Some(key), Some(store)) =
+            (&before_sig, &key, &discovery_cache)
+            && let Some(sessions) =
+                store.get_snapshot(provider_name, key, &sig.full, snap_query)
+        {
+            return Ok(crate::providers::contract::Discovery::available(
+                sessions,
+            ));
+        }
+        let (sessions, has_parent_children) =
+            self.readers.read(&path, |connection| match cutoff {
+                Some(Cutoff::Created(cutoff)) => self.select_with_flags(
                     connection,
                     &path,
                     "s.time_created >= ?",
                     &[&cutoff],
                 ),
-                Some(Cutoff::Updated(cutoff)) => self.select(
+                Some(Cutoff::Updated(cutoff)) => self.select_with_flags(
                     connection,
                     &path,
                     "COALESCE(s.time_updated, s.time_created) >= ?",
                     &[&cutoff],
                 ),
-                None => self.select(connection, &path, "1", &[]),
-            })
-            .map(crate::providers::contract::Discovery::available)
+                None => self.select_with_flags(connection, &path, "1", &[]),
+            })?;
+        if let (Some(before), Some(key), Some(store)) =
+            (&before_sig, &key, discovery_cache.as_mut())
+            && let Some(after) = cache::database_signature(&path)
+            && before.core == after.core
+        {
+            store.put_snapshot(
+                provider_name,
+                key,
+                &after.full,
+                snap_query,
+                has_parent_children,
+                &sessions,
+            );
+        }
+        Ok(crate::providers::contract::Discovery::available(sessions))
     }
 
     fn find(
@@ -809,9 +898,10 @@ impl Provider for SqliteProvider {
             )
             .into());
         }
-        self.readers.read(&session.source_path, |connection| {
-            self.read_session(connection, session, diagnostics)
-        })
+        self.readers
+            .read_with_meta(&session.source_path, |connection, meta| {
+                self.read_session(connection, meta, session, diagnostics)
+            })
     }
 
     fn search_roots(

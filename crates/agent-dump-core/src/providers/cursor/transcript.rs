@@ -573,6 +573,7 @@ pub struct BubbleMeta {
     pub model: Option<String>,
     pub has_visible: bool,
     pub title_candidate: Option<String>,
+    pub request_id: Option<String>,
 }
 
 pub struct SummaryBuilder {
@@ -668,12 +669,17 @@ fn bubble_meta_from_value(
     let title_candidate = (needs_title && has_text && !is_assistant)
         .then(|| super::title_line(&body))
         .flatten();
+    let request_id = bubble["requestId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     BubbleMeta {
         rowid,
         is_internal,
         model,
         has_visible: has_text || has_tool(&bubble["toolFormerData"]),
         title_candidate,
+        request_id,
     }
 }
 
@@ -965,11 +971,20 @@ impl<'de> serde::de::Visitor<'de> for BubbleMetaVisitor {
         let mut title_candidate = None;
         let mut has_tool = false;
         let mut is_assistant = false;
+        let mut request_id = None;
 
         while let Some(key) =
             map.next_key_seed(crate::providers::serde_stream::KeySeed)?
         {
             match key.as_ref() {
+                "requestId" => {
+                    request_id = map
+                        .next_value_seed(
+                            crate::providers::serde_stream::OptStrSeed,
+                        )?
+                        .filter(|s| !s.is_empty())
+                        .map(std::borrow::Cow::into_owned);
+                }
                 "eventType" | "kind" | "subtype" | "name" => {
                     if let Some(s) = map.next_value_seed(
                         crate::providers::serde_stream::OptStrSeed,
@@ -1014,6 +1029,7 @@ impl<'de> serde::de::Visitor<'de> for BubbleMetaVisitor {
             model,
             has_visible: has_text || has_tool,
             title_candidate,
+            request_id,
         })
     }
 }

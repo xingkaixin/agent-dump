@@ -1271,3 +1271,51 @@ fn desktop_per_session_fingerprints_invalidate_only_edited_session_in_both_cache
         1
     );
 }
+
+#[test]
+fn minimax_untitled_prompt_fallback_skips_automated_and_matches_full_read() {
+    let (_dir, mut provider, _, _) = fixture(Kind::MiniMax);
+    let now_ms = Timestamp::now().as_millisecond();
+    let conn = Connection::open(&provider.database).unwrap();
+    conn.execute_batch(&format!(
+        r#"DELETE FROM local_runtime_sessions;
+        DELETE FROM local_runtime_message_rows;
+        INSERT INTO local_runtime_sessions VALUES
+          ('mm-cron-first', 3, 'pi-agent', 'visible', 'conversation', 0, '', '/work/p', NULL, {now_ms}, {now_ms}, '{{}}'),
+          ('mm-role-override', 3, 'pi-agent', 'visible', 'conversation', 0, '   ', '/work/p', NULL, {now_ms}, {now_ms}, '{{}}'),
+          ('mm-only-auto', 3, 'pi-agent', 'visible', 'conversation', 0, NULL, '/work/fallback-dir', NULL, {now_ms}, {now_ms}, '{{}}');
+        INSERT INTO local_runtime_message_rows VALUES
+          (1, 'mm-cron-first', 'm1', 'user', 't1', 'cron', {now_ms}, '{{"msg_id":"m1","role":"user","msg_content":"Cron noise"}}'),
+          (2, 'mm-cron-first', 'm2', 'user', 't1', 'agent', {now_ms}, '{{"msg_id":"m2","role":"user","msg_content":"<permission-response>ok"}}'),
+          (3, 'mm-cron-first', 'm3', 'user', 't1', 'agent', {now_ms}, '{{"msg_id":"m3","role":"user","kind":"compaction","msg_content":"Kind noise"}}'),
+          (4, 'mm-cron-first', 'm4', 'user', 't1', 'agent', {now_ms}, '{{"msg_id":"m4","role":"user","msg_content":"Real user question"}}'),
+          (5, 'mm-cron-first', 'm5', 'assistant', 't1', 'agent', {now_ms}, '{{"msg_id":"m5","role":"assistant","msg_content":"Huge assistant answer"}}'),
+          (6, 'mm-role-override', 'r1', 'assistant', 't2', 'agent', {now_ms}, '{{"msg_id":"r1","role":"user","msg_content":"Override role title"}}'),
+          (7, 'mm-only-auto', 'a1', 'user', 't3', 'system', {now_ms}, '{{"msg_id":"a1","role":"user","msg_content":"System prompt"}}');"#
+    ))
+    .unwrap();
+
+    for indexed in [false, true] {
+        if indexed {
+            conn.execute(
+                "CREATE INDEX idx_mm_rows_sid ON local_runtime_message_rows(session_id, id)",
+                [],
+            )
+            .unwrap();
+        }
+        let discovered = provider
+            .discover(Window::All, &mut |_| Ok(()))
+            .unwrap()
+            .sessions;
+        assert_eq!(discovered.len(), 3);
+        let by_id: std::collections::HashMap<&str, &Session> =
+            discovered.iter().map(|s| (s.id.as_str(), s)).collect();
+        assert_eq!(by_id["mm-cron-first"].title, "Real user question");
+        assert_eq!(by_id["mm-role-override"].title, "Override role title");
+        assert_eq!(by_id["mm-only-auto"].title, "fallback-dir");
+        for session in &discovered {
+            let full = provider.read(session, false, &mut |_| Ok(())).unwrap();
+            assert_eq!(session.title, full.title, "session {}", session.id);
+        }
+    }
+}

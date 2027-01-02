@@ -293,7 +293,28 @@ fn indexed_scoped(
         }
         return Ok(selection);
     }
-    for result in index.search_with_facets(text, query, &keys)? {
+    let exact_times =
+        (query.limit.is_some() && query.roles.is_none()).then(|| {
+            positions
+                .iter()
+                .map(|((provider, id), &(g, s))| {
+                    let session = &groups[g].sessions[s];
+                    (
+                        (provider.as_str(), id.as_str()),
+                        (
+                            session.updated_at.as_microsecond(),
+                            session.created_at.as_microsecond(),
+                        ),
+                    )
+                })
+                .collect::<HashMap<_, _>>()
+        });
+    for result in index.search_with_facets_and_times(
+        text,
+        query,
+        &keys,
+        exact_times.as_ref(),
+    )? {
         if let Some(&(group, session)) =
             positions.get(&(result.provider, result.id))
         {

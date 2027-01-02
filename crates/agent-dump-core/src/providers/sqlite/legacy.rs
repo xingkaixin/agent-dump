@@ -1103,6 +1103,8 @@ fn add_usage(stats: &mut Stats, cost: f64, tokens: &Map<String, Value>) {
     }
 }
 
+const DESCENDANT_USAGE_SQL: &str = "WITH RECURSIVE desc_tree(id) AS (         SELECT id FROM session WHERE parent_id = ?1 AND id <> ?1         UNION         SELECT s.id FROM desc_tree d CROSS JOIN session s ON s.parent_id = d.id         WHERE s.id <> ?1      )      SELECT CASE WHEN typeof(m.data) = 'text' THEN m.data END AS data      FROM desc_tree d CROSS JOIN message m ON m.session_id = d.id";
+
 fn descendant_usage(
     connection: &Connection,
     id: &str,
@@ -1111,16 +1113,9 @@ fn descendant_usage(
     if !has_column(connection, "session", "parent_id")? {
         return Ok(());
     }
-    let mut stmt = connection.prepare(
-        "WITH RECURSIVE desc_tree(id) AS ( \
-            SELECT id FROM session WHERE parent_id = ?1 AND id <> ?1 \
-            UNION \
-            SELECT s.id FROM session s JOIN desc_tree d ON s.parent_id = d.id \
-            WHERE s.id <> ?1 \
-         ) \
-         SELECT CASE WHEN typeof(m.data) = 'text' THEN m.data END AS data \
-         FROM message m JOIN desc_tree d ON m.session_id = d.id",
-    )?;
+    // CROSS JOIN pins desc_tree on the outer loop so SQLite probes message via
+    // message_session_idx instead of full-scanning message for every session.
+    let mut stmt = connection.prepare(DESCENDANT_USAGE_SQL)?;
     let mut rows = stmt.query([id])?;
     while let Some(row) = rows.next()? {
         let ValueRef::Text(bytes) = row.get_ref(0)? else {
@@ -1262,4 +1257,48 @@ fn tool(data: &Value, time: i64) -> Option<Part> {
 
 fn object(value: &Value) -> Map<String, Value> {
     value.as_object().cloned().unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn descendant_usage_query_plan_probes_message_index_instead_of_scanning() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT);
+             CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT);
+             CREATE INDEX message_session_idx ON message(session_id);
+             INSERT INTO session VALUES ('root', NULL), ('child', 'root'), ('leaf', NULL);
+             INSERT INTO message VALUES ('m1', 'child', '{"cost":0.25,"tokens":{"input":10,"output":5}}');"#
+        )
+        .unwrap();
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {DESCENDANT_USAGE_SQL}"))
+            .unwrap();
+        let plan: Vec<String> = stmt
+            .query_map(["root"], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(
+            plan.iter().any(|line| {
+                line.contains("SEARCH m USING INDEX message_session_idx")
+            }),
+            "expected index search on message_session_idx, got: {plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|line| line.contains("SCAN m")),
+            "unexpected full scan of message: {plan:?}"
+        );
+
+        let mut stats = Stats {
+            total_cost: serde_json::Number::from_f64(0.0).unwrap(),
+            ..Stats::default()
+        };
+        descendant_usage(&conn, "root", &mut stats).unwrap();
+        assert_eq!(stats.input_tokens(), 10);
+        assert_eq!(stats.output_tokens(), 5);
+    }
 }
