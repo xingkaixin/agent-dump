@@ -1674,6 +1674,235 @@ const fn is_printable_ascii(b: u8) -> bool {
     b >= 0x20 && b <= 0x7e
 }
 
+#[inline]
+const fn all_printable_ascii_u64(w: u64) -> bool {
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const LO_SPACE: u64 = 0x2020_2020_2020_2020;
+    const ONE: u64 = 0x0101_0101_0101_0101;
+    // All 8 bytes lie in 0x20..=0x7e iff none has bit 7 set, none borrows on -0x20,
+    // and none overflows into bit 7 on +1 (rejecting 0x7f).
+    ((w | w.wrapping_sub(LO_SPACE) | w.wrapping_add(ONE)) & HI) == 0
+}
+
+#[inline]
+const fn zero_byte_mask_u64(x: u64) -> u64 {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    x.wrapping_sub(LO) & !x & HI
+}
+
+#[inline]
+const fn all_definitely_safe_u64(w: u64) -> bool {
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const LO_SPACE: u64 = 0x2020_2020_2020_2020;
+    // Rejects any byte < 0x20 (without cross-byte borrow since w|HI >= 0x80),
+    // 0x7f, or UTF-8 lead bytes 0xC2/0xD8/0xE2 that can start unsafe_body_char.
+    let low_ctrl = !(w | HI).wrapping_sub(LO_SPACE) & !w & HI;
+    (low_ctrl
+        | zero_byte_mask_u64(w ^ 0x7F7F_7F7F_7F7F_7F7F)
+        | zero_byte_mask_u64(w ^ 0xC2C2_C2C2_C2C2_C2C2)
+        | zero_byte_mask_u64(w ^ 0xD8D8_D8D8_D8D8_D8D8)
+        | zero_byte_mask_u64(w ^ 0xE2E2_E2E2_E2E2_E2E2))
+        == 0
+}
+
+#[inline]
+fn scan_printable_ascii(bytes: &[u8], start: usize, limit: usize) -> usize {
+    let mut i = start;
+    while i + 8 <= limit {
+        let w = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
+        if !all_printable_ascii_u64(w) {
+            break;
+        }
+        i += 8;
+    }
+    while i < limit && is_printable_ascii(bytes[i]) {
+        i += 1;
+    }
+    i
+}
+
+#[inline]
+fn char_display_width(c: char) -> usize {
+    if c <= '\x7f' {
+        usize::from(c >= ' ' && c != '\x7f')
+    } else if ('\u{4E00}'..='\u{9FFF}').contains(&c)
+        || ('\u{FF01}'..='\u{FF60}').contains(&c)
+    {
+        2
+    } else {
+        c.width().unwrap_or(0)
+    }
+}
+
+#[inline]
+fn unsafe_byte_len(bytes: &[u8], i: usize) -> usize {
+    let b = bytes[i];
+    if b < 0x80 {
+        usize::from(!((b >= 0x20 && b != 0x7f) || b == b'\t' || b == b'\n'))
+    } else if i + 1 < bytes.len()
+        && ((b == 0xC2 && (0x80..=0x9F).contains(&bytes[i + 1]))
+            || (b == 0xD8 && bytes[i + 1] == 0x9C))
+    {
+        2
+    } else if b == 0xE2
+        && i + 2 < bytes.len()
+        && ((bytes[i + 1] == 0x80
+            && (bytes[i + 2] == 0x8E
+                || bytes[i + 2] == 0x8F
+                || (0xAA..=0xAE).contains(&bytes[i + 2])))
+            || (bytes[i + 1] == 0x81 && (0xA6..=0xA9).contains(&bytes[i + 2])))
+    {
+        3
+    } else {
+        0
+    }
+}
+
+fn extract_split_window(
+    raw: &str,
+    limit: usize,
+    u_start: usize,
+    u_end: usize,
+    need: usize,
+    window_buf: &mut String,
+) -> (usize, usize) {
+    let mut left_start = u_start;
+    let mut left_count = 0usize;
+    for (rel_idx, ch) in raw[..u_start].char_indices().rev() {
+        if ch == '\n' || unsafe_body_char(ch) {
+            break;
+        }
+        left_start = rel_idx;
+        left_count += 1;
+        if left_count == need {
+            break;
+        }
+    }
+    window_buf.clear();
+    window_buf.push_str(&raw[left_start..u_start]);
+    let mut right_end = u_end;
+    let mut right_count = 0usize;
+    for (rel_idx, ch) in raw[u_end..limit].char_indices() {
+        if ch == '\n' {
+            break;
+        }
+        right_end = u_end + rel_idx + ch.len_utf8();
+        if unsafe_body_char(ch) {
+            continue;
+        }
+        window_buf.push(ch);
+        right_count += 1;
+        if right_count == need {
+            break;
+        }
+    }
+    (left_start, right_end)
+}
+
+const fn ascii_fold_byte(c: char) -> Option<u8> {
+    if c.is_ascii() {
+        Some((c as u8).to_ascii_lowercase())
+    } else {
+        match c {
+            'İ' | 'ı' => Some(b'i'),
+            'K' => Some(b'k'),
+            'ſ' => Some(b's'),
+            _ => None,
+        }
+    }
+}
+
+// Necessary condition for stripping interior unsafe chars to synthesize a literal:
+// the safe bytes immediately flanking an interior unsafe run must match an
+// adjacent pair in some literal under TextQuery's Unicode simple case folding.
+struct SplitPairFilter {
+    left_mask: u128,
+    right_mask: u128,
+    left_allows_non_ascii: bool,
+    right_allows_non_ascii: bool,
+    ascii_pairs: Vec<(u8, u8)>,
+    max_lit_chars: usize,
+}
+
+impl SplitPairFilter {
+    fn from_finder(finder: &TextQuery) -> Self {
+        let mut left_mask = 0u128;
+        let mut right_mask = 0u128;
+        let mut left_allows_non_ascii = false;
+        let mut right_allows_non_ascii = false;
+        let mut ascii_pairs = Vec::new();
+        let mut max_lit_chars = 0usize;
+
+        for literal in &finder.literals {
+            let mut prev: Option<char> = None;
+            let mut count = 0usize;
+            for ch in literal.chars() {
+                count += 1;
+                if let Some(p) = prev {
+                    let lf = ascii_fold_byte(p);
+                    let rf = ascii_fold_byte(ch);
+                    if let Some(b) = lf {
+                        left_mask |= 1u128 << b;
+                    }
+                    if let Some(b) = rf {
+                        right_mask |= 1u128 << b;
+                    }
+                    if !p.is_ascii() || matches!(lf, Some(b'i' | b'k' | b's')) {
+                        left_allows_non_ascii = true;
+                    }
+                    if !ch.is_ascii() || matches!(rf, Some(b'i' | b'k' | b's'))
+                    {
+                        right_allows_non_ascii = true;
+                    }
+                    if let (Some(lb), Some(rb)) = (lf, rf)
+                        && !ascii_pairs.contains(&(lb, rb))
+                    {
+                        ascii_pairs.push((lb, rb));
+                    }
+                }
+                prev = Some(ch);
+            }
+            max_lit_chars = max_lit_chars.max(count);
+        }
+
+        Self {
+            left_mask,
+            right_mask,
+            left_allows_non_ascii,
+            right_allows_non_ascii,
+            ascii_pairs,
+            max_lit_chars,
+        }
+    }
+
+    #[inline]
+    fn may_join(&self, left_byte: u8, right_byte: u8) -> bool {
+        if left_byte < 0x80 {
+            let lb = left_byte.to_ascii_lowercase();
+            if (self.left_mask & (1u128 << lb)) == 0 {
+                return false;
+            }
+            if right_byte < 0x80 {
+                let rb = right_byte.to_ascii_lowercase();
+                if (self.right_mask & (1u128 << rb)) == 0 {
+                    return false;
+                }
+                return self.ascii_pairs.contains(&(lb, rb));
+            }
+            return self.right_allows_non_ascii;
+        }
+        if !self.left_allows_non_ascii {
+            return false;
+        }
+        if right_byte < 0x80 {
+            let rb = right_byte.to_ascii_lowercase();
+            return (self.right_mask & (1u128 << rb)) != 0;
+        }
+        self.right_allows_non_ascii
+    }
+}
+
 const fn floor_char_boundary(s: &str, max: usize) -> usize {
     if max >= s.len() {
         return s.len();
@@ -1728,24 +1957,24 @@ impl LazyText {
         }
     }
 
-    fn index_next_block(&mut self, raw: &str, width: usize) -> bool {
-        if self.done {
-            return false;
-        }
-        let width = width.max(1);
-        let bytes = raw.as_bytes();
-        let block_start = self.indexed_byte;
+    fn try_index_ascii_single_line(
+        &mut self,
+        bytes: &[u8],
+        width: usize,
+        block_start: usize,
+    ) -> Result<(), Option<usize>> {
         let max_ascii_span = (BLOCK_MAX_ROWS * width).max(BLOCK_TARGET_BYTES);
         let ascii_limit = block_start
             .saturating_add(max_ascii_span)
             .min(self.effective_end);
-        let mut non_ascii = block_start;
-        while non_ascii < ascii_limit && is_printable_ascii(bytes[non_ascii]) {
-            non_ascii += 1;
-        }
+        let non_ascii = scan_printable_ascii(bytes, block_start, ascii_limit);
         if non_ascii > block_start {
+            let mut cr_end = non_ascii;
+            while cr_end < self.effective_end && bytes[cr_end] == b'\r' {
+                cr_end += 1;
+            }
             let at_line_end =
-                non_ascii == self.effective_end || bytes[non_ascii] == b'\n';
+                cr_end == self.effective_end || bytes[cr_end] == b'\n';
             if at_line_end && non_ascii - block_start > width {
                 let rows = (non_ascii - block_start).div_ceil(width);
                 self.blocks.push(TextBlock {
@@ -1756,15 +1985,15 @@ impl LazyText {
                     ascii_single_line: true,
                 });
                 self.indexed_rows += rows;
-                self.indexed_byte = if non_ascii < self.effective_end {
-                    non_ascii + 1
+                self.indexed_byte = if cr_end < self.effective_end {
+                    cr_end + 1
                 } else {
                     self.effective_end
                 };
                 if self.indexed_byte >= self.effective_end {
                     self.done = true;
                 }
-                return true;
+                return Ok(());
             }
             if !at_line_end && non_ascii - block_start >= width {
                 let mut rows = (non_ascii - block_start) / width;
@@ -1789,31 +2018,108 @@ impl LazyText {
                     });
                     self.indexed_rows += rows;
                     self.indexed_byte = end;
-                    return true;
+                    return Ok(());
                 }
             }
         }
+        Err((non_ascii < ascii_limit || non_ascii == self.effective_end)
+            .then_some(non_ascii))
+    }
 
+    fn index_next_block(&mut self, raw: &str, width: usize) -> bool {
+        if self.done {
+            return false;
+        }
+        let width = width.max(1);
+        let bytes = raw.as_bytes();
+        let block_start = self.indexed_byte;
+        let mut first_ascii_end =
+            match self.try_index_ascii_single_line(bytes, width, block_start) {
+                Ok(()) => return true,
+                Err(end) => end,
+            };
+        let max_inline_visible = BLOCK_MAX_ROWS * width;
         let mut pos = block_start;
         let mut block_end = block_start;
         let mut block_rows = 0usize;
-        while pos < self.effective_end {
+        'lines: while pos < self.effective_end {
             let line_start = pos;
-            let nl = bytes[line_start..self.effective_end]
-                .iter()
-                .position(|&b| b == b'\n');
-            let (line_end, next_pos) = match nl {
-                Some(rel) => (line_start + rel, line_start + rel + 1),
-                None => (self.effective_end, self.effective_end),
-            };
-            let pure_ascii = bytes[line_start..line_end]
-                .iter()
-                .all(|&b| is_printable_ascii(b));
-            if pure_ascii {
-                let line_rows = if line_start == line_end {
+            let mut i = first_ascii_end.take().unwrap_or_else(|| {
+                let limit = line_start
+                    .saturating_add(max_inline_visible + 1)
+                    .min(self.effective_end);
+                scan_printable_ascii(bytes, line_start, limit)
+            });
+            let mut visible_ascii = i - line_start;
+            if visible_ascii > max_inline_visible {
+                if block_rows > 0 {
+                    break 'lines;
+                }
+                let split_at = line_start + max_inline_visible;
+                self.blocks.push(TextBlock {
+                    byte_start: line_start,
+                    byte_end: split_at,
+                    row_start: self.indexed_rows,
+                    row_count: BLOCK_MAX_ROWS,
+                    ascii_single_line: true,
+                });
+                self.indexed_rows += BLOCK_MAX_ROWS;
+                self.indexed_byte = split_at;
+                return true;
+            }
+            let mut all_simple_ascii = true;
+            while i < self.effective_end {
+                let b = bytes[i];
+                if b == b'\n' {
+                    break;
+                }
+                if b < 0x80 && b != b'\t' {
+                    // Non-tab, non-LF ASCII control bytes (including \r and \x1b)
+                    // are stripped by safe_body and have zero display width.
+                    i += 1;
+                    if i < self.effective_end && is_printable_ascii(bytes[i]) {
+                        let run_limit = i
+                            .saturating_add(
+                                max_inline_visible - visible_ascii + 1,
+                            )
+                            .min(self.effective_end);
+                        let next = scan_printable_ascii(bytes, i, run_limit);
+                        let run = next - i;
+                        if visible_ascii + run > max_inline_visible {
+                            if block_rows > 0 {
+                                break 'lines;
+                            }
+                            let split_at =
+                                i + (max_inline_visible - visible_ascii);
+                            self.blocks.push(TextBlock {
+                                byte_start: line_start,
+                                byte_end: split_at,
+                                row_start: self.indexed_rows,
+                                row_count: BLOCK_MAX_ROWS,
+                                ascii_single_line: false,
+                            });
+                            self.indexed_rows += BLOCK_MAX_ROWS;
+                            self.indexed_byte = split_at;
+                            return true;
+                        }
+                        visible_ascii += run;
+                        i = next;
+                    }
+                } else {
+                    all_simple_ascii = false;
+                    break;
+                }
+            }
+            if all_simple_ascii {
+                let (line_end, next_pos) = if i < self.effective_end {
+                    (i, i + 1)
+                } else {
+                    (self.effective_end, self.effective_end)
+                };
+                let line_rows = if visible_ascii == 0 {
                     1
                 } else {
-                    (line_end - line_start).div_ceil(width)
+                    visible_ascii.div_ceil(width)
                 };
                 if block_rows > 0 && block_rows + line_rows > BLOCK_MAX_ROWS {
                     break;
@@ -1828,22 +2134,33 @@ impl LazyText {
                 }
                 continue;
             }
+            let nl = bytes[i..self.effective_end]
+                .iter()
+                .position(|&b| b == b'\n');
+            let (line_end, next_pos) = match nl {
+                Some(rel) => (i + rel, i + rel + 1),
+                None => (self.effective_end, self.effective_end),
+            };
             if block_rows > 0 && line_end - line_start > BLOCK_TARGET_BYTES {
                 break;
             }
-            let mut used = 0usize;
-            let mut has_chars = false;
-            let mut rows_in_line = 0usize;
-            for (idx, c) in raw[line_start..line_end].char_indices() {
+            let (mut rows_in_line, mut used, mut has_chars) =
+                if visible_ascii == 0 {
+                    (0, 0, false)
+                } else {
+                    let wraps = (visible_ascii - 1) / width;
+                    (wraps, visible_ascii - wraps * width, true)
+                };
+            for (idx, c) in raw[i..line_end].char_indices() {
                 if unsafe_body_char(c) {
                     continue;
                 }
-                let size = c.width().unwrap_or(0);
+                let size = char_display_width(c);
                 if used + size > width && has_chars {
                     rows_in_line += 1;
                     used = 0;
                     if block_rows == 0 && rows_in_line == BLOCK_MAX_ROWS {
-                        let split_at = line_start + idx;
+                        let split_at = i + idx;
                         self.blocks.push(TextBlock {
                             byte_start: line_start,
                             byte_end: split_at,
@@ -2008,32 +2325,103 @@ impl LazyText {
                 + raw[match_byte..].chars().next().map_or(1, char::len_utf8);
             search_from = next.max(match_end);
         }
-        // Fallback only if unsafe characters split a literal across bytes.
-        let has_unsafe =
-            raw[..self.effective_end].chars().any(unsafe_body_char);
-        if !has_unsafe {
+        self.find_first_split_match(raw, width, finder)
+    }
+
+    // Fallback only when interior unsafe bytes join safe chars into a literal.
+    fn find_first_split_match(
+        &mut self,
+        raw: &str,
+        width: usize,
+        finder: &TextQuery,
+    ) -> Option<usize> {
+        let filter = SplitPairFilter::from_finder(finder);
+        if filter.max_lit_chars <= 1 {
             return None;
         }
-        let mut bi = 0usize;
-        loop {
-            while !self.done && self.blocks.len() <= bi {
+        let bytes = raw.as_bytes();
+        let limit = self.effective_end;
+        let mut i = 0usize;
+        let mut window_buf = String::new();
+        let mut checked_up_to_block = 0usize;
+        while i < limit {
+            while i + 8 <= limit {
+                let w = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
+                if !all_definitely_safe_u64(w) {
+                    break;
+                }
+                i += 8;
+            }
+            if i >= limit {
+                break;
+            }
+            let b = bytes[i];
+            if is_printable_ascii(b)
+                || b == b'\n'
+                || b == b'\t'
+                || (b >= 0x80 && b != 0xC2 && b != 0xD8 && b != 0xE2)
+            {
+                i += 1;
+                continue;
+            }
+            let skip = unsafe_byte_len(bytes, i);
+            if skip == 0 {
+                i += 1;
+                continue;
+            }
+            let u_start = i;
+            i += skip;
+            while i < limit {
+                let next_skip = unsafe_byte_len(bytes, i);
+                if next_skip == 0 {
+                    break;
+                }
+                i += next_skip;
+            }
+            let u_end = i;
+            if u_start == 0
+                || u_end >= limit
+                || bytes[u_start - 1] == b'\n'
+                || bytes[u_end] == b'\n'
+                || !filter.may_join(bytes[u_start - 1], bytes[u_end])
+            {
+                continue;
+            }
+            let (left_start, right_end) = extract_split_window(
+                raw,
+                limit,
+                u_start,
+                u_end,
+                filter.max_lit_chars - 1,
+                &mut window_buf,
+            );
+            if finder.first_literal_span(&window_buf).is_none() {
+                continue;
+            }
+            while !self.done && self.indexed_byte < right_end {
                 self.index_next_block(raw, width);
             }
-            if bi >= self.blocks.len() {
-                return None;
-            }
-            if !self.blocks[bi].ascii_single_line {
-                let row_start = self.blocks[bi].row_start;
-                let rows = self.block_rows(raw, width, bi);
-                if let Some(local) = rows
-                    .iter()
-                    .position(|line| finder.first_literal_span(line).is_some())
-                {
-                    return Some(row_start + local);
+            let mut bi = self
+                .blocks
+                .partition_point(|b| b.byte_end <= left_start)
+                .max(checked_up_to_block);
+            while bi < self.blocks.len()
+                && self.blocks[bi].byte_start < right_end
+            {
+                if !self.blocks[bi].ascii_single_line {
+                    let row_start = self.blocks[bi].row_start;
+                    let rows = self.block_rows(raw, width, bi);
+                    if let Some(local) = rows.iter().position(|line| {
+                        finder.first_literal_span(line).is_some()
+                    }) {
+                        return Some(row_start + local);
+                    }
                 }
+                bi += 1;
             }
-            bi += 1;
+            checked_up_to_block = bi;
         }
+        None
     }
 }
 
@@ -5982,6 +6370,93 @@ mod tests {
         };
         assert_eq!(lazy.tool_json_lru.len(), 1);
         assert!(lazy.tool_json_bytes <= MAX_CACHED_TOOL_JSON_BYTES);
+    }
+
+    #[test]
+    fn lazy_text_crlf_ansi_and_split_match_match_legacy_wrap() {
+        for c in ('\u{4E00}'..='\u{9FFF}').chain('\u{FF01}'..='\u{FF60}') {
+            assert_eq!(char_display_width(c), c.width().unwrap_or(0));
+            assert!(!unsafe_body_char(c));
+        }
+        for b in 0u8..=255 {
+            let word = u64::from_ne_bytes([b; 8]);
+            let expected_safe = is_printable_ascii(b)
+                || (b >= 0x80 && b != 0xC2 && b != 0xD8 && b != 0xE2);
+            assert_eq!(
+                all_definitely_safe_u64(word),
+                expected_safe,
+                "b={b:#x}"
+            );
+        }
+        let long_crlf = format!("{}\r\n", "abcdefghij".repeat(6000));
+        let long_ansi = format!("\x1b[31m{}\x1b[0m\r\n", "xy".repeat(2500));
+        let ansi_combining = format!(
+            "head\r\n{}\u{0301}tail\r\n",
+            "\x1b".to_owned() + &"a".repeat(BLOCK_MAX_ROWS * 5)
+        );
+        let mut multi_crlf = String::new();
+        for i in 0..600 {
+            use std::fmt::Write as _;
+            let _ =
+                write!(multi_crlf, "\x1b[32mline-{i}\x1b[0m: alpha beta\r\n");
+        }
+        let wrap_cases: [&str; 8] = [
+            "\r\n",
+            "\r\n\r\n",
+            "hello\r\nworld\r\n",
+            "hello\r\r\nworld\r",
+            "\x1b\r\x07\nnext\r\n",
+            &long_crlf,
+            &long_ansi,
+            &ansi_combining,
+        ];
+        for width in [1, 2, 3, 5, 17, 60] {
+            for case in wrap_cases {
+                let expected = wrap(&render::safe_body(case), width);
+                let mut lazy = LazyText::new(case);
+                assert_eq!(lazy.total_rows(case, width), expected.len());
+                let actual: Vec<String> = (0..expected.len())
+                    .map(|i| lazy.row_text(case, width, i).unwrap())
+                    .collect();
+                assert_eq!(actual, expected, "width={width}");
+            }
+        }
+        for width in [5, 17, 60] {
+            let expected = wrap(&render::safe_body(&multi_crlf), width);
+            let mut lazy = LazyText::new(&multi_crlf);
+            assert_eq!(lazy.total_rows(&multi_crlf, width), expected.len());
+            for i in [0, 1, expected.len() / 2, expected.len() - 1] {
+                assert_eq!(
+                    lazy.row_text(&multi_crlf, width, i).unwrap(),
+                    expected[i]
+                );
+            }
+        }
+
+        let match_cases: [(&str, &str); 11] = [
+            (&multi_crlf, "missing_needle"),
+            ("line0\r\nnee\rdle\r\n", "needle"),
+            ("prefix\nfoo n\re\x1be\u{200e}d\u{202e}le bar\n", "needle"),
+            ("\x1b[31m中文\x1b[0m\r\n\x1b[32m测试\x1b[0m\r\n", "needle"),
+            ("头\n中\x1b文\u{200e}测试\n尾", "中文测试"),
+            ("row0\nİ\x1btem\n", "item"),
+            ("row0\nı\x1btem\n", "item"),
+            ("row0\n\u{212a}\x1belvin\n", "kelvin"),
+            ("row0\nſ\x1btart\n", "start"),
+            ("xxnee\rdle\nok nee\rdle", "needle"),
+            ("a\x1bb\r\nc\x1bd", "x"),
+        ];
+        for width in [4, 6, 17, 60] {
+            for (raw, query) in match_cases {
+                let finder = TextQuery::new(query, Mode::Terms);
+                let expected = wrap(&render::safe_body(raw), width)
+                    .iter()
+                    .position(|line| finder.first_literal_span(line).is_some());
+                let mut lazy = LazyText::new(raw);
+                let actual = lazy.find_first_match(raw, width, &finder);
+                assert_eq!(actual, expected, "query={query:?} width={width}");
+            }
+        }
     }
 
     #[test]
