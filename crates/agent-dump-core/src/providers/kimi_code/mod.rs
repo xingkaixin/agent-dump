@@ -315,10 +315,62 @@ impl Provider for KimiCode {
         _diagnostics: &mut crate::providers::contract::DiagnosticSink<'_>,
     ) -> crate::Result<crate::providers::contract::Lookup> {
         self.work_dirs = None;
-        let files = self.files()?;
+        self.roots.select()?;
+        let Some(base) = self.roots.base.clone() else {
+            return Ok(crate::providers::contract::Lookup::default());
+        };
+        let mut candidates: Vec<(&str, &str)> = Vec::new();
+        if file_sessions::is_safe_path_segment(id) {
+            candidates.push((id, MAIN_AGENT));
+        }
+        for (dot_idx, _) in id.match_indices('.') {
+            let sid = &id[..dot_idx];
+            let aid = &id[dot_idx + 1..];
+            if aid != MAIN_AGENT
+                && file_sessions::is_safe_path_segment(sid)
+                && file_sessions::is_safe_path_segment(aid)
+            {
+                candidates.push((sid, aid));
+            }
+        }
+        // Session IDs are strictly determined by <bucket>/<sid>/agents/<aid>/wire.jsonl.
+        if candidates.is_empty() {
+            return Ok(crate::providers::contract::Lookup::default());
+        }
+        let entries = match std::fs::read_dir(&base) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(crate::providers::contract::Lookup::default());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let mut files = SourceFiles::default();
+        for entry in entries {
+            match entry {
+                Ok(entry) => {
+                    let bucket = entry.path();
+                    for &(sid, aid) in &candidates {
+                        let session_dir = bucket.join(sid);
+                        let wire_path =
+                            session_dir.join(AGENTS_DIR).join(aid).join(WIRE);
+                        if wire_path.is_file()
+                            && session_dir.join(STATE).is_file()
+                        {
+                            files.paths.push(wire_path);
+                        }
+                    }
+                }
+                Err(error) => files.failures.push(
+                    crate::providers::contract::SessionFailure {
+                        source: crate::storage::source_io::path_text(&base),
+                        error: error.into(),
+                    },
+                ),
+            }
+        }
         file_sessions::find_cached(
             "kimi-code",
-            self.roots.base.clone().as_deref(),
+            Some(&base),
             files,
             id,
             |path| wire_parts(path).is_some_and(|parts| matches_id(&parts, id)),

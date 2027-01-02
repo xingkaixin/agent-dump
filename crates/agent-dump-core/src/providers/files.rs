@@ -27,6 +27,13 @@ pub struct SourceFiles {
     pub failures: Vec<SessionFailure>,
 }
 
+pub fn is_safe_path_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && !segment.contains(['/', '\\', '\0'])
+}
+
 pub fn environment_root(
     variable: &str,
     default: &str,
@@ -172,11 +179,33 @@ impl SourceRoots {
         };
         files(base, depth, accept)
     }
+
+    pub fn files_filtered(
+        &mut self,
+        depth: Option<usize>,
+        enter_dir: impl Fn(&walkdir::DirEntry) -> bool,
+        accept: impl Fn(&Path, &Path) -> bool,
+    ) -> crate::Result<SourceFiles> {
+        self.select()?;
+        let Some(base) = &self.base else {
+            return Ok(SourceFiles::default());
+        };
+        files_filtered(base, depth, enter_dir, accept)
+    }
 }
 
 pub fn files(
     base: &Path,
     depth: Option<usize>,
+    accept: impl Fn(&Path, &Path) -> bool,
+) -> crate::Result<SourceFiles> {
+    files_filtered(base, depth, |_| true, accept)
+}
+
+pub fn files_filtered(
+    base: &Path,
+    depth: Option<usize>,
+    enter_dir: impl Fn(&walkdir::DirEntry) -> bool,
     accept: impl Fn(&Path, &Path) -> bool,
 ) -> crate::Result<SourceFiles> {
     if !base.exists() {
@@ -187,7 +216,9 @@ pub fn files(
         walker = walker.max_depth(depth);
     }
     let mut files = SourceFiles::default();
-    for entry in walker {
+    for entry in walker.into_iter().filter_entry(|entry| {
+        entry.depth() == 0 || !entry.file_type().is_dir() || enter_dir(entry)
+    }) {
         match entry {
             Ok(entry) => {
                 if !entry.file_type().is_dir() && accept(entry.path(), base) {
@@ -208,12 +239,6 @@ pub fn files(
     Ok(files)
 }
 
-enum Probe {
-    Pruned,
-    Candidate(CacheCandidate),
-    Uncached,
-}
-
 fn default_prune(
     prune_mtime: bool,
     metadata: &std::fs::Metadata,
@@ -225,25 +250,6 @@ fn default_prune(
             .ok()
             .and_then(|time| Timestamp::try_from(time).ok())
             .is_some_and(|modified| modified < since)
-}
-
-fn probe(
-    path: &Path,
-    since: Option<Timestamp>,
-    should_prune: &(impl Fn(&Path, &std::fs::Metadata, Timestamp) -> bool + Sync),
-    fingerprinter: &Fingerprinter,
-) -> Probe {
-    let Ok(metadata) = path.metadata() else {
-        return Probe::Uncached;
-    };
-    if let Some(since) = since
-        && should_prune(path, &metadata, since)
-    {
-        return Probe::Pruned;
-    }
-    fingerprinter
-        .fingerprint(path, &metadata)
-        .map_or(Probe::Uncached, Probe::Candidate)
 }
 
 pub fn discover<S: Send>(
@@ -272,10 +278,15 @@ pub fn discover_with_prune<S: Send>(
     scan: impl Fn(&Path) -> crate::Result<S> + Sync,
     parse: impl FnMut(&Path, S, Option<Timestamp>) -> crate::Result<Option<Session>>,
 ) -> crate::Result<Discovery> {
-    let cache = (!files.paths.is_empty())
-        .then(|| DiscoveryCache::open_for_paths(&files.paths))
-        .flatten();
-    discover_impl(provider, files, window, cache, should_prune, scan, parse)
+    discover_impl(
+        provider,
+        files,
+        window,
+        DiscoveryCache::open_for_paths,
+        should_prune,
+        scan,
+        parse,
+    )
 }
 
 #[allow(dead_code)]
@@ -303,18 +314,59 @@ pub fn discover_with_cache<S: Send>(
         provider,
         files,
         window,
-        cache,
+        |_| cache,
         |_, metadata, since| default_prune(prune_mtime, metadata, since),
         scan,
         parse,
     )
 }
 
+fn stat_and_filter(
+    paths: Vec<PathBuf>,
+    since: Option<Timestamp>,
+    should_prune: &(impl Fn(&Path, &std::fs::Metadata, Timestamp) -> bool + Sync),
+) -> (Vec<PathBuf>, Vec<Option<std::fs::Metadata>>) {
+    let check = |path: &Path| -> Option<Option<std::fs::Metadata>> {
+        let Ok(meta) = path.metadata() else {
+            return Some(None);
+        };
+        if let Some(since) = since
+            && should_prune(path, &meta, since)
+        {
+            return None;
+        }
+        Some(Some(meta))
+    };
+    let mut surviving_paths = Vec::with_capacity(paths.len());
+    let mut surviving_metas = Vec::with_capacity(paths.len());
+    if paths.len() >= 64 {
+        let _ = crate::parallel::ordered(
+            &paths,
+            |path| (path, check(path)),
+            |(path, kept)| {
+                if let Some(meta) = kept {
+                    surviving_paths.push(path.clone());
+                    surviving_metas.push(meta);
+                }
+                Ok(())
+            },
+        );
+    } else {
+        for path in paths {
+            if let Some(meta) = check(&path) {
+                surviving_paths.push(path);
+                surviving_metas.push(meta);
+            }
+        }
+    }
+    (surviving_paths, surviving_metas)
+}
+
 fn discover_impl<S: Send>(
     provider: &'static str,
     files: SourceFiles,
     window: Window,
-    mut cache: Option<DiscoveryCache>,
+    open_cache: impl FnOnce(&[PathBuf]) -> Option<DiscoveryCache>,
     should_prune: impl Fn(&Path, &std::fs::Metadata, Timestamp) -> bool + Sync,
     scan: impl Fn(&Path) -> crate::Result<S> + Sync,
     mut parse: impl FnMut(
@@ -335,58 +387,58 @@ fn discover_impl<S: Send>(
         return Ok(discovery);
     }
 
+    // Prune stale paths before opening DiscoveryCache / checking source guards.
+    let (paths, metas) = stat_and_filter(paths, since, &should_prune);
+    if paths.is_empty() {
+        return Ok(discovery);
+    }
+
+    let mut cache = open_cache(&paths);
     if let Some(cache) = cache.as_mut() {
-        let mut fingerprinter = Fingerprinter::prepare(provider, &paths);
+        let fingerprinter = Fingerprinter::prepare(provider, &paths);
         let mut hits: Vec<Option<Session>> = vec![None; paths.len()];
         let mut misses: Vec<(usize, Option<CacheCandidate>)> = Vec::new();
         let read_ok = cache
             .with_reader(|reader| {
-                let mut handle = |idx: usize, probed: Probe| match probed {
-                    Probe::Pruned => {}
-                    Probe::Candidate(cand) => {
-                        if let Some(session) =
-                            reader.get(provider, &cand.key, &cand.fingerprint)
-                        {
-                            if cutoff.is_none_or(|cutoff| {
-                                session.created_at >= cutoff
-                            }) {
-                                hits[idx] = Some(session);
+                let mut handle =
+                    |idx: usize, candidate: Option<CacheCandidate>| {
+                        if let Some(cand) = candidate {
+                            if let Some(session) = reader.get(
+                                provider,
+                                &cand.key,
+                                &cand.fingerprint,
+                            ) && fingerprinter
+                                .is_hit_valid(&paths[idx], &session)
+                            {
+                                if cutoff.is_none_or(|cutoff| {
+                                    session.created_at >= cutoff
+                                }) {
+                                    hits[idx] = Some(session);
+                                }
+                            } else {
+                                misses.push((idx, Some(cand)));
                             }
                         } else {
-                            misses.push((idx, Some(cand)));
+                            misses.push((idx, None));
                         }
-                    }
-                    Probe::Uncached => misses.push((idx, None)),
+                    };
+                let fp_one = |idx: usize| -> Option<CacheCandidate> {
+                    let meta = metas[idx].as_ref()?;
+                    fingerprinter.fingerprint(&paths[idx], meta)
                 };
                 if paths.len() >= 64 {
-                    let indexed: Vec<(usize, &Path)> = paths
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, path)| (idx, path.as_path()))
-                        .collect();
+                    let indices: Vec<usize> = (0..paths.len()).collect();
                     let _ = crate::parallel::ordered(
-                        &indexed,
-                        |&(idx, path)| {
-                            (
-                                idx,
-                                probe(
-                                    path,
-                                    since,
-                                    &should_prune,
-                                    &fingerprinter,
-                                ),
-                            )
-                        },
-                        |(idx, probed)| {
-                            handle(idx, probed);
+                        &indices,
+                        |&idx| (idx, fp_one(idx)),
+                        |(idx, cand)| {
+                            handle(idx, cand);
                             Ok(())
                         },
                     );
                 } else {
-                    for (idx, path) in paths.iter().enumerate() {
-                        let probed =
-                            probe(path, since, &should_prune, &fingerprinter);
-                        handle(idx, probed);
+                    for idx in 0..paths.len() {
+                        handle(idx, fp_one(idx));
                     }
                 }
             })
@@ -399,29 +451,16 @@ fn discover_impl<S: Send>(
                 crate::parallel::ordered(
                     &misses,
                     |miss| {
-                        let (idx, ref cand) = *miss;
-                        let path = paths[idx].as_path();
-                        let scanned = (|| {
-                            if cand.is_none()
-                                && let Some(since) = since
-                                && should_prune(path, &path.metadata()?, since)
-                            {
-                                return Ok(None);
-                            }
-                            scan(path).map(Some)
-                        })();
-                        (miss, scanned)
+                        let path = paths[miss.0].as_path();
+                        (miss, scan(path))
                     },
                     |(&(idx, ref cand), scanned)| {
                         let path = paths[idx].as_path();
-                        match scanned.and_then(|scanned| {
-                            scanned.map_or(Ok(None), |scanned| {
-                                parse(path, scanned, cutoff)
-                            })
-                        }) {
+                        match scanned
+                            .and_then(|scanned| parse(path, scanned, cutoff))
+                        {
                             Ok(Some(session)) => {
                                 if let Some(cand) = cand
-                                    && fingerprinter.is_cacheable(cand)
                                     && let Ok(json) =
                                         serde_json::to_string(&session)
                                 {
@@ -465,21 +504,9 @@ fn discover_impl<S: Send>(
 
     crate::parallel::ordered(
         &paths,
-        |path| {
-            let scanned = (|| {
-                if let Some(since) = since
-                    && should_prune(path, &path.metadata()?, since)
-                {
-                    return Ok(None);
-                }
-                scan(path).map(Some)
-            })();
-            (path, scanned)
-        },
+        |path| (path, scan(path)),
         |(path, scanned)| {
-            match scanned.and_then(|scanned| {
-                scanned.map_or(Ok(None), |scanned| parse(path, scanned, cutoff))
-            }) {
+            match scanned.and_then(|scanned| parse(path, scanned, cutoff)) {
                 Ok(Some(session))
                     if cutoff
                         .is_none_or(|cutoff| session.created_at >= cutoff) =>
@@ -573,30 +600,92 @@ pub fn find_cached<S: Send>(
     };
     let root = base.canonicalize()?;
 
+    let mut preferred_paths = Vec::new();
     let mut fallback = Vec::new();
     for path in paths {
         if preferred(&path) {
-            let result = (|| {
-                if !path.canonicalize()?.starts_with(&root) {
-                    return Ok(None);
+            preferred_paths.push(path);
+        } else {
+            fallback.push(path);
+        }
+    }
+
+    if !preferred_paths.is_empty() {
+        let mut pref_cache = DiscoveryCache::open_for_paths(&preferred_paths);
+        let pref_fp = pref_cache
+            .as_ref()
+            .map(|_| Fingerprinter::prepare(provider, &preferred_paths));
+        let mut pending_writes: Vec<(String, String, String)> = Vec::new();
+        for path in &preferred_paths {
+            let meta = if let Some(meta) =
+                verified_no_symlink_metadata(path, base)
+            {
+                Some(meta)
+            } else {
+                match path.canonicalize() {
+                    Ok(canonical) if canonical.starts_with(&root) => {
+                        path.metadata().ok()
+                    }
+                    Ok(_) => continue,
+                    Err(error) => {
+                        lookup.failures.push(SessionFailure {
+                            source: crate::storage::source_io::path_text(path),
+                            error: error.into(),
+                        });
+                        continue;
+                    }
                 }
-                let scanned = scan(&path)?;
-                parse(&path, scanned)
-            })();
-            match result {
+            };
+            let candidate = meta
+                .as_ref()
+                .zip(pref_fp.as_ref())
+                .and_then(|(m, fp)| fp.fingerprint(path, m));
+            if let (Some(cache), Some(fp), Some(cand)) =
+                (pref_cache.as_ref(), pref_fp.as_ref(), candidate.as_ref())
+                && let Some(Some(session)) = cache.with_reader(|reader| {
+                    reader.get(provider, &cand.key, &cand.fingerprint)
+                })
+                && fp.is_hit_valid(path, &session)
+                && record_match(&mut lookup, session, id)
+            {
+                if !pending_writes.is_empty()
+                    && let Some(cache) = pref_cache.as_mut()
+                {
+                    cache.put_batch(provider, &pending_writes);
+                }
+                return Ok(lookup);
+            }
+            match scan(path).and_then(|scanned| parse(path, scanned)) {
                 Ok(Some(session)) => {
+                    if let Some(cand) = candidate.as_ref()
+                        && let Ok(json) = serde_json::to_string(&session)
+                    {
+                        pending_writes.push((
+                            cand.key.clone(),
+                            cand.fingerprint.clone(),
+                            json,
+                        ));
+                    }
                     if record_match(&mut lookup, session, id) {
+                        if !pending_writes.is_empty()
+                            && let Some(cache) = pref_cache.as_mut()
+                        {
+                            cache.put_batch(provider, &pending_writes);
+                        }
                         return Ok(lookup);
                     }
                 }
                 Err(error) => lookup.failures.push(SessionFailure {
-                    source: crate::storage::source_io::path_text(&path),
+                    source: crate::storage::source_io::path_text(path),
                     error,
                 }),
                 Ok(None) => {}
             }
-        } else {
-            fallback.push(path);
+        }
+        if !pending_writes.is_empty()
+            && let Some(cache) = pref_cache.as_mut()
+        {
+            cache.put_batch(provider, &pending_writes);
         }
     }
 
@@ -606,7 +695,7 @@ pub fn find_cached<S: Send>(
 
     let mut cache = DiscoveryCache::open_for_paths(&fallback);
     if let Some(cache) = cache.as_mut() {
-        let mut fingerprinter = Fingerprinter::prepare(provider, &fallback);
+        let fingerprinter = Fingerprinter::prepare(provider, &fallback);
         let mut misses: Vec<(usize, Option<CacheCandidate>)> = Vec::new();
         let mut probe_errors: Vec<SessionFailure> = Vec::new();
         let read_ok = cache
@@ -624,6 +713,8 @@ pub fn find_cached<S: Send>(
                     FindProbe::Candidate(cand) => {
                         if let Some(session) =
                             reader.get(provider, &cand.key, &cand.fingerprint)
+                            && fingerprinter
+                                .is_hit_valid(&fallback[idx], &session)
                         {
                             record_match(&mut lookup, session, id);
                         } else {
@@ -689,7 +780,6 @@ pub fn find_cached<S: Send>(
                         match scanned.and_then(|s| parse(path, s)) {
                             Ok(Some(session)) => {
                                 if let Some(cand) = cand
-                                    && fingerprinter.is_cacheable(cand)
                                     && let Ok(json) =
                                         serde_json::to_string(&session)
                                 {
@@ -755,6 +845,7 @@ pub fn find_cached<S: Send>(
     Ok(lookup)
 }
 
+#[allow(dead_code)]
 pub fn find(
     base: Option<&Path>,
     files: SourceFiles,

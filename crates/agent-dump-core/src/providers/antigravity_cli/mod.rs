@@ -19,7 +19,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use transcript::Transcript;
 
 const SUMMARIES: &str = "conversation_summaries.db";
@@ -72,6 +72,7 @@ struct Summary {
 }
 
 struct StoreContext {
+    store: PathBuf,
     summaries: HashMap<String, Summary>,
     history: HashMap<String, String>,
     files: HashMap<String, PathBuf>,
@@ -88,6 +89,7 @@ impl StoreContext {
             }
         }
         Ok(Self {
+            store: store.to_owned(),
             summaries: read_summaries(store)?,
             history: history_workspaces(store)?,
             files,
@@ -565,7 +567,16 @@ fn resolve_uncached_directory(
     ctx: &StoreContext,
     visited: &mut HashSet<String>,
 ) -> crate::Result<Option<String>> {
-    let Some(path) = ctx.files.get(parent_id) else {
+    let direct_parent;
+    let path = if let Some(path) = ctx.files.get(parent_id) {
+        path
+    } else if file_sessions::is_safe_path_segment(parent_id) {
+        direct_parent = ctx.store.join(format!("{parent_id}.db"));
+        if !direct_parent.is_file() {
+            return Ok(None);
+        }
+        &direct_parent
+    } else {
         return Ok(None);
     };
     let summary = ctx.summaries.get(parent_id);
@@ -777,6 +788,7 @@ impl Provider for AntigravityCli {
         window: Window,
         _diagnostics: &mut DiagnosticSink<'_>,
     ) -> crate::Result<Discovery> {
+        let _root_scope = crate::providers::registry::root_snapshot_scope();
         let (stores, failures) = self.stores()?;
         let mut discovery = Discovery {
             failures,
@@ -788,12 +800,47 @@ impl Provider for AntigravityCli {
                     path.extension().is_some_and(|extension| extension == "db")
                 })?;
                 let context = StoreContext::load(&store, &files.paths)?;
-                // Native step times can be newer than a WAL database's file time.
-                file_sessions::discover(
+                file_sessions::discover_with_prune(
                     "antigravity-cli",
                     files,
                     window,
-                    false,
+                    |path, metadata, since| {
+                        let Ok(mut latest) = metadata
+                            .modified()
+                            .ok()
+                            .and_then(|t| Timestamp::try_from(t).ok())
+                            .ok_or(())
+                        else {
+                            return false;
+                        };
+                        let mut wal = path.as_os_str().to_owned();
+                        wal.push("-wal");
+                        match std::fs::metadata(&wal) {
+                            Ok(wal_meta) => {
+                                let Some(wal_ts) = wal_meta
+                                    .modified()
+                                    .ok()
+                                    .and_then(|t| Timestamp::try_from(t).ok())
+                                else {
+                                    return false;
+                                };
+                                latest = latest.max(wal_ts);
+                            }
+                            Err(err)
+                                if err.kind()
+                                    == std::io::ErrorKind::NotFound => {}
+                            Err(_) => return false,
+                        }
+                        if let Some(summary_ms) = context
+                            .summaries
+                            .get(&stem(path))
+                            .and_then(|s| s.time)
+                            && let Ok(summary_ts) = timestamp(summary_ms)
+                        {
+                            latest = latest.max(summary_ts);
+                        }
+                        latest < since
+                    },
                     |path| session(path, &context),
                     |_, session, _| Ok(session),
                 )
@@ -821,6 +868,7 @@ impl Provider for AntigravityCli {
         id: &str,
         _diagnostics: &mut DiagnosticSink<'_>,
     ) -> crate::Result<Lookup> {
+        let _root_scope = crate::providers::registry::root_snapshot_scope();
         let (stores, failures) = self.stores()?;
         let mut lookup = Lookup {
             failures,
@@ -828,16 +876,46 @@ impl Provider for AntigravityCli {
         };
         for store in stores {
             let result = (|| {
-                let files = file_sessions::files(&store, None, |path, _| {
-                    path.extension().is_some_and(|extension| extension == "db")
-                })?;
-                let context = StoreContext::load(&store, &files.paths)?;
-                file_sessions::find(
+                let direct = file_sessions::is_safe_path_segment(id)
+                    .then(|| store.join(format!("{id}.db")))
+                    .filter(|path| path.is_file());
+                let files = if let Some(direct) = direct {
+                    file_sessions::SourceFiles {
+                        paths: vec![direct],
+                        failures: Vec::new(),
+                    }
+                } else {
+                    file_sessions::files(&store, None, |path, _| {
+                        path.extension()
+                            .is_some_and(|extension| extension == "db")
+                            && stem(path) == id
+                    })?
+                };
+                if files.paths.is_empty() && files.failures.is_empty() {
+                    return Ok(Lookup::default());
+                }
+                let lazy_ctx: OnceLock<Result<StoreContext, String>> =
+                    OnceLock::new();
+                let paths_for_ctx = files.paths.clone();
+                file_sessions::find_cached(
+                    "antigravity-cli",
                     Some(&store),
                     files,
                     id,
-                    |path| stem(path) == id,
-                    |path| session(path, &context),
+                    |_| true,
+                    |path| {
+                        let ctx = lazy_ctx
+                            .get_or_init(|| {
+                                StoreContext::load(&store, &paths_for_ctx)
+                                    .map_err(|e| e.to_string())
+                            })
+                            .as_ref()
+                            .map_err(|e| -> crate::Error {
+                                e.clone().into()
+                            })?;
+                        session(path, ctx)
+                    },
+                    |_, session| Ok(session),
                 )
             })();
             match result {

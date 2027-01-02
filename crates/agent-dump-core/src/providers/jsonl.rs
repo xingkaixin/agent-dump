@@ -69,9 +69,7 @@ fn project(text: &str, shape: &'static Shape) -> serde_json::Result<Value> {
 }
 
 fn object(bytes: &[u8]) -> Option<Value> {
-    crate::compat::json::from_slice(bytes)
-        .ok()
-        .filter(Value::is_object)
+    crate::compat::json::from_slice_opt(bytes).filter(Value::is_object)
 }
 
 pub fn pruned(bytes: &[u8], shape: &'static Shape) -> Option<Value> {

@@ -926,52 +926,69 @@ impl Builder {
     }
 }
 
-fn stats(records: &[Value], fallback: i64, messages: &[Message]) -> Stats {
-    let mut tokens = Tokens::default();
-    let mut total = 0;
-    let mut cost = None;
-    for record in records {
-        let Some(event) = unpack(record, fallback) else {
-            continue;
-        };
+#[derive(Default)]
+struct StatsAccumulator {
+    tokens: Tokens,
+    total: i64,
+    cost: Option<f64>,
+}
+
+impl StatsAccumulator {
+    fn visit_event(&mut self, event: &Event<'_>) {
         if !event.xai || event.update["sessionUpdate"] != "turn_completed" {
-            continue;
+            return;
         }
         let Some(usage) = usage(event.update) else {
-            continue;
+            return;
         };
-        tokens.input = add(tokens.input, usage.tokens.input);
-        tokens.output = add(tokens.output, usage.tokens.output);
-        tokens.cache_read = add(tokens.cache_read, usage.tokens.cache_read);
-        tokens.cache_write = add(tokens.cache_write, usage.tokens.cache_write);
-        total = add(total, usage.total);
+        self.tokens.input = add(self.tokens.input, usage.tokens.input);
+        self.tokens.output = add(self.tokens.output, usage.tokens.output);
+        self.tokens.cache_read =
+            add(self.tokens.cache_read, usage.tokens.cache_read);
+        self.tokens.cache_write =
+            add(self.tokens.cache_write, usage.tokens.cache_write);
+        self.total = add(self.total, usage.total);
         if let Some(recorded) = usage.cost {
-            *cost.get_or_insert(0.0) += recorded;
+            *self.cost.get_or_insert(0.0) += recorded;
         }
     }
-    let mut stats = Stats {
-        message_count: messages.len(),
-        total_input_tokens: tokens.input.into(),
-        total_output_tokens: tokens.output.into(),
-        total_tokens: Some(total.into()),
-        total_cache_read_tokens: u64::try_from(tokens.cache_read).unwrap_or(0),
-        total_cache_write_tokens: u64::try_from(tokens.cache_write)
-            .unwrap_or(0),
-        has_recorded_cost: cost.is_some(),
-        ..Stats::default()
-    };
-    if let Some(cost) = cost {
-        stats.total_cost = crate::compat::json::float(cost);
+
+    fn finish(self, message_count: usize) -> Stats {
+        let mut stats = Stats {
+            message_count,
+            total_input_tokens: self.tokens.input.into(),
+            total_output_tokens: self.tokens.output.into(),
+            total_tokens: Some(self.total.into()),
+            total_cache_read_tokens: u64::try_from(self.tokens.cache_read)
+                .unwrap_or(0),
+            total_cache_write_tokens: u64::try_from(self.tokens.cache_write)
+                .unwrap_or(0),
+            has_recorded_cost: self.cost.is_some(),
+            ..Stats::default()
+        };
+        if let Some(cost) = self.cost {
+            stats.total_cost = crate::compat::json::float(cost);
+        }
+        for (key, value) in [
+            ("total_cache_read_tokens", self.tokens.cache_read),
+            ("total_cache_create_tokens", self.tokens.cache_write),
+        ] {
+            if value > 0 {
+                stats.extra.insert(key.into(), value.into());
+            }
+        }
+        stats
     }
-    for (key, value) in [
-        ("total_cache_read_tokens", tokens.cache_read),
-        ("total_cache_create_tokens", tokens.cache_write),
-    ] {
-        if value > 0 {
-            stats.extra.insert(key.into(), value.into());
+}
+
+fn stats(records: &[Value], fallback: i64, messages: &[Message]) -> Stats {
+    let mut acc = StatsAccumulator::default();
+    for record in records {
+        if let Some(event) = unpack(record, fallback) {
+            acc.visit_event(&event);
         }
     }
-    stats
+    acc.finish(messages.len())
 }
 
 pub struct Metadata {
@@ -1856,117 +1873,269 @@ enum ScanEvent {
     },
 }
 
-fn push_scan_event(
-    record: &ScanRecord<'_>,
-    update: &ScanUpdate<'_>,
-    kind: &str,
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum PartVisibility {
+    #[default]
+    Buffering,
+    Tagged,
+    Guaranteed,
+}
+
+#[derive(Default)]
+struct ScanState {
     need_prompt: bool,
-    prompt_at: &mut Option<usize>,
-    overlap: &mut TagOverlap,
-    events: &mut Vec<ScanEvent>,
-) -> bool {
-    if record.xai {
-        match kind {
-            "model_changed" => {
-                if let Some(model) =
-                    trimmed_nonempty(update.model_id.as_deref())
-                {
-                    events.push(ScanEvent::Model(model));
-                }
-            }
-            "model_auto_switched" => {
-                if let Some(model) =
-                    trimmed_nonempty(update.new_model_id.as_deref())
-                {
-                    events.push(ScanEvent::Model(model));
-                }
-            }
-            "subagent_spawned" => {
-                if let Some(child) =
-                    trimmed_nonempty(update.child_session_id.as_deref())
-                        .or_else(|| {
-                            trimmed_nonempty(update.subagent_id.as_deref())
-                        })
-                {
-                    events.push(ScanEvent::Subagent(child));
-                }
-            }
-            _ => {}
-        }
-        return true;
+    prompt_at: Option<usize>,
+    events: Vec<ScanEvent>,
+    stream: ActiveStream,
+    prompt_index: Option<i64>,
+    prompt_id: Option<String>,
+    buf: String,
+    visibility: PartVisibility,
+    overlap: TagOverlap,
+    had_empty_assistant: bool,
+    saw_turn_completed: bool,
+}
+
+impl ScanState {
+    fn is_same_user(&self, prompt_index: Option<i64>) -> bool {
+        self.stream == ActiveStream::UserText
+            && (prompt_index.is_none()
+                || self.prompt_index.is_none()
+                || prompt_index == self.prompt_index)
     }
-    match kind {
-        "user_message_chunk" if !update.meta.host_turn => {
-            let prompt_index = update
-                .meta
-                .prompt_index
-                .filter(|n| n.unsigned_abs() <= SAFE.unsigned_abs());
-            if update.content.is_image() {
-                overlap.reset();
-                events.push(ScanEvent::User {
-                    prompt_index,
-                    prompt_text: None,
-                });
-            } else {
-                let body = update.content.block_text();
-                if body.trim().is_empty() {
-                    return true;
+
+    fn is_same_assistant(
+        &self,
+        stream: ActiveStream,
+        prompt_id: Option<&str>,
+    ) -> bool {
+        self.stream == stream
+            && !(prompt_id.is_some()
+                && self.prompt_id.is_some()
+                && prompt_id != self.prompt_id.as_deref())
+    }
+
+    fn flush_pending(&mut self) {
+        let stream = std::mem::replace(&mut self.stream, ActiveStream::None);
+        let prompt_index = self.prompt_index.take();
+        let prompt_id = self.prompt_id.take();
+        let visibility =
+            std::mem::replace(&mut self.visibility, PartVisibility::Buffering);
+        self.overlap.reset();
+        match stream {
+            ActiveStream::None => {}
+            ActiveStream::UserText => {
+                if visibility == PartVisibility::Guaranteed {
+                    self.buf.clear();
+                    self.events.push(ScanEvent::User {
+                        prompt_index,
+                        prompt_text: None,
+                    });
+                    return;
                 }
-                overlap.select_user(prompt_index);
-                if overlap.check(body, true) {
-                    return false;
-                }
-                let prompt_text = if need_prompt && prompt_at.is_none() {
-                    let found = title(body);
-                    if found.is_some() {
-                        *prompt_at = Some(events.len());
-                    }
-                    found
+                let cleaned = if visibility == PartVisibility::Tagged {
+                    crate::providers::text::clean_user(&self.buf)
                 } else {
-                    None
+                    self.buf.clone()
                 };
-                events.push(ScanEvent::User {
+                self.buf.clear();
+                if cleaned.trim().is_empty() {
+                    return;
+                }
+                let prompt_text =
+                    if self.need_prompt && self.prompt_at.is_none() {
+                        let found = title(&cleaned);
+                        if found.is_some() {
+                            self.prompt_at = Some(self.events.len());
+                        }
+                        found
+                    } else {
+                        None
+                    };
+                self.events.push(ScanEvent::User {
                     prompt_index,
                     prompt_text,
                 });
             }
-        }
-        "agent_message_chunk" | "agent_thought_chunk" => {
-            let body = update.content.block_text();
-            if body.trim().is_empty() {
-                return true;
-            }
-            let prompt_id = trimmed_nonempty(record.prompt_id.as_deref());
-            let stream = if kind == "agent_message_chunk" {
-                ActiveStream::AgentText
-            } else {
-                ActiveStream::AgentThought
-            };
-            overlap.select_assistant(stream, prompt_id.as_deref());
-            if overlap.check(body, false) {
-                return false;
-            }
-            events.push(ScanEvent::Assistant { prompt_id });
-        }
-        "plan" => {
-            if update.has_plan_entries {
-                overlap.reset();
-                events.push(ScanEvent::Assistant {
-                    prompt_id: trimmed_nonempty(record.prompt_id.as_deref()),
-                });
+            ActiveStream::AgentText | ActiveStream::AgentThought => {
+                if visibility == PartVisibility::Guaranteed {
+                    self.buf.clear();
+                    self.events.push(ScanEvent::Assistant { prompt_id });
+                    return;
+                }
+                let visible_after_clean =
+                    if visibility == PartVisibility::Tagged {
+                        !crate::providers::text::clean(&self.buf).is_empty()
+                    } else {
+                        !self.buf.trim().is_empty()
+                    };
+                self.buf.clear();
+                if visible_after_clean {
+                    self.events.push(ScanEvent::Assistant { prompt_id });
+                } else {
+                    self.had_empty_assistant = true;
+                }
             }
         }
-        "tool_call" => {
-            if trimmed_nonempty(update.tool_call_id.as_deref()).is_some() {
-                overlap.reset();
-                events.push(ScanEvent::Assistant {
-                    prompt_id: trimmed_nonempty(record.prompt_id.as_deref()),
-                });
-            }
-        }
-        _ => {}
     }
-    true
+
+    fn push_user(&mut self, prompt_index: Option<i64>, body: &str) {
+        if !self.is_same_user(prompt_index) {
+            self.flush_pending();
+            self.stream = ActiveStream::UserText;
+        }
+        self.prompt_index = prompt_index;
+        self.overlap.select_user(prompt_index);
+        let capture_prompt = self.need_prompt && self.prompt_at.is_none();
+        if !capture_prompt && self.visibility == PartVisibility::Guaranteed {
+            return;
+        }
+        if self.overlap.check(body, true) {
+            self.visibility = PartVisibility::Tagged;
+        }
+        if !capture_prompt
+            && self.visibility == PartVisibility::Buffering
+            && self.overlap.tail.is_empty()
+            && !body.contains('<')
+            && !body.trim().is_empty()
+        {
+            self.visibility = PartVisibility::Guaranteed;
+            self.buf.clear();
+        } else {
+            self.buf.push_str(body);
+        }
+    }
+
+    fn push_assistant(
+        &mut self,
+        stream: ActiveStream,
+        prompt_id: Option<String>,
+        body: &str,
+    ) {
+        if self.is_same_assistant(stream, prompt_id.as_deref()) {
+            if prompt_id.is_some() {
+                self.prompt_id = prompt_id;
+            }
+        } else {
+            self.flush_pending();
+            self.stream = stream;
+            self.prompt_id = prompt_id;
+        }
+        self.overlap
+            .select_assistant(stream, self.prompt_id.as_deref());
+        if self.visibility == PartVisibility::Guaranteed {
+            return;
+        }
+        if self.overlap.check(body, false) {
+            self.visibility = PartVisibility::Tagged;
+        }
+        if self.visibility == PartVisibility::Buffering
+            && self.overlap.tail.is_empty()
+            && !body.contains('<')
+            && !body.trim().is_empty()
+        {
+            self.visibility = PartVisibility::Guaranteed;
+            self.buf.clear();
+        } else {
+            self.buf.push_str(body);
+        }
+    }
+
+    fn push_event(
+        &mut self,
+        record: &ScanRecord<'_>,
+        update: &ScanUpdate<'_>,
+        kind: &str,
+    ) {
+        if record.xai {
+            match kind {
+                "model_changed" => {
+                    if let Some(model) =
+                        trimmed_nonempty(update.model_id.as_deref())
+                    {
+                        self.events.push(ScanEvent::Model(model));
+                    }
+                }
+                "model_auto_switched" => {
+                    if let Some(model) =
+                        trimmed_nonempty(update.new_model_id.as_deref())
+                    {
+                        self.events.push(ScanEvent::Model(model));
+                    }
+                }
+                "subagent_spawned" => {
+                    if let Some(child) =
+                        trimmed_nonempty(update.child_session_id.as_deref())
+                            .or_else(|| {
+                                trimmed_nonempty(update.subagent_id.as_deref())
+                            })
+                    {
+                        self.events.push(ScanEvent::Subagent(child));
+                    }
+                }
+                "turn_completed" => {
+                    self.saw_turn_completed = true;
+                }
+                _ => {}
+            }
+            return;
+        }
+        match kind {
+            "user_message_chunk" if !update.meta.host_turn => {
+                let prompt_index = update
+                    .meta
+                    .prompt_index
+                    .filter(|n| n.unsigned_abs() <= SAFE.unsigned_abs());
+                if update.content.is_image() {
+                    self.flush_pending();
+                    self.events.push(ScanEvent::User {
+                        prompt_index,
+                        prompt_text: None,
+                    });
+                } else {
+                    let body = update.content.block_text();
+                    if !is_visible(body) {
+                        return;
+                    }
+                    self.push_user(prompt_index, body);
+                }
+            }
+            "agent_message_chunk" | "agent_thought_chunk" => {
+                let body = update.content.block_text();
+                if !is_visible(body) {
+                    return;
+                }
+                let prompt_id = trimmed_nonempty(record.prompt_id.as_deref());
+                let stream = if kind == "agent_message_chunk" {
+                    ActiveStream::AgentText
+                } else {
+                    ActiveStream::AgentThought
+                };
+                self.push_assistant(stream, prompt_id, body);
+            }
+            "plan" => {
+                if update.has_plan_entries {
+                    self.flush_pending();
+                    self.events.push(ScanEvent::Assistant {
+                        prompt_id: trimmed_nonempty(
+                            record.prompt_id.as_deref(),
+                        ),
+                    });
+                }
+            }
+            "tool_call" => {
+                if trimmed_nonempty(update.tool_call_id.as_deref()).is_some() {
+                    self.flush_pending();
+                    self.events.push(ScanEvent::Assistant {
+                        prompt_id: trimmed_nonempty(
+                            record.prompt_id.as_deref(),
+                        ),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn replay_scan_events(
@@ -2037,9 +2206,9 @@ fn replay_scan_events(
 }
 
 /// Lightweight discovery scan for `updates.jsonl`: streams lines without
-/// retaining `Value` DOMs or building tool/message payloads. Returns `Ok(None)`
-/// when a streamed chunk could form a stripped tag across chunks, signaling
-/// the caller to fall back to `read`.
+/// retaining `Value` DOMs or building tool/message payloads. Cleans any
+/// tag-bearing active text part locally and only returns `Ok(None)` when an
+/// all-tag assistant part could be rescued by `turn_completed` usage.
 pub fn scan(
     path: &Path,
     session_id: &str,
@@ -2053,13 +2222,14 @@ pub fn scan(
         crate::storage::source_io::open(path)?,
     );
     let mut line = Vec::new();
-    let mut events = Vec::new();
     let mut starts = Vec::new();
     let mut has_seen = false;
     let mut in_run = false;
     let mut current = None;
-    let mut prompt_at: Option<usize> = None;
-    let mut overlap = TagOverlap::default();
+    let mut state = ScanState {
+        need_prompt,
+        ..ScanState::default()
+    };
 
     loop {
         line.clear();
@@ -2075,9 +2245,8 @@ pub fn scan(
         }
         let record = if let Some(fast) = parse_scan_record(&line) {
             fast
-        } else if let Some(value) = crate::compat::json::from_slice(&line)
-            .ok()
-            .filter(Value::is_object)
+        } else if let Some(value) =
+            crate::compat::json::from_slice_opt(&line).filter(Value::is_object)
         {
             scan_record_from_value(&value)
         } else {
@@ -2096,13 +2265,14 @@ pub fn scan(
                 .filter(|n| *n <= SAFE.unsigned_abs())
                 .and_then(|n| usize::try_from(n).ok())
         {
-            let new_len = starts.get(target).copied().unwrap_or(events.len());
-            events.truncate(new_len);
+            state.flush_pending();
+            let new_len =
+                starts.get(target).copied().unwrap_or(state.events.len());
+            state.events.truncate(new_len);
             starts.truncate(target);
-            if prompt_at.is_some_and(|idx| idx >= new_len) {
-                prompt_at = None;
+            if state.prompt_at.is_some_and(|idx| idx >= new_len) {
+                state.prompt_at = None;
             }
-            overlap.reset();
             in_run = false;
             current = None;
             continue;
@@ -2119,32 +2289,77 @@ pub fn scan(
                 || ((has_seen || prompt.is_some()) && prompt != current);
             in_run = true;
             if new {
+                let prompt_index = update
+                    .meta
+                    .prompt_index
+                    .filter(|n| n.unsigned_abs() <= SAFE.unsigned_abs());
+                if !state.is_same_user(prompt_index) {
+                    state.flush_pending();
+                }
                 current = prompt;
                 if counted {
-                    starts.push(events.len());
+                    starts.push(state.events.len());
                 }
             }
         } else {
             in_run = false;
             current = None;
         }
-        if !push_scan_event(
-            &record,
-            update,
-            kind,
-            need_prompt,
-            &mut prompt_at,
-            &mut overlap,
-            &mut events,
-        ) {
-            return Ok(None);
-        }
+        state.push_event(&record, update, kind);
     }
 
-    Ok(Some(replay_scan_events(events, session_id, model)))
+    state.flush_pending();
+    if state.had_empty_assistant && state.saw_turn_completed {
+        return Ok(None);
+    }
+
+    Ok(Some(replay_scan_events(state.events, session_id, model)))
 }
 
-pub fn read(
+fn apply_builder_event(
+    builder: &mut Builder,
+    session: &str,
+    event: &Event<'_>,
+) {
+    let kind = text(&event.update["sessionUpdate"]);
+    if event.xai {
+        builder.xai(kind, event.update);
+        return;
+    }
+    match kind {
+        "current_mode_update" => {
+            builder.mode = string(&event.update["currentModeId"]);
+        }
+        "tool_call_update" => builder.tool_update(event.update),
+        "user_message_chunk" => builder.user(session, event),
+        _ => builder.assistant(session, kind, event),
+    }
+}
+
+fn finalize_transcript(mut builder: Builder, stats: Stats) -> Transcript {
+    builder.attach_subagents();
+    let mut messages = builder.messages;
+    crate::providers::text::clean_messages(&mut messages);
+    let prompt = messages
+        .iter()
+        .filter(|message| message.role == "user")
+        .flat_map(|message| &message.parts)
+        .find_map(|part| match part {
+            Part::Text(part) => title(&part.text),
+            _ => None,
+        });
+    let mut stats = stats;
+    stats.message_count = messages.len();
+    Transcript {
+        stats,
+        messages,
+        prompt,
+        model: builder.model,
+        subtargets: builder.subtargets,
+    }
+}
+
+fn read_with_rewind(
     path: &Path,
     session: &str,
     fallback: i64,
@@ -2165,38 +2380,218 @@ pub fn read(
         let Some(event) = unpack(&records[index], fallback) else {
             continue;
         };
-        let kind = text(&event.update["sessionUpdate"]);
-        if event.xai {
-            builder.xai(kind, event.update);
+        apply_builder_event(&mut builder, session, &event);
+    }
+    let transcript = finalize_transcript(builder, Stats::default());
+    let computed_stats = stats(&records, fallback, &transcript.messages);
+    Ok(Transcript {
+        stats: computed_stats,
+        ..transcript
+    })
+}
+
+pub fn read(
+    path: &Path,
+    session: &str,
+    fallback: i64,
+    model: Option<String>,
+    diagnostics: &mut crate::providers::contract::DiagnosticSink<'_>,
+) -> crate::Result<Transcript> {
+    // Stream records without retaining Vec<Value> unless a rewind_marker appears.
+    let mut builder = Builder {
+        session_id: session.to_owned(),
+        model: model.clone(),
+        ..Builder::default()
+    };
+    let mut stats_acc = StatsAccumulator::default();
+    let mut buffered_diags = Vec::new();
+    let mut saw_rewind = false;
+    crate::providers::jsonl::scan(
+        path,
+        &mut |diag| {
+            buffered_diags.push(diag);
+            Ok(())
+        },
+        |record, _| {
+            if saw_rewind {
+                return Ok(());
+            }
+            let Some(event) = unpack(&record, fallback) else {
+                return Ok(());
+            };
+            if event.xai
+                && event.update["sessionUpdate"] == "rewind_marker"
+                && event.update["target_prompt_index"]
+                    .as_u64()
+                    .filter(|n| *n <= SAFE.unsigned_abs())
+                    .and_then(|n| usize::try_from(n).ok())
+                    .is_some()
+            {
+                saw_rewind = true;
+                return Ok(());
+            }
+            stats_acc.visit_event(&event);
+            apply_builder_event(&mut builder, session, &event);
+            Ok(())
+        },
+    )?;
+    if saw_rewind {
+        return read_with_rewind(path, session, fallback, model, diagnostics);
+    }
+    for diag in buffered_diags {
+        diagnostics(diag)?;
+    }
+    Ok(finalize_transcript(builder, stats_acc.finish(0)))
+}
+
+pub fn read_usage(
+    path: &Path,
+    session: &crate::session::Session,
+    initial_model: Option<String>,
+    diagnostics: &mut crate::providers::contract::DiagnosticSink<'_>,
+) -> crate::Result<crate::session::usage::SessionUsage> {
+    use std::io::BufRead;
+
+    let fallback = session.created_at.as_millisecond();
+    let mut reader = std::io::BufReader::with_capacity(
+        64 * 1024,
+        crate::storage::source_io::open(path)?,
+    );
+    let mut line = Vec::new();
+    let mut stats_acc = StatsAccumulator::default();
+    let mut distinct_models: HashSet<String> = HashSet::new();
+    if let Some(m) = initial_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        distinct_models.insert(m.to_owned());
+    }
+    let session_model = session.model.trim();
+    if !session_model.is_empty() {
+        distinct_models.insert(session_model.to_owned());
+    }
+    let mut number = 0usize;
+    let mut skipped = Vec::new();
+    let mut skipped_count = 0usize;
+
+    loop {
+        line.clear();
+        if crate::storage::source_io::at(
+            path,
+            reader.read_until(b'\n', &mut line),
+        )? == 0
+        {
+            break;
+        }
+        number += 1;
+        let start = line
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .unwrap_or(line.len());
+        if start == line.len() {
             continue;
         }
-        match kind {
-            "current_mode_update" => {
-                builder.mode = string(&event.update["currentModeId"]);
+        let end = line
+            .iter()
+            .rposition(|b| !b.is_ascii_whitespace())
+            .map_or(start, |idx| idx + 1);
+        let trimmed = &line[start..end];
+        let terminated = matches!(line.last(), Some(b'\n' | b'\r'));
+        if trimmed.first() != Some(&b'{') || trimmed.last() != Some(&b'}') {
+            if terminated {
+                skipped_count += 1;
+                if skipped.len() < 5 {
+                    skipped.push(number);
+                }
             }
-            "tool_call_update" => builder.tool_update(event.update),
-            "user_message_chunk" => builder.user(session, &event),
-            _ => builder.assistant(session, kind, &event),
+            continue;
+        }
+        let want =
+            crate::compat::json::contains_bytes(trimmed, b"turn_completed")
+                || crate::compat::json::contains_bytes(
+                    trimmed,
+                    b"model_changed",
+                )
+                || crate::compat::json::contains_bytes(
+                    trimmed,
+                    b"model_auto_switched",
+                );
+        if !want {
+            continue;
+        }
+        let Some(record) = crate::compat::json::from_slice_opt(trimmed)
+            .filter(Value::is_object)
+        else {
+            if terminated {
+                skipped_count += 1;
+                if skipped.len() < 5 {
+                    skipped.push(number);
+                }
+            }
+            continue;
+        };
+        let Some(event) = unpack(&record, fallback) else {
+            continue;
+        };
+        if !event.xai {
+            continue;
+        }
+        match text(&event.update["sessionUpdate"]) {
+            "turn_completed" => {
+                stats_acc.visit_event(&event);
+                if let Some(u) = usage(event.update)
+                    && let [single] = u.models.as_slice()
+                {
+                    let trimmed = single.trim();
+                    if !trimmed.is_empty() {
+                        distinct_models.insert(trimmed.to_owned());
+                    }
+                }
+            }
+            "model_changed" => {
+                if let Some(m) = string(&event.update["model_id"]) {
+                    distinct_models.insert(m);
+                }
+            }
+            "model_auto_switched" => {
+                if let Some(m) = string(&event.update["new_model_id"]) {
+                    distinct_models.insert(m);
+                }
+            }
+            _ => {}
         }
     }
-    builder.attach_subagents();
-    let mut messages = builder.messages;
-    crate::providers::text::clean_messages(&mut messages);
-    let prompt = messages
-        .iter()
-        .filter(|message| message.role == "user")
-        .flat_map(|message| &message.parts)
-        .find_map(|part| match part {
-            Part::Text(part) => title(&part.text),
-            _ => None,
-        });
-    Ok(Transcript {
-        stats: stats(&records, fallback, &messages),
-        messages,
-        prompt,
-        model: builder.model,
-        subtargets: builder.subtargets,
-    })
+
+    let single_model_matches = distinct_models.len() <= 1
+        && distinct_models
+            .iter()
+            .next()
+            .is_none_or(|m| m == session_model);
+    if !single_model_matches {
+        // Multi-model sessions need per-assistant attribution from the transcript.
+        let transcript =
+            read(path, &session.id, fallback, initial_model, diagnostics)?;
+        return Ok(crate::session::usage::SessionUsage::from_session_data(
+            &session.payload(transcript.messages, transcript.stats),
+            &session.model,
+        ));
+    }
+
+    if skipped_count > 0 {
+        diagnostics(
+            crate::providers::contract::RecoverableDiagnostic::JsonlRecordsSkipped {
+                path: path.to_owned(),
+                count: skipped_count,
+                lines: skipped,
+            },
+        )?;
+    }
+    let stats = stats_acc.finish(session.message_count.unwrap_or(0));
+    Ok(crate::session::usage::SessionUsage::from_session_data(
+        &session.payload(Vec::new(), stats),
+        &session.model,
+    ))
 }
 
 #[cfg(test)]
@@ -2317,7 +2712,7 @@ mod tests {
         let full = read(&benign, "s1", 0, None, &mut |_| Ok(())).unwrap();
         assert_eq!(meta.message_count, full.messages.len());
 
-        // Split stripped tag across chunk boundary must bail out (return None) for exact fallback.
+        // Split stripped tag across chunk boundary is cleaned locally on the streaming path.
         let split_tag = dir.path().join("split-tag.jsonl");
         let split_lines = [
             make_chunk("user_message_chunk", "Hi", 1),
@@ -2337,9 +2732,14 @@ mod tests {
                 .join("\n"),
         )
         .unwrap();
-        assert!(scan(&split_tag, "s2", None, false).unwrap().is_none());
+        let split_meta = scan(&split_tag, "s2", None, false)
+            .unwrap()
+            .expect("split tag should clean locally without full fallback");
+        let split_full =
+            read(&split_tag, "s2", 0, None, &mut |_| Ok(())).unwrap();
+        assert_eq!(split_meta.message_count, split_full.messages.len());
 
-        // Split user T3 wrapper tag across chunk boundary must also bail out.
+        // Split user T3 wrapper tag across chunk boundary is also cleaned locally.
         let split_user = dir.path().join("split-user.jsonl");
         let split_user_lines = [
             make_chunk("user_message_chunk", "<t3_code_", 1),
@@ -2358,6 +2758,37 @@ mod tests {
                 .join("\n"),
         )
         .unwrap();
-        assert!(scan(&split_user, "s3", None, true).unwrap().is_none());
+        let user_meta = scan(&split_user, "s3", None, true)
+            .unwrap()
+            .expect("split user wrapper should clean locally");
+        let user_full =
+            read(&split_user, "s3", 0, None, &mut |_| Ok(())).unwrap();
+        assert_eq!(user_meta.message_count, user_full.messages.len());
+        assert_eq!(user_meta.prompt, user_full.prompt);
+
+        // Tag-only user prompt cleans to empty and is excluded identically to read().
+        let tag_only = dir.path().join("tag-only.jsonl");
+        let tag_only_lines = [
+            make_chunk(
+                "user_message_chunk",
+                "<system-reminder>hidden</system-reminder>",
+                1,
+            ),
+            make_chunk("agent_message_chunk", "Visible answer", 2),
+        ];
+        std::fs::write(
+            &tag_only,
+            tag_only_lines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+        let only_meta = scan(&tag_only, "s4", None, true).unwrap().unwrap();
+        let only_full =
+            read(&tag_only, "s4", 0, None, &mut |_| Ok(())).unwrap();
+        assert_eq!(only_meta.message_count, only_full.messages.len());
+        assert_eq!(only_meta.prompt, only_full.prompt);
     }
 }

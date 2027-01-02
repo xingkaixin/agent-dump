@@ -148,7 +148,7 @@ pub fn subagent_notification(
         .trim()
         .strip_prefix("<subagent_notification>")?
         .strip_suffix("</subagent_notification>")?;
-    let payload: Value = crate::compat::json::from_str(body.trim()).ok()?;
+    let payload: Value = crate::compat::json::from_str_opt(body.trim())?;
     if !payload.is_object() {
         return None;
     }

@@ -66,6 +66,8 @@ fn main() -> std::process::ExitCode {
         || args.read_prompt
         || args.mcp;
     let zh = args.lang.as_deref().map_or(zh, |lang| lang == "zh");
+    let _root_scope = (!args.mcp)
+        .then(agent_dump_core::providers::registry::root_snapshot_scope);
     let mut out = io::BufWriter::with_capacity(64 * 1024, io::stdout().lock());
     match command::run(args, &mut out).and_then(|success| {
         out.flush()?;

@@ -40,7 +40,7 @@ pub fn content_text(content: &Value) -> String {
 
 pub fn arguments(raw: &Value) -> Value {
     raw.as_str()
-        .and_then(|value| crate::compat::json::from_str(value).ok())
+        .and_then(crate::compat::json::from_str_opt)
         .unwrap_or_else(|| raw.clone())
 }
 
@@ -87,11 +87,17 @@ fn output_parts(content: &Value) -> Vec<Part> {
         .collect()
 }
 
+pub struct ContextTranscript {
+    pub messages: Vec<Message>,
+    pub total_tokens: Option<serde_json::Number>,
+}
+
 pub fn read(
     path: &Path,
     diagnostics: &mut crate::providers::contract::DiagnosticSink<'_>,
-) -> crate::Result<Vec<Message>> {
+) -> crate::Result<ContextTranscript> {
     let mut messages = Vec::new();
+    let mut total_tokens = None;
     let mut pending = HashMap::new();
     let mut ignored = HashSet::new();
     crate::providers::jsonl::scan_numbered(
@@ -100,6 +106,14 @@ pub fn read(
         |seq, record, _| {
             let id = format!("context-{seq}");
             match text(&record["role"]) {
+                "_usage" => {
+                    if record["token_count"].is_number() {
+                        total_tokens =
+                            Some(crate::compat::value::integer_number(
+                                &record["token_count"],
+                            ));
+                    }
+                }
                 "user" => {
                     let body = content_text(&record["content"]);
                     if !body.trim().is_empty() {
@@ -204,5 +218,8 @@ pub fn read(
             Ok(())
         },
     )?;
-    Ok(messages)
+    Ok(ContextTranscript {
+        messages,
+        total_tokens,
+    })
 }

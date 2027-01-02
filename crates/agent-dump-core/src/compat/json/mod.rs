@@ -47,13 +47,34 @@ pub(crate) fn normalize(value: &mut Value) {
     }
 }
 
-pub fn from_slice(bytes: &[u8]) -> crate::Result<Value> {
-    let text = std::str::from_utf8(bytes)
-        .map_err(|error| diagnostic::invalid_utf8(bytes, error))?;
-    let original = serde_json::from_str::<Value>(text);
-    if let Ok(mut value) = original {
-        normalize(&mut value);
-        return Ok(value);
+pub(crate) fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let first = needle[0];
+    let Some(limit) = haystack.len().checked_sub(needle.len()) else {
+        return false;
+    };
+    let mut pos = 0;
+    while pos <= limit {
+        let Some(offset) =
+            haystack[pos..=limit].iter().position(|&b| b == first)
+        else {
+            return false;
+        };
+        let start = pos + offset;
+        if &haystack[start..start + needle.len()] == needle {
+            return true;
+        }
+        pos = start + 1;
+    }
+    false
+}
+
+fn rewrite_nonfinite(bytes: &[u8]) -> Option<Vec<u8>> {
+    // Non-finite rewrites can only trigger when NaN or Infinity appears verbatim.
+    if !contains_bytes(bytes, b"NaN") && !contains_bytes(bytes, b"Infinity") {
+        return None;
     }
     let mut encoded = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -104,7 +125,18 @@ pub fn from_slice(bytes: &[u8]) -> crate::Result<Value> {
             }
         }
     }
-    if changed {
+    changed.then_some(encoded)
+}
+
+pub fn from_slice(bytes: &[u8]) -> crate::Result<Value> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|error| diagnostic::invalid_utf8(bytes, error))?;
+    let original = serde_json::from_str::<Value>(text);
+    if let Ok(mut value) = original {
+        normalize(&mut value);
+        return Ok(value);
+    }
+    if let Some(encoded) = rewrite_nonfinite(bytes) {
         serde_json::from_slice(&encoded).map_err(|_| {
             diagnostic::syntax(text, &original.unwrap_err()).into()
         })
@@ -113,8 +145,22 @@ pub fn from_slice(bytes: &[u8]) -> crate::Result<Value> {
     }
 }
 
+pub fn from_slice_opt(bytes: &[u8]) -> Option<Value> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    if let Ok(mut value) = serde_json::from_str::<Value>(text) {
+        normalize(&mut value);
+        return Some(value);
+    }
+    let encoded = rewrite_nonfinite(bytes)?;
+    serde_json::from_slice(&encoded).ok()
+}
+
 pub fn from_str(text: &str) -> crate::Result<Value> {
     from_slice(text.as_bytes())
+}
+
+pub fn from_str_opt(text: &str) -> Option<Value> {
+    from_slice_opt(text.as_bytes())
 }
 pub fn number_text(number: &Number) -> String {
     match nonfinite(number) {
@@ -170,5 +216,16 @@ mod tests {
         let error = from_str(&"[".repeat(100_000)).unwrap_err();
 
         assert!(error.to_string().starts_with("recursion limit exceeded"));
+    }
+
+    #[test]
+    fn from_slice_opt_matches_from_slice_on_valid_nonfinite_and_invalid() {
+        assert_eq!(from_str_opt(r#"{"a": 1}"#), from_str(r#"{"a": 1}"#).ok());
+        assert_eq!(
+            from_str_opt(r#"{"x": NaN, "y": -Infinity}"#),
+            from_str(r#"{"x": NaN, "y": -Infinity}"#).ok()
+        );
+        assert_eq!(from_str_opt(r#"{"truncated": "#), None);
+        assert_eq!(from_slice_opt(&[0xff, 0xfe]), None);
     }
 }

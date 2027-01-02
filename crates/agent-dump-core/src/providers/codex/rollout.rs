@@ -139,7 +139,5 @@ pub fn lines(
 }
 
 pub fn object(line: &[u8]) -> Option<Value> {
-    crate::compat::json::from_slice(line)
-        .ok()
-        .filter(Value::is_object)
+    crate::compat::json::from_slice_opt(line).filter(Value::is_object)
 }

@@ -316,10 +316,12 @@ impl Provider for Pi {
         id: &str,
         _diagnostics: &mut crate::providers::contract::DiagnosticSink<'_>,
     ) -> crate::Result<crate::providers::contract::Lookup> {
+        let kind = self.kind;
         let suffix = format!("{id}.jsonl");
         let files = self.files()?;
-        file_sessions::find(
-            self.roots.base.as_deref(),
+        file_sessions::find_cached(
+            kind.agent(),
+            self.roots.base.clone().as_deref(),
             files,
             id,
             |path| {
@@ -327,7 +329,8 @@ impl Provider for Pi {
                     name.to_string_lossy().ends_with(&suffix)
                 })
             },
-            |path| Self::parse(path, Self::scan(path, self.kind)?),
+            |path| Self::scan(path, kind),
+            Self::parse,
         )
     }
 

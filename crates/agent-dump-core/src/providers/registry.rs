@@ -1,4 +1,8 @@
 use crate::providers::contract::{Provider, ProviderInfo};
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 pub struct Registration {
     pub info: ProviderInfo,
@@ -351,22 +355,187 @@ pub(crate) fn path_within(
     }
 }
 
-pub fn inside_source(path: &std::path::Path) -> crate::Result<bool> {
-    let target = canonicalize_with_tail(path)?;
-    Ok(all().iter().any(|registration| {
-        let mut provider = (registration.open)();
-        provider
-            .protected_roots()
-            .and_then(|roots| {
-                for root in roots {
-                    if path_within(&target, &canonicalize_with_tail(&root)?) {
-                        return Ok(true);
+const ROOT_ENV_VARS: &[&str] = &[
+    "HOME",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_CONFIG_DIRS",
+    "QODER_CONFIG_DIR",
+    "QODERCN_CONFIG_DIR",
+    "CODEX_HOME",
+    "OPENCODE_DB",
+    "CURSOR_DATA_PATH",
+    "FACTORY_HOME_OVERRIDE",
+    "KIMI_SHARE_DIR",
+    "KIMI_CODE_HOME",
+    "GROK_HOME",
+    "PI_CODING_AGENT_SESSION_DIR",
+    "PI_CODING_AGENT_DIR",
+    "PI_HOME",
+    "PI_ROAM_DATA_DIR",
+    "GEMINI_CLI_HOME",
+    "DSH_HOME",
+    "DEEPCHAT_USER_DATA_DIR",
+    "CHERRYSTUDIO_USER_DATA_DIR",
+    "CHERRY_STUDIO_USER_DATA_DIR",
+    "MINIMAX_DATA_DIR",
+    "MAVIS_DATA_DIR",
+    "AGY_CONVERSATIONS_DIR",
+    "T3CODE_HOME",
+];
+
+#[derive(PartialEq, Eq)]
+struct RootSnapshotKey {
+    env: Vec<Option<OsString>>,
+    cwd: Option<PathBuf>,
+}
+
+impl RootSnapshotKey {
+    fn current() -> Self {
+        Self {
+            env: ROOT_ENV_VARS.iter().map(std::env::var_os).collect(),
+            cwd: std::env::current_dir().ok(),
+        }
+    }
+}
+
+pub(crate) struct RootSnapshot {
+    pub protected_canonical: Vec<PathBuf>,
+    pub cache_guard_canonical: Vec<PathBuf>,
+    pub owned_roots: Vec<(PathBuf, usize)>,
+    pub cache_guard_failed: bool,
+}
+
+impl RootSnapshot {
+    fn build() -> Self {
+        let mut protected_raw: HashSet<PathBuf> = HashSet::new();
+        let mut cache_raw: HashSet<PathBuf> = HashSet::new();
+        for registration in all() {
+            let mut provider = (registration.open)();
+            if let Ok(protected) = provider.protected_roots() {
+                for root in protected {
+                    let archive = root.join("archived_sessions");
+                    if archive.exists() {
+                        cache_raw.insert(archive);
+                    }
+                    cache_raw.insert(root.clone());
+                    protected_raw.insert(root);
+                }
+            }
+            if let Ok(search_roots) = provider.search_roots() {
+                for (_, root) in search_roots {
+                    if root.exists() {
+                        cache_raw.insert(root);
                     }
                 }
-                Ok(false)
-            })
-            .unwrap_or(false)
-    }))
+            }
+        }
+
+        let mut protected_canonical = Vec::with_capacity(protected_raw.len());
+        let mut seen_protected = HashSet::with_capacity(protected_raw.len());
+        let mut cache_guard_canonical = Vec::with_capacity(cache_raw.len());
+        let mut seen_guard = HashSet::with_capacity(cache_raw.len());
+        let mut owned_roots = Vec::with_capacity(cache_raw.len() * 2);
+        let mut seen_owned = HashSet::with_capacity(cache_raw.len() * 2);
+        let mut cache_guard_failed = false;
+
+        for root in cache_raw {
+            let is_protected = protected_raw.contains(&root);
+            let Ok(resolved) = canonicalize_with_tail(&root) else {
+                cache_guard_failed = true;
+                continue;
+            };
+            if is_protected && seen_protected.insert(resolved.clone()) {
+                protected_canonical.push(resolved.clone());
+            }
+            if seen_guard.insert(resolved.clone()) {
+                cache_guard_canonical.push(resolved.clone());
+            }
+            if let Ok(abs_root) = std::path::absolute(&root)
+                && seen_owned.insert(abs_root.clone())
+            {
+                let depth = abs_root.components().count();
+                owned_roots.push((abs_root, depth));
+            }
+            if seen_owned.insert(resolved.clone()) {
+                let depth = resolved.components().count();
+                owned_roots.push((resolved, depth));
+            }
+        }
+        owned_roots.sort_by(|a, b| b.1.cmp(&a.1));
+
+        Self {
+            protected_canonical,
+            cache_guard_canonical,
+            owned_roots,
+            cache_guard_failed,
+        }
+    }
+}
+
+#[derive(Default)]
+struct RootScopeState {
+    depth: usize,
+    key: Option<RootSnapshotKey>,
+    slot: Option<Arc<OnceLock<Arc<RootSnapshot>>>>,
+}
+
+static ROOT_SCOPE: LazyLock<Mutex<RootScopeState>> =
+    LazyLock::new(|| Mutex::new(RootScopeState::default()));
+
+/// Shares a single resolved provider-root snapshot across all guards within
+/// the scope while keying on environment variables and cwd for test isolation.
+pub struct RootSnapshotGuard(());
+
+impl Drop for RootSnapshotGuard {
+    fn drop(&mut self) {
+        let mut state = ROOT_SCOPE.lock().unwrap();
+        state.depth = state.depth.saturating_sub(1);
+        if state.depth == 0 {
+            state.key = None;
+            state.slot = None;
+        }
+    }
+}
+
+pub fn root_snapshot_scope() -> RootSnapshotGuard {
+    ROOT_SCOPE.lock().unwrap().depth += 1;
+    RootSnapshotGuard(())
+}
+
+pub(crate) fn root_snapshot() -> Arc<RootSnapshot> {
+    let slot = {
+        let mut state = ROOT_SCOPE.lock().unwrap();
+        if state.depth == 0 {
+            None
+        } else {
+            let key = RootSnapshotKey::current();
+            if state.key.as_ref() != Some(&key) || state.slot.is_none() {
+                state.key = Some(key);
+                state.slot = Some(Arc::new(OnceLock::new()));
+            }
+            state.slot.clone()
+        }
+    };
+    let Some(slot) = slot else {
+        return Arc::new(RootSnapshot::build());
+    };
+    Arc::clone(slot.get_or_init(|| Arc::new(RootSnapshot::build())))
+}
+
+pub fn inside_source(path: &Path) -> crate::Result<bool> {
+    let target = canonicalize_with_tail(path)?;
+    let snapshot = root_snapshot();
+    Ok(snapshot
+        .protected_canonical
+        .iter()
+        .any(|root| path_within(&target, root)))
 }
 
 pub fn uri_examples() -> Vec<String> {
@@ -379,4 +548,17 @@ pub fn uri_examples() -> Vec<String> {
         }));
     }
     examples
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_snapshot_scope_reuses_snapshot_across_calls() {
+        let _guard = root_snapshot_scope();
+        let first = root_snapshot();
+        let second = root_snapshot();
+        assert!(Arc::ptr_eq(&first, &second));
+    }
 }

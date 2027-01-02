@@ -49,7 +49,7 @@ pub fn json_object(raw: &Value) -> Option<Value> {
 }
 pub fn parse_json(raw: &Value) -> Value {
     raw.as_str()
-        .and_then(|text| crate::compat::json::from_str(text).ok())
+        .and_then(crate::compat::json::from_str_opt)
         .unwrap_or_else(|| raw.clone())
 }
 
@@ -205,7 +205,7 @@ fn quoted(text: &str) -> String {
 }
 pub fn parsed_string(value: &Value) -> Option<Value> {
     let parsed: Value =
-        crate::compat::json::from_str(value.as_str()?.trim()).ok()?;
+        crate::compat::json::from_str_opt(value.as_str()?.trim())?;
     (!parsed.is_null()).then_some(parsed)
 }
 pub fn truthy(value: &Value) -> bool {

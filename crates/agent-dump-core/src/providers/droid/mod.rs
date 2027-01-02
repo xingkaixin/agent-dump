@@ -1,14 +1,16 @@
 use crate::providers::claude::title_line;
 use crate::providers::claude::transcript::Decoder;
 use crate::providers::contract::{
-    DiagnosticSink, Discovery, Lookup, Provider, SessionFailure, Window,
-    source_roots,
+    DiagnosticSink, Discovery, Lookup, Provider, RecoverableDiagnostic,
+    SessionFailure, Window, source_roots,
 };
 use crate::providers::error::ProviderError;
 use crate::providers::files as file_sessions;
 use crate::providers::title::basename;
 use crate::session::timestamp::Timestamp;
-use crate::session::usage::{UNKNOWN_MODEL, UsageTotals, value_to_u64};
+use crate::session::usage::{
+    SessionUsage, UNKNOWN_MODEL, UsageTotals, value_to_u64,
+};
 use crate::session::{Message, Part, Session, SessionData, Stats};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -107,7 +109,7 @@ struct Scan {
 fn json_file(path: &Path) -> Value {
     crate::storage::source_io::read(path)
         .ok()
-        .and_then(|bytes| crate::compat::json::from_slice(&bytes).ok())
+        .and_then(|bytes| crate::compat::json::from_slice_opt(&bytes))
         .unwrap_or_default()
 }
 
@@ -210,8 +212,7 @@ fn tool_input(value: &Value) -> Value {
         .filter(|v| !v.is_null())
         .or_else(|| value.get("arguments").filter(|v| !v.is_null()));
     match raw {
-        Some(Value::String(text)) => crate::compat::json::from_str(text)
-            .ok()
+        Some(Value::String(text)) => crate::compat::json::from_str_opt(text)
             .filter(|parsed| {
                 matches!(parsed, Value::Object(_) | Value::Array(_))
             })
@@ -380,7 +381,7 @@ fn transcript(
 ) -> crate::Result<Transcript> {
     let mut start = None;
     let mut figures = TurnFigures::default();
-    let mut decoder = Decoder::new("droid", HashMap::new());
+    let mut decoder = Decoder::new("droid", std::sync::Arc::default());
     crate::providers::jsonl::scan_numbered(
         path,
         diagnostics,
@@ -656,14 +657,14 @@ impl Droid {
         }))
     }
 
-    fn build_stats(
-        &self,
+    fn build_stats_from_parts(
         session: &Session,
         message_count: usize,
+        settings_counts: TokenCounts,
         figures: &TurnFigures,
+        models: Option<&HashMap<String, String>>,
+        owner_models: impl FnOnce() -> HashMap<String, String>,
     ) -> Stats {
-        let settings = settings(&session.source_path);
-        let settings_counts = parse_token_counts(&settings["tokenUsage"]);
         if settings_counts.has_positive() {
             return Stats {
                 message_count,
@@ -683,11 +684,10 @@ impl Droid {
         let mut by_model_usage: BTreeMap<String, UsageTotals> = BTreeMap::new();
         if !figures.by_model.is_empty() {
             let loaded_models;
-            let models = if let Some(models) = &self.models {
+            let models = if let Some(models) = models {
                 models
             } else {
-                loaded_models =
-                    custom_models(&self.owner_for(&session.source_path));
+                loaded_models = owner_models();
                 &loaded_models
             };
             for (raw_model, bucket) in &figures.by_model {
@@ -730,6 +730,155 @@ impl Droid {
             ..Stats::default()
         }
     }
+
+    fn build_stats(
+        &self,
+        session: &Session,
+        message_count: usize,
+        figures: &TurnFigures,
+    ) -> Stats {
+        let settings = settings(&session.source_path);
+        let settings_counts = parse_token_counts(&settings["tokenUsage"]);
+        Self::build_stats_from_parts(
+            session,
+            message_count,
+            settings_counts,
+            figures,
+            self.models.as_ref(),
+            || custom_models(&self.owner_for(&session.source_path)),
+        )
+    }
+
+    fn missing(&self, path: &Path) -> crate::Result<crate::Error> {
+        Ok(ProviderError::missing(
+            ["session source file is missing"; 2],
+            path,
+            Vec::new(),
+            source_roots(self)?,
+            vec![
+                [
+                    "Confirm the Droid session file is still under the \
+                     sessions or projects directory.",
+                    "确认 Droid 会话文件仍位于 sessions 或 projects 目录下。",
+                ],
+                [
+                    "Re-run `agent-dump --list` to confirm the session \
+                     still exists.",
+                    "重新运行 `agent-dump --list` 确认该会话是否仍存在。",
+                ],
+            ],
+        )
+        .into())
+    }
+
+    fn scan_turn_figures(
+        path: &Path,
+        diagnostics: &mut DiagnosticSink<'_>,
+    ) -> crate::Result<TurnFigures> {
+        use std::io::BufRead;
+
+        let mut reader = std::io::BufReader::with_capacity(
+            64 * 1024,
+            crate::storage::source_io::open(path)?,
+        );
+        let mut line = Vec::new();
+        let mut figures = TurnFigures::default();
+        let mut number = 0usize;
+        let mut skipped = Vec::new();
+        let mut count = 0usize;
+        loop {
+            line.clear();
+            if crate::storage::source_io::at(
+                path,
+                reader.read_until(b'\n', &mut line),
+            )? == 0
+            {
+                break;
+            }
+            number += 1;
+            let start = line
+                .iter()
+                .position(|b| !b.is_ascii_whitespace())
+                .unwrap_or(line.len());
+            if start == line.len() {
+                continue;
+            }
+            let end = line
+                .iter()
+                .rposition(|b| !b.is_ascii_whitespace())
+                .map_or(start, |idx| idx + 1);
+            let trimmed = &line[start..end];
+            let terminated = matches!(line.last(), Some(b'\n' | b'\r'));
+            if trimmed.first() != Some(&b'{') || trimmed.last() != Some(&b'}') {
+                if terminated {
+                    count += 1;
+                    if skipped.len() < 5 {
+                        skipped.push(number);
+                    }
+                }
+                continue;
+            }
+            if !crate::compat::json::contains_bytes(
+                trimmed,
+                b"agent_turn_figures",
+            ) {
+                continue;
+            }
+            if let Some(record) = crate::compat::json::from_slice_opt(trimmed)
+                .filter(Value::is_object)
+            {
+                if record["type"].as_str() == Some("agent_turn_figures") {
+                    record_turn_figures(&record, &mut figures);
+                }
+            } else if terminated {
+                count += 1;
+                if skipped.len() < 5 {
+                    skipped.push(number);
+                }
+            }
+        }
+        if count > 0 {
+            diagnostics(RecoverableDiagnostic::JsonlRecordsSkipped {
+                path: path.to_owned(),
+                count,
+                lines: skipped,
+            })?;
+        }
+        Ok(figures)
+    }
+
+    fn read_usage_one(
+        &self,
+        session: &Session,
+        cached_models: &HashMap<PathBuf, HashMap<String, String>>,
+        diagnostics: &mut DiagnosticSink<'_>,
+    ) -> crate::Result<SessionUsage> {
+        if !session.source_path.exists() {
+            return Err(self.missing(&session.source_path)?);
+        }
+        let message_count = session.message_count.unwrap_or(0);
+        let settings = settings(&session.source_path);
+        let settings_counts = parse_token_counts(&settings["tokenUsage"]);
+        let figures = if settings_counts.has_positive() {
+            TurnFigures::default()
+        } else {
+            Self::scan_turn_figures(&session.source_path, diagnostics)?
+        };
+        let owner = self.owner_for(&session.source_path);
+        let models = self.models.as_ref().or_else(|| cached_models.get(&owner));
+        let stats = Self::build_stats_from_parts(
+            session,
+            message_count,
+            settings_counts,
+            &figures,
+            models,
+            || custom_models(&owner),
+        );
+        Ok(SessionUsage::from_session_data(
+            &session.payload(Vec::new(), stats),
+            &session.model,
+        ))
+    }
 }
 
 impl Provider for Droid {
@@ -738,6 +887,7 @@ impl Provider for Droid {
         window: Window,
         _diagnostics: &mut DiagnosticSink<'_>,
     ) -> crate::Result<Discovery> {
+        let _root_scope = crate::providers::registry::root_snapshot_scope();
         self.models = None;
         let stores = self.select_stores()?;
         let mut discovery = Discovery::default();
@@ -785,22 +935,60 @@ impl Provider for Droid {
         id: &str,
         _diagnostics: &mut DiagnosticSink<'_>,
     ) -> crate::Result<Lookup> {
+        let _root_scope = crate::providers::registry::root_snapshot_scope();
         self.models = None;
+        if !file_sessions::is_safe_path_segment(id) {
+            return Ok(Lookup::default());
+        }
         let stores = self.select_stores()?;
         let mut lookup = Lookup::default();
+        let filename = format!("{id}.jsonl");
         for store in stores {
             let result = (|| {
-                let mut files =
-                    file_sessions::files(&store, Some(2), |path, _| {
-                        path.extension().is_some_and(|ext| ext == "jsonl")
-                    })?;
+                // Droid session IDs always equal the .jsonl file stem at depth <= 2.
+                let mut files = file_sessions::SourceFiles::default();
+                let top = store.join(&filename);
+                if top.is_file() {
+                    files.paths.push(top);
+                }
+                match std::fs::read_dir(&store) {
+                    Ok(entries) => {
+                        for entry in entries {
+                            match entry {
+                                Ok(entry) => {
+                                    let nested = entry.path().join(&filename);
+                                    if nested.is_file() {
+                                        files.paths.push(nested);
+                                    }
+                                }
+                                Err(error) => files.failures.push(
+                                    SessionFailure {
+                                        source:
+                                            crate::storage::source_io::path_text(
+                                                &store,
+                                            ),
+                                        error: error.into(),
+                                    },
+                                ),
+                            }
+                        }
+                    }
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
                 files.paths.sort();
-                file_sessions::find(
+                if files.paths.is_empty() && files.failures.is_empty() {
+                    return Ok(Lookup::default());
+                }
+                file_sessions::find_cached(
+                    "droid",
                     Some(&store),
                     files,
                     id,
-                    |path| path.file_stem().is_some_and(|name| name == id),
-                    |path| self.parse(path, Self::scan(path)?),
+                    |_| true,
+                    Self::scan,
+                    |path, scan| self.parse(path, scan),
                 )
             })();
             match result {
@@ -827,31 +1015,61 @@ impl Provider for Droid {
         diagnostics: &mut DiagnosticSink<'_>,
     ) -> crate::Result<SessionData> {
         if !session.source_path.exists() {
-            return Err(ProviderError::missing(
-                ["session source file is missing"; 2],
-                &session.source_path,
-                Vec::new(),
-                source_roots(self)?,
-                vec![
-                    [
-                        "Confirm the Droid session file is still under the \
-                         sessions or projects directory.",
-                        "确认 Droid 会话文件仍位于 sessions 或 projects 目录下。",
-                    ],
-                    [
-                        "Re-run `agent-dump --list` to confirm the session \
-                         still exists.",
-                        "重新运行 `agent-dump --list` 确认该会话是否仍存在。",
-                    ],
-                ],
-            )
-            .into());
+            return Err(self.missing(&session.source_path)?);
         }
         let Transcript {
             messages, figures, ..
         } = transcript(&session.source_path, diagnostics)?;
         let stats = self.build_stats(session, messages.len(), &figures);
         Ok(session.payload(messages, stats))
+    }
+
+    fn read_usages_bulk(
+        &self,
+        sessions: &[&Session],
+        _zh: bool,
+        diagnostics: &mut DiagnosticSink<'_>,
+    ) -> Option<Vec<crate::Result<SessionUsage>>> {
+        if sessions.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut cached_models: HashMap<PathBuf, HashMap<String, String>> =
+            HashMap::new();
+        if self.models.is_none() {
+            for session in sessions {
+                let owner = self.owner_for(&session.source_path);
+                cached_models
+                    .entry(owner.clone())
+                    .or_insert_with(|| custom_models(&owner));
+            }
+        }
+        let mut results = Vec::with_capacity(sessions.len());
+        let outcome = crate::parallel::ordered(
+            sessions,
+            |&session| {
+                let mut diags = Vec::new();
+                let res =
+                    self.read_usage_one(session, &cached_models, &mut |diag| {
+                        diags.push(diag);
+                        Ok(())
+                    });
+                (res, diags)
+            },
+            |(res, diags)| {
+                for diag in diags {
+                    diagnostics(diag)?;
+                }
+                results.push(res);
+                Ok(())
+            },
+        );
+        match outcome {
+            Ok(()) => Some(results),
+            Err(error) => {
+                let msg = error.to_string();
+                Some(sessions.iter().map(|_| Err(msg.clone().into())).collect())
+            }
+        }
     }
 
     fn search_roots(&self) -> crate::Result<Vec<(&'static str, PathBuf)>> {
@@ -1388,5 +1606,17 @@ mod tests {
         assert_eq!(settings_data.stats.output_tokens(), 5);
         assert_eq!(settings_data.stats.cache_read_tokens(), 20);
         assert_eq!(settings_data.stats.cache_write_tokens(), 3);
+
+        let all_sessions: Vec<Session> = by_id.into_values().collect();
+        let refs: Vec<&Session> = all_sessions.iter().collect();
+        let bulk = provider
+            .read_usages_bulk(&refs, false, &mut |_| Ok(()))
+            .unwrap();
+        for (session, bulk_res) in all_sessions.iter().zip(bulk) {
+            let full = provider.read(session, false, &mut |_| Ok(())).unwrap();
+            let expected =
+                SessionUsage::from_session_data(&full, &session.model);
+            assert_eq!(bulk_res.unwrap(), expected, "droid {}", session.id);
+        }
     }
 }

@@ -19,6 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io::BufRead;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// The record fields discovery reads, borrowing strings directly from the line
 /// buffer and skipping unknown or unneeded fields without building a `Value`
@@ -40,6 +41,7 @@ struct FastMessage<'a> {
     role: Option<Cow<'a, str>>,
     model: Option<Cow<'a, str>>,
     content: Option<Cow<'a, str>>,
+    has_user_content: Option<bool>,
     has_assistant_content: bool,
     has_positive_usage: bool,
 }
@@ -217,7 +219,108 @@ impl<'de> serde::de::DeserializeSeed<'de> for ContentSeed {
     }
 }
 
-struct FastMessageSeed;
+struct UserTextItemSeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for UserTextItemSeed {
+    type Value = Option<Cow<'de, str>>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Option<Cow<'de, str>>;
+
+            fn expecting(
+                &self,
+                formatter: &mut std::fmt::Formatter<'_>,
+            ) -> std::fmt::Result {
+                formatter.write_str("a content item")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut text = None;
+                while let Some(key) = map.next_key_seed(KeySeed)? {
+                    if key.as_ref() == "text" {
+                        text = map.next_value_seed(OptStrSeed)?;
+                    } else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(text)
+            }
+
+            ignore_other!(None, int, bool, str, seq);
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct UserContentPresenceSeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for UserContentPresenceSeed {
+    type Value = bool;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<bool, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = bool;
+
+            fn expecting(
+                &self,
+                formatter: &mut std::fmt::Formatter<'_>,
+            ) -> std::fmt::Result {
+                formatter.write_str("user content")
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<bool, E> {
+                Ok(has_user_title_line(v))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut items: A,
+            ) -> Result<bool, A::Error> {
+                let mut joined: Option<String> = None;
+                while let Some(item) =
+                    items.next_element_seed(UserTextItemSeed)?
+                {
+                    let Some(text) = item else {
+                        continue;
+                    };
+                    if let Some(buf) = &mut joined {
+                        buf.push(' ');
+                        buf.push_str(&text);
+                    } else if text.contains('<') {
+                        joined = Some(text.into_owned());
+                    } else if !text.trim().is_empty() {
+                        // Stripped tags never remove visible text preceding '<'.
+                        while items
+                            .next_element::<serde::de::IgnoredAny>()?
+                            .is_some()
+                        {}
+                        return Ok(true);
+                    }
+                }
+                Ok(joined.as_deref().is_some_and(has_user_title_line))
+            }
+
+            ignore_other!(false, int, bool, map);
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct FastMessageSeed {
+    need_prompt: bool,
+}
 
 impl<'de> serde::de::DeserializeSeed<'de> for FastMessageSeed {
     type Value = FastMessage<'de>;
@@ -226,7 +329,9 @@ impl<'de> serde::de::DeserializeSeed<'de> for FastMessageSeed {
         self,
         deserializer: D,
     ) -> Result<Self::Value, D::Error> {
-        struct V;
+        struct V {
+            need_prompt: bool,
+        }
         impl<'de> serde::de::Visitor<'de> for V {
             type Value = FastMessage<'de>;
 
@@ -260,6 +365,14 @@ impl<'de> serde::de::DeserializeSeed<'de> for FastMessageSeed {
                                 has_positive_usage_value(&usage);
                         }
                         "content"
+                            if !self.need_prompt
+                                && out.role.as_deref() == Some("user") =>
+                        {
+                            out.has_user_content = Some(
+                                map.next_value_seed(UserContentPresenceSeed)?,
+                            );
+                        }
+                        "content"
                             if out
                                 .role
                                 .as_deref()
@@ -284,7 +397,9 @@ impl<'de> serde::de::DeserializeSeed<'de> for FastMessageSeed {
 
             ignore_other!(FastMessage::default(), int, bool, str, seq);
         }
-        deserializer.deserialize_any(V)
+        deserializer.deserialize_any(V {
+            need_prompt: self.need_prompt,
+        })
     }
 }
 
@@ -348,12 +463,17 @@ fn child(path: &Path) -> Option<Child> {
     })
 }
 
-/// Maps the tool calls that started subagents to the subagent session ids.
-fn children(path: &Path) -> HashMap<String, String> {
-    let root = subagents_dir(path).map_or_else(
+fn children_root(path: &Path) -> PathBuf {
+    subagents_dir(path).map_or_else(
         || path.with_extension("").join("subagents"),
         Path::to_owned,
-    );
+    )
+}
+
+fn children_in_dir(root: &Path) -> HashMap<String, String> {
+    if !root.is_dir() {
+        return HashMap::new();
+    }
     walkdir::WalkDir::new(root)
         .into_iter()
         .filter_map(Result::ok)
@@ -399,10 +519,12 @@ fn parse_fast_line(
     bytes: &[u8],
     need_cwd: bool,
     need_version: bool,
+    need_prompt: bool,
 ) -> Option<FastLine<'_>> {
     struct V {
         need_cwd: bool,
         need_version: bool,
+        need_prompt: bool,
     }
     impl<'de> serde::de::Visitor<'de> for V {
         type Value = FastLine<'de>;
@@ -443,7 +565,9 @@ fn parse_fast_line(
                         out.ai_title = map.next_value_seed(OptStrSeed)?;
                     }
                     "message" if !internal(&out) => {
-                        out.message = map.next_value_seed(FastMessageSeed)?;
+                        out.message = map.next_value_seed(FastMessageSeed {
+                            need_prompt: self.need_prompt,
+                        })?;
                     }
                     _ => {
                         map.next_value::<serde::de::IgnoredAny>()?;
@@ -464,6 +588,7 @@ fn parse_fast_line(
         V {
             need_cwd,
             need_version,
+            need_prompt,
         },
     )
     .ok()?;
@@ -475,13 +600,15 @@ fn line(
     bytes: &[u8],
     need_cwd: bool,
     need_version: bool,
+    need_prompt: bool,
 ) -> Option<FastLine<'_>> {
-    if let Some(record) = parse_fast_line(bytes, need_cwd, need_version) {
+    if let Some(record) =
+        parse_fast_line(bytes, need_cwd, need_version, need_prompt)
+    {
         return Some(record);
     }
-    let record = crate::compat::json::from_slice(bytes)
-        .ok()
-        .filter(Value::is_object)?;
+    let record =
+        crate::compat::json::from_slice_opt(bytes).filter(Value::is_object)?;
     let opt_str = |value: &Value| value.as_str().map(|s| Cow::Owned(s.into()));
     let message = &record["message"];
     let content = match &message["content"] {
@@ -527,6 +654,7 @@ fn line(
             role: opt_str(&message["role"]),
             model: opt_str(&message["model"]),
             content,
+            has_user_content: None,
             has_assistant_content,
             has_positive_usage,
         },
@@ -546,6 +674,13 @@ pub(super) fn user_title_line(value: &str) -> Option<String> {
         .lines()
         .find(|line| !line.trim().is_empty())
         .and_then(normalize_title)
+}
+
+fn has_user_title_line(value: &str) -> bool {
+    if !value.contains('<') {
+        return !value.trim().is_empty();
+    }
+    !crate::providers::text::clean_user(value).trim().is_empty()
 }
 
 /// Providers that keep Claude Code's `projects/` transcript layout.
@@ -1043,7 +1178,7 @@ fn read_desktop_sidecar_title(path: &Path) -> Option<String> {
     let (sidecar_path, local_id) = desktop_sidecar_path(path)?;
     let stem = path.file_stem()?.to_str()?;
     let bytes = std::fs::read(&sidecar_path).ok()?;
-    let value: Value = crate::compat::json::from_slice(&bytes).ok()?;
+    let value: Value = crate::compat::json::from_slice_opt(&bytes)?;
     if value["sessionId"].as_str() != Some(local_id.as_str())
         || value["cliSessionId"].as_str() != Some(stem)
     {
@@ -1064,9 +1199,58 @@ fn is_session_jsonl(path: &Path, base: &Path) -> bool {
                 .is_some())
 }
 
+fn enter_claude_dir(entry: &walkdir::DirEntry) -> bool {
+    entry.file_name() != "tool-results"
+}
+
 fn claude_files(base: &Path) -> crate::Result<SourceFiles> {
-    let mut files = file_sessions::files(base, None, is_session_jsonl)?;
+    let mut files = file_sessions::files_filtered(
+        base,
+        None,
+        enter_claude_dir,
+        is_session_jsonl,
+    )?;
     crate::storage::source_io::at(base, std::fs::read_dir(base))?;
+    files.paths.sort();
+    Ok(files)
+}
+
+fn probe_direct_project_files(
+    projects_root: &Path,
+    id: &str,
+) -> crate::Result<SourceFiles> {
+    if !file_sessions::is_safe_path_segment(id) || id == "journal" {
+        return Ok(SourceFiles::default());
+    }
+    let filename = format!("{id}.jsonl");
+    let entries = match std::fs::read_dir(projects_root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(SourceFiles::default());
+        }
+        Err(error) => {
+            return Err(crate::storage::source_io::at::<()>(
+                projects_root,
+                Err(error),
+            )
+            .unwrap_err());
+        }
+    };
+    let mut files = SourceFiles::default();
+    for entry in entries {
+        match entry {
+            Ok(entry) => {
+                let candidate = entry.path().join(&filename);
+                if candidate.is_file() {
+                    files.paths.push(candidate);
+                }
+            }
+            Err(error) => files.failures.push(SessionFailure {
+                source: crate::storage::source_io::path_text(projects_root),
+                error: error.into(),
+            }),
+        }
+    }
     files.paths.sort();
     Ok(files)
 }
@@ -1080,10 +1264,16 @@ enum Roots {
     },
 }
 
+type ChildrenCache =
+    Mutex<HashMap<PathBuf, Arc<OnceLock<Arc<HashMap<String, String>>>>>>;
+
 pub struct Claude {
     kind: Kind,
     roots: Roots,
     titles: HashMap<PathBuf, HashMap<String, Value>>,
+    children_cache: ChildrenCache,
+    #[cfg(test)]
+    children_scans: std::sync::atomic::AtomicUsize,
 }
 
 impl Claude {
@@ -1094,6 +1284,9 @@ impl Claude {
                 kind,
                 roots: Roots::Single(kind.roots()),
                 titles: HashMap::new(),
+                children_cache: Mutex::new(HashMap::new()),
+                #[cfg(test)]
+                children_scans: std::sync::atomic::AtomicUsize::new(0),
             },
         }
     }
@@ -1132,14 +1325,36 @@ impl Claude {
                 default_owner,
             },
             titles: HashMap::new(),
+            children_cache: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            children_scans: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    fn children_for(&self, path: &Path) -> Arc<HashMap<String, String>> {
+        let root = children_root(path);
+        let slot = {
+            let mut guard = self.children_cache.lock().unwrap();
+            Arc::clone(
+                guard
+                    .entry(root.clone())
+                    .or_insert_with(|| Arc::new(OnceLock::new())),
+            )
+        };
+        Arc::clone(slot.get_or_init(|| {
+            #[cfg(test)]
+            self.children_scans
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Arc::new(children_in_dir(&root))
+        }))
     }
 
     fn single_files(&mut self) -> crate::Result<SourceFiles> {
         let Roots::Single(roots) = &mut self.roots else {
             return Ok(SourceFiles::default());
         };
-        let files = roots.files(None, is_session_jsonl)?;
+        let files =
+            roots.files_filtered(None, enter_claude_dir, is_session_jsonl)?;
         if let Some(base) = &roots.base {
             crate::storage::source_io::at(base, std::fs::read_dir(base))?;
         }
@@ -1255,9 +1470,13 @@ impl Claude {
                 continue;
             }
             index += 1;
-            let Some(record) =
-                self::line(&line, scan.cwd.is_none(), scan.version.is_none())
-            else {
+            let need_prompt = scan.prompt_title.is_none() && index <= 20;
+            let Some(record) = self::line(
+                &line,
+                scan.cwd.is_none(),
+                scan.version.is_none(),
+                need_prompt,
+            ) else {
                 if index == 1 {
                     return Ok(None);
                 }
@@ -1317,14 +1536,21 @@ impl Claude {
             if scan.model.is_empty() && !raw_model.is_empty() && !synthetic {
                 scan.model = raw_model.into();
             }
-            let prompt = (role == "user")
-                .then(|| message.content.as_deref().and_then(user_title_line))
-                .flatten();
-            if !role.trim().is_empty() && (role != "user" || prompt.is_some()) {
-                scan.visible += 1;
-            }
-            if scan.prompt_title.is_none() && index <= 20 {
+            let user_visible = if role != "user" {
+                false
+            } else if let Some(present) = message.has_user_content {
+                present
+            } else if need_prompt {
+                let prompt =
+                    message.content.as_deref().and_then(user_title_line);
+                let present = prompt.is_some();
                 scan.prompt_title = prompt;
+                present
+            } else {
+                message.content.as_deref().is_some_and(has_user_title_line)
+            };
+            if !role.trim().is_empty() && (role != "user" || user_visible) {
+                scan.visible += 1;
             }
         }
         Ok((index > 0).then_some(scan))
@@ -1417,6 +1643,7 @@ impl Provider for Claude {
         diagnostics: &mut DiagnosticSink<'_>,
     ) -> crate::Result<Discovery> {
         self.titles.clear();
+        self.children_cache.lock().unwrap().clear();
         if matches!(self.roots, Roots::Single(_)) {
             let files = self.single_files()?;
             return file_sessions::discover(
@@ -1485,6 +1712,7 @@ impl Provider for Claude {
         diagnostics: &mut DiagnosticSink<'_>,
     ) -> crate::Result<Lookup> {
         self.titles.clear();
+        self.children_cache.lock().unwrap().clear();
         let preferred = |path: &Path| {
             path.file_stem().is_some_and(|name| {
                 name == id
@@ -1492,18 +1720,39 @@ impl Provider for Claude {
                         == Some(id)
             })
         };
-        if matches!(self.roots, Roots::Single(_)) {
-            let files = self.single_files()?;
-            let base = match &self.roots {
-                Roots::Single(roots) => roots.base.clone(),
-                Roots::Claude { .. } => None,
+        let _root_scope = crate::providers::registry::root_snapshot_scope();
+        if let Roots::Single(roots) = &mut self.roots {
+            roots.select()?;
+            let Some(base) = roots.base.clone() else {
+                return Ok(Lookup::default());
             };
-            return file_sessions::find(
-                base.as_deref(),
+            let direct = probe_direct_project_files(&base, id)?;
+            if !direct.paths.is_empty() {
+                let found = file_sessions::find_cached(
+                    self.kind.agent(),
+                    Some(&base),
+                    direct,
+                    id,
+                    preferred,
+                    Self::scan,
+                    |path, scan| self.parse(path, scan, diagnostics),
+                )?;
+                if found.session.is_some() {
+                    return Ok(found);
+                }
+            }
+            let mut files = self.single_files()?;
+            files.paths.retain(|path| {
+                preferred(path) || subagents_dir(path).is_some()
+            });
+            return file_sessions::find_cached(
+                self.kind.agent(),
+                Some(&base),
                 files,
                 id,
                 preferred,
-                |path| self.parse(path, Self::scan(path)?, diagnostics),
+                Self::scan,
+                |path, scan| self.parse(path, scan, diagnostics),
             );
         }
         let (stores, failures) = self.claude_stores()?;
@@ -1513,6 +1762,21 @@ impl Provider for Claude {
         };
         for store in stores {
             let result = (|| {
+                let direct = probe_direct_project_files(&store.projects, id)?;
+                if !direct.paths.is_empty() {
+                    let found = file_sessions::find_cached(
+                        self.kind.agent(),
+                        Some(&store.projects),
+                        direct,
+                        id,
+                        preferred,
+                        Self::scan,
+                        |path, scan| self.parse(path, scan, diagnostics),
+                    )?;
+                    if found.session.is_some() {
+                        return Ok(found);
+                    }
+                }
                 let mut files = claude_files(&store.projects)?;
                 // Only subagents can override their session ID via `.meta.json`;
                 // regular transcripts always use their file stem as ID.
@@ -1574,9 +1838,71 @@ impl Provider for Claude {
         crate::providers::claude::transcript::read(
             session,
             self.kind.agent(),
-            children(&session.source_path),
+            self.children_for(&session.source_path),
             diagnostics,
         )
+    }
+
+    fn read_usages_bulk(
+        &self,
+        sessions: &[&Session],
+        _zh: bool,
+        diagnostics: &mut DiagnosticSink<'_>,
+    ) -> Option<Vec<crate::Result<crate::session::usage::SessionUsage>>> {
+        if sessions.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut results = Vec::with_capacity(sessions.len());
+        let outcome = crate::parallel::ordered(
+            sessions,
+            |&session| {
+                let mut diags = Vec::new();
+                let res = if session.source_path.exists() {
+                    crate::providers::claude::transcript::read_usage(
+                        session,
+                        &mut |diag| {
+                            diags.push(diag);
+                            Ok(())
+                        },
+                    )
+                } else {
+                    crate::providers::contract::source_roots(self).and_then(
+                        |roots| {
+                            Err(crate::providers::error::ProviderError::missing(
+                                ["session source file is missing"; 2],
+                                &session.source_path,
+                                Vec::new(),
+                                roots,
+                                vec![
+                                    self.kind.location_hint(),
+                                    [
+                                        "Re-run `agent-dump --list` to confirm the session \
+                                         still exists.",
+                                        "重新运行 `agent-dump --list` 确认该会话是否仍存在。",
+                                    ],
+                                ],
+                            )
+                            .into())
+                        },
+                    )
+                };
+                (res, diags)
+            },
+            |(res, diags)| {
+                for diag in diags {
+                    diagnostics(diag)?;
+                }
+                results.push(res);
+                Ok(())
+            },
+        );
+        match outcome {
+            Ok(()) => Some(results),
+            Err(error) => {
+                let msg = error.to_string();
+                Some(sessions.iter().map(|_| Err(msg.clone().into())).collect())
+            }
+        }
     }
 
     fn search_roots(&self) -> crate::Result<Vec<(&'static str, PathBuf)>> {
@@ -1598,11 +1924,18 @@ impl Provider for Claude {
                 selected_owner,
                 ..
             } => {
-                let resolved = resolve_claude_roots(&env(), true)?;
-                *selected_owner =
-                    resolved.stores.first().map(|store| store.owner.clone());
+                // Desktop's container is already in protected_extras; walking
+                // local_* children only yields the same container owner.
+                let current_env = env();
+                let resolved = resolve_claude_roots(&current_env, false)?;
+                *selected_owner = resolved
+                    .stores
+                    .first()
+                    .map(|store| store.owner.clone())
+                    .or_else(|| resolved.protected_extras.first().cloned());
                 let mut protected = Vec::new();
                 let mut seen = HashSet::new();
+                let no_stores = resolved.stores.is_empty();
                 for store in resolved.stores {
                     if seen.insert(canonical_root_key(&store.owner)) {
                         protected.push(store.owner);
@@ -1612,6 +1945,12 @@ impl Provider for Claude {
                     if seen.insert(canonical_root_key(&extra)) {
                         protected.push(extra);
                     }
+                }
+                if no_stores
+                    && current_env.fallback.exists()
+                    && seen.insert(canonical_root_key(&current_env.fallback))
+                {
+                    protected.push(current_env.fallback);
                 }
                 Ok(protected)
             }
