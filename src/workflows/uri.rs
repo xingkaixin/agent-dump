@@ -39,6 +39,7 @@ const DISK_CACHE_MAGIC_DETAILS: &[u8; 8] = b"ADRD0002";
 const DISK_CACHE_MAGIC_CTX: &[u8; 8] = b"ADCC0002";
 const DISK_CACHE_SUFFIX_READ: &str = "read2";
 const DISK_CACHE_SUFFIX_DETAILS: &str = "details2";
+const DISK_CACHE_SUFFIX_CTX: &str = "ctx2";
 const DISK_CACHE_MAX_BYTES: u64 = 192 << 20;
 const DISK_CACHE_MAX_ENTRIES: usize = 8;
 const DISK_CACHE_MIN_PERSIST_BYTES: usize = 64 * 1024;
@@ -2959,115 +2960,163 @@ fn try_read_disk_page(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn write_disk_ctx_cache(
+fn window_and_write_disk_ctx_cache(
     dir: &Path,
     scheme: &str,
     source_root: &Path,
     id: &str,
-    revision: &str,
+    locator: &str,
+    before: usize,
+    after: usize,
     incomplete: bool,
     zh: bool,
     warnings: &[u8],
     sources: &[SourceStat],
     data: &SessionData,
-) {
-    if sources.is_empty() || !can_write_disk_cache(dir) {
-        return;
+    fallback_revision: impl FnOnce(&SessionData) -> crate::Result<(String, usize)>,
+) -> crate::Result<Range<usize>> {
+    if !locator.contains(':') {
+        return Err(t("MESSAGE_LOCATOR_INVALID", zh, &[]).into());
+    }
+    if sources.is_empty()
+        || data.messages.is_empty()
+        || !can_write_disk_cache(dir)
+    {
+        let (revision, _) = fallback_revision(data)?;
+        return context::window_with_revision(
+            data, &revision, locator, before, after, zh,
+        );
     }
     let Some((tmp_path, mut file)) = create_private_temp_file(dir) else {
-        return;
+        let (revision, _) = fallback_revision(data)?;
+        return context::window_with_revision(
+            data, &revision, locator, before, after, zh,
+        );
     };
-    let result = (|| -> std::io::Result<u64> {
-        let mut header_buf = Vec::with_capacity(512);
-        write_disk_header(
-            &mut header_buf,
-            &DiskHeaderWrite {
-                magic: *DISK_CACHE_MAGIC_CTX,
-                scheme,
-                source_root,
-                id,
-                revision,
-                incomplete,
-                zh,
-                extra_flags: 0,
-                warnings,
-                sources,
-                total_messages: data.messages.len(),
-                expected_file_len: 0,
-            },
-        )?;
-        let index_offset = header_buf.len() as u64;
-        let index_size = data.messages.len() * CTX_INDEX_ENTRY_BYTES;
-        let mut index_buf = vec![0u8; index_size];
-        let mut payload_pos = index_offset + index_size as u64;
 
-        file.write_all(&header_buf)?;
-        file.write_all(&index_buf)?;
-        let mut writer = BufWriter::with_capacity(64 * 1024, &mut file);
-        let mut msg_buf = Vec::with_capacity(4096);
+    let revision_placeholder = "0".repeat(64);
+    let mut header_buf = Vec::with_capacity(512);
+    let init_ok = write_disk_header(
+        &mut header_buf,
+        &DiskHeaderWrite {
+            magic: *DISK_CACHE_MAGIC_CTX,
+            scheme,
+            source_root,
+            id,
+            revision: &revision_placeholder,
+            incomplete,
+            zh,
+            extra_flags: 0,
+            warnings,
+            sources,
+            total_messages: data.messages.len(),
+            expected_file_len: 0,
+        },
+    )
+    .is_ok();
+    let index_offset = header_buf.len() as u64;
+    let index_size = data.messages.len() * CTX_INDEX_ENTRY_BYTES;
+    let mut index_buf = vec![0u8; index_size];
+    let mut payload_pos = index_offset + index_size as u64;
+    let mut write_aborted = !init_ok
+        || payload_pos > DISK_CACHE_MAX_BYTES
+        || file.write_all(&header_buf).is_err()
+        || file.write_all(&index_buf).is_err();
 
-        for (idx, message) in data.messages.iter().enumerate() {
-            msg_buf.clear();
-            serde_json::to_writer(&mut msg_buf, message)
-                .map_err(std::io::Error::other)?;
-            let offset = payload_pos;
-            let len = u32::try_from(msg_buf.len())
-                .map_err(|_| std::io::Error::other("message too large"))?;
-            writer.write_all(&msg_buf)?;
-            payload_pos = payload_pos.saturating_add(msg_buf.len() as u64);
-            if payload_pos > DISK_CACHE_MAX_BYTES {
-                return Err(std::io::Error::other("cache entry exceeds limit"));
-            }
-            let slot = &mut index_buf[idx * CTX_INDEX_ENTRY_BYTES
-                ..(idx + 1) * CTX_INDEX_ENTRY_BYTES];
-            slot[0..8].copy_from_slice(&offset.to_le_bytes());
-            slot[8..12].copy_from_slice(&len.to_le_bytes());
-        }
-        writer.flush()?;
-        drop(writer);
-        header_buf.clear();
-        write_disk_header(
-            &mut header_buf,
-            &DiskHeaderWrite {
-                magic: *DISK_CACHE_MAGIC_CTX,
-                scheme,
-                source_root,
-                id,
-                revision,
-                incomplete,
-                zh,
-                extra_flags: 0,
-                warnings,
-                sources,
-                total_messages: data.messages.len(),
-                expected_file_len: payload_pos,
-            },
-        )?;
-        file.seek(SeekFrom::Start(0))?;
-        file.write_all(&header_buf)?;
-        file.write_all(&index_buf)?;
-        file.flush()?;
-        Ok(payload_pos)
-    })();
-    drop(file);
-    match result {
-        Ok(size) if size <= DISK_CACHE_MAX_BYTES => {
-            let final_path =
-                disk_cache_file_path(dir, scheme, source_root, id, "ctx");
-            if std::fs::rename(&tmp_path, &final_path).is_ok() {
-                prune_disk_cache_dir(dir, &final_path);
+    let mut writer = BufWriter::with_capacity(64 * 1024, &mut file);
+    let mut msg_idx = 0usize;
+    let rev_res = context::revision_with_message_json(data, |msg_bytes| {
+        let idx = msg_idx;
+        msg_idx += 1;
+        if !write_aborted {
+            let next_pos = payload_pos.saturating_add(msg_bytes.len() as u64);
+            if next_pos > DISK_CACHE_MAX_BYTES {
+                write_aborted = true;
+            } else if let Ok(len) = u32::try_from(msg_bytes.len())
+                && writer.write_all(msg_bytes).is_ok()
+            {
+                let slot = &mut index_buf[idx * CTX_INDEX_ENTRY_BYTES
+                    ..(idx + 1) * CTX_INDEX_ENTRY_BYTES];
+                slot[0..8].copy_from_slice(&payload_pos.to_le_bytes());
+                slot[8..12].copy_from_slice(&len.to_le_bytes());
+                payload_pos = next_pos;
             } else {
-                let _ = std::fs::remove_file(&tmp_path);
+                write_aborted = true;
             }
         }
-        _ => {
+        Ok(())
+    });
+    let flush_ok = !write_aborted && writer.flush().is_ok();
+    drop(writer);
+
+    let (revision, _) = match rev_res {
+        Ok(pair) => pair,
+        Err(error) => {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(error);
+        }
+    };
+    let range = match context::window_with_revision(
+        data, &revision, locator, before, after, zh,
+    ) {
+        Ok(range) => range,
+        Err(error) => {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(error);
+        }
+    };
+
+    let finalized =
+        flush_ok && revision.len() == revision_placeholder.len() && {
+            header_buf.clear();
+            write_disk_header(
+                &mut header_buf,
+                &DiskHeaderWrite {
+                    magic: *DISK_CACHE_MAGIC_CTX,
+                    scheme,
+                    source_root,
+                    id,
+                    revision: &revision,
+                    incomplete,
+                    zh,
+                    extra_flags: 0,
+                    warnings,
+                    sources,
+                    total_messages: data.messages.len(),
+                    expected_file_len: payload_pos,
+                },
+            )
+            .is_ok()
+                && header_buf.len() as u64 == index_offset
+                && file.seek(SeekFrom::Start(0)).is_ok()
+                && file.write_all(&header_buf).is_ok()
+                && file.write_all(&index_buf).is_ok()
+                && file.flush().is_ok()
+        };
+    drop(file);
+    if finalized && payload_pos <= DISK_CACHE_MAX_BYTES {
+        let final_path = disk_cache_file_path(
+            dir,
+            scheme,
+            source_root,
+            id,
+            DISK_CACHE_SUFFIX_CTX,
+        );
+        if std::fs::rename(&tmp_path, &final_path).is_ok() {
+            prune_disk_cache_dir(dir, &final_path);
+        } else {
             let _ = std::fs::remove_file(&tmp_path);
         }
+    } else {
+        let _ = std::fs::remove_file(&tmp_path);
     }
+    Ok(range)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn try_read_disk_context_json(
+fn try_read_disk_context(
     dir: &Path,
     scheme: &str,
     source_root: &Path,
@@ -3078,7 +3127,13 @@ fn try_read_disk_context_json(
     out: &mut impl Write,
     warnings: &mut impl Write,
 ) -> Option<crate::Result<()>> {
-    let path = disk_cache_file_path(dir, scheme, source_root, id, "ctx");
+    let path = disk_cache_file_path(
+        dir,
+        scheme,
+        source_root,
+        id,
+        DISK_CACHE_SUFFIX_CTX,
+    );
     let mut file = File::open(&path).ok()?;
     let (header, index_offset) = read_and_validate_disk_header(
         &mut file,
@@ -3110,52 +3165,109 @@ fn try_read_disk_context_json(
             return Some(Err(error));
         }
     };
-    let mut raw_messages = Vec::with_capacity(range.len());
-    for msg_idx in range.clone() {
-        let pos = index_offset + (msg_idx * CTX_INDEX_ENTRY_BYTES) as u64;
-        file.seek(SeekFrom::Start(pos)).ok()?;
-        let mut entry = [0u8; CTX_INDEX_ENTRY_BYTES];
-        file.read_exact(&mut entry).ok()?;
+    let window_index_pos =
+        index_offset + (range.start * CTX_INDEX_ENTRY_BYTES) as u64;
+    let mut window_index = vec![0u8; range.len() * CTX_INDEX_ENTRY_BYTES];
+    file.seek(SeekFrom::Start(window_index_pos)).ok()?;
+    file.read_exact(&mut window_index).ok()?;
+
+    if operation.json {
+        let mut raw_messages = Vec::with_capacity(range.len());
+        for (i, entry) in
+            window_index.chunks_exact(CTX_INDEX_ENTRY_BYTES).enumerate()
+        {
+            let msg_idx = range.start + i;
+            let offset = u64::from_le_bytes(entry[0..8].try_into().unwrap());
+            let len = u32::from_le_bytes(entry[8..12].try_into().unwrap());
+            if offset < index_end
+                || offset.checked_add(u64::from(len))? > file_len
+            {
+                return None;
+            }
+            file.seek(SeekFrom::Start(offset)).ok()?;
+            let mut buf = vec![0u8; len as usize];
+            file.read_exact(&mut buf).ok()?;
+            serde_json::from_slice::<serde::de::IgnoredAny>(&buf).ok()?;
+            raw_messages.push((msg_idx + 1, buf));
+        }
+        let write_res = (|| -> crate::Result<()> {
+            if !header.warnings.is_empty() {
+                warnings.write_all(&header.warnings)?;
+            }
+            out.write_all(
+                br#"{"schema_version":1,"kind":"context","status":"#,
+            )?;
+            out.write_all(if header.incomplete {
+                br#""partial""#
+            } else {
+                br#""ok""#
+            })?;
+            out.write_all(br#","data":{"uri":"#)?;
+            serde_json::to_writer(&mut *out, &operation.uri)?;
+            out.write_all(br#","locator":"#)?;
+            serde_json::to_writer(&mut *out, locator)?;
+            write!(
+                out,
+                r#","total_messages":{},"start":{},"end":{},"messages":["#,
+                header.total_messages,
+                range.start + 1,
+                range.end
+            )?;
+            for (idx, (position, raw_json)) in raw_messages.iter().enumerate() {
+                if idx > 0 {
+                    out.write_all(b",")?;
+                }
+                write!(out, r#"{{"position":{position},"message":"#)?;
+                out.write_all(raw_json)?;
+                out.write_all(b"}")?;
+            }
+            out.write_all(b"]}}\n")?;
+            Ok(())
+        })();
+        return Some(write_res);
+    }
+
+    let mut parsed_messages: Vec<(usize, String, String)> =
+        Vec::with_capacity(range.len());
+    let mut raw_buf = Vec::new();
+    for (i, entry) in
+        window_index.chunks_exact(CTX_INDEX_ENTRY_BYTES).enumerate()
+    {
+        let msg_idx = range.start + i;
         let offset = u64::from_le_bytes(entry[0..8].try_into().unwrap());
         let len = u32::from_le_bytes(entry[8..12].try_into().unwrap());
-        if offset.saturating_add(u64::from(len)) > file_len {
+        if offset < index_end || offset.checked_add(u64::from(len))? > file_len
+        {
             return None;
         }
         file.seek(SeekFrom::Start(offset)).ok()?;
-        let mut buf = vec![0u8; len as usize];
-        file.read_exact(&mut buf).ok()?;
-        raw_messages.push((msg_idx + 1, buf));
+        raw_buf.resize(len as usize, 0);
+        file.read_exact(&mut raw_buf).ok()?;
+        let (role, searchable) = transcript::cached_context_message(&raw_buf)?;
+        parsed_messages.push((msg_idx + 1, role, searchable));
     }
     let write_res = (|| -> crate::Result<()> {
         if !header.warnings.is_empty() {
             warnings.write_all(&header.warnings)?;
         }
-        out.write_all(br#"{"schema_version":1,"kind":"context","status":"#)?;
-        out.write_all(if header.incomplete {
-            br#""partial""#
-        } else {
-            br#""ok""#
-        })?;
-        out.write_all(br#","data":{"uri":"#)?;
-        serde_json::to_writer(&mut *out, &operation.uri)?;
-        out.write_all(br#","locator":"#)?;
-        serde_json::to_writer(&mut *out, locator)?;
-        write!(
+        writeln!(
             out,
-            r#","total_messages":{},"start":{},"end":{},"messages":["#,
-            header.total_messages,
-            range.start + 1,
-            range.end
+            "{}",
+            t(
+                "MESSAGE_CONTEXT_RANGE",
+                zh,
+                &[
+                    ("start", (range.start + 1).to_string()),
+                    ("end", range.end.to_string()),
+                    ("total", header.total_messages.to_string())
+                ]
+            )
         )?;
-        for (idx, (position, raw_json)) in raw_messages.iter().enumerate() {
-            if idx > 0 {
-                out.write_all(b",")?;
-            }
-            write!(out, r#"{{"position":{position},"message":"#)?;
-            out.write_all(raw_json)?;
-            out.write_all(b"}")?;
-        }
-        out.write_all(b"]}}\n")?;
+        let entries: Vec<(usize, &str, &str)> = parsed_messages
+            .iter()
+            .map(|(pos, role, body)| (*pos, role.as_str(), body.as_str()))
+            .collect();
+        writeln!(out, "{}", render::context_entries(&operation.uri, &entries))?;
         Ok(())
     })();
     Some(write_res)
@@ -3381,7 +3493,7 @@ where
 
     let mut provider = (target.open)();
     let source_root = if let (None, Some(_)) = (&cache, disk_cache)
-        && (is_page || (is_context_print && operation.json))
+        && (is_page || is_context_print)
     {
         provider
             .select_source()
@@ -3412,9 +3524,8 @@ where
                 return Ok(RunOutcome::Succeeded);
             }
         } else if is_context_print
-            && operation.json
             && let Some(locator) = &operation.message
-            && let Some(result) = try_read_disk_context_json(
+            && let Some(result) = try_read_disk_context(
                 cache_dir,
                 target.info.scheme,
                 root,
@@ -3619,8 +3730,8 @@ where
         return Ok(RunOutcome::Failed);
     };
     let sources = (is_context_print
-        && (cache.is_some() || (disk_cache.is_some() && operation.json)))
-        .then(|| snapshot_sources(provider.change_sources(&session)));
+        && (cache.is_some() || disk_cache.is_some()))
+    .then(|| snapshot_sources(provider.change_sources(&session)));
     let data = Arc::new(read(
         provider.as_ref(),
         &session,
@@ -3655,32 +3766,24 @@ where
             zh,
         )?
     } else if is_context_print
-        && operation.json
         && let (Some(cache_dir), Some(root), Some(sources)) =
             (disk_cache, source_root.as_deref(), sources.as_deref())
     {
-        let (revision, _) = (target.revision)(&data)?;
-        let range = context::window_with_revision(
-            &data,
-            &revision,
-            locator,
-            operation.before,
-            operation.after,
-            zh,
-        )?;
-        write_disk_ctx_cache(
+        window_and_write_disk_ctx_cache(
             cache_dir,
             target.info.scheme,
             root,
             target.id,
-            &revision,
+            locator,
+            operation.before,
+            operation.after,
             incomplete,
             zh,
             &captured_warnings,
             sources,
             &data,
-        );
-        range
+            target.revision,
+        )?
     } else {
         context::window(&data, locator, operation.before, operation.after, zh)?
     };
@@ -4987,6 +5090,129 @@ mod tests {
         assert!(matches!(ro_outcome, RunOutcome::Succeeded));
         assert!(ro_warn.is_empty());
         assert!(!ro_out.is_empty());
+    }
+
+    #[test]
+    fn text_mode_context_uses_and_shares_disk_ctx_cache_with_parity() {
+        let dir = TestDir::new();
+        let cache_dir = TestDir::new();
+        let session_path = dir.path().join("s1");
+        std::fs::write(&session_path, "first\nsecond 中文\nthird\nfourth\n")
+            .unwrap();
+
+        let state = MockState::new(dir.path().to_path_buf());
+        let rev_calls = Arc::new(AtomicUsize::new(0));
+        let start = page_op(
+            "s1",
+            query_read::Request::Start(query_read::Options::default()),
+        );
+        let (_, page_out, _) =
+            exec_mock(&start, "s1", &state, &rev_calls, None).unwrap();
+        let page_val: serde_json::Value =
+            serde_json::from_slice(&page_out).unwrap();
+        let locator =
+            format!("{}:2", page_val["data"]["revision"].as_str().unwrap());
+
+        let mut text_ctx = context_op("s1", &locator, 1, 1);
+        text_ctx.json = false;
+        let json_ctx = context_op("s1", &locator, 1, 1);
+
+        let direct_state = MockState::new(dir.path().to_path_buf());
+        let direct_rev = Arc::new(AtomicUsize::new(0));
+        let (_, direct_text, _) =
+            exec_mock(&text_ctx, "s1", &direct_state, &direct_rev, None)
+                .unwrap();
+        let (_, direct_json, _) =
+            exec_mock(&json_ctx, "s1", &direct_state, &direct_rev, None)
+                .unwrap();
+
+        let disk_state = MockState::new(dir.path().to_path_buf());
+        let disk_rev = Arc::new(AtomicUsize::new(0));
+        let (_, cold_text, _) = exec_mock_with_disk(
+            &text_ctx,
+            "s1",
+            &disk_state,
+            &disk_rev,
+            None,
+            Some(cache_dir.path()),
+        )
+        .unwrap();
+        assert_eq!(cold_text, direct_text);
+        assert_eq!(disk_state.read_calls.load(Ordering::SeqCst), 1);
+
+        let (_, hot_text, _) = exec_mock_with_disk(
+            &text_ctx,
+            "s1",
+            &disk_state,
+            &disk_rev,
+            None,
+            Some(cache_dir.path()),
+        )
+        .unwrap();
+        let (_, hot_json, _) = exec_mock_with_disk(
+            &json_ctx,
+            "s1",
+            &disk_state,
+            &disk_rev,
+            None,
+            Some(cache_dir.path()),
+        )
+        .unwrap();
+        assert_eq!(disk_state.read_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(hot_text, direct_text);
+        assert_eq!(hot_json, direct_json);
+
+        let ctx_path = disk_cache_file_path(
+            cache_dir.path(),
+            "test",
+            dir.path(),
+            "s1",
+            DISK_CACHE_SUFFIX_CTX,
+        );
+        let original_bytes = std::fs::read(&ctx_path).unwrap();
+        std::fs::write(&ctx_path, &original_bytes[..original_bytes.len() / 2])
+            .unwrap();
+        let (_, recovered_text, warn) = exec_mock_with_disk(
+            &text_ctx,
+            "s1",
+            &disk_state,
+            &disk_rev,
+            None,
+            Some(cache_dir.path()),
+        )
+        .unwrap();
+        assert!(warn.is_empty());
+        assert_eq!(recovered_text, direct_text);
+        assert_eq!(disk_state.read_calls.load(Ordering::SeqCst), 2);
+        let (_, hit_again, _) = exec_mock_with_disk(
+            &text_ctx,
+            "s1",
+            &disk_state,
+            &disk_rev,
+            None,
+            Some(cache_dir.path()),
+        )
+        .unwrap();
+        assert_eq!(hit_again, direct_text);
+        assert_eq!(disk_state.read_calls.load(Ordering::SeqCst), 2);
+
+        let mut damaged = std::fs::read(&ctx_path).unwrap();
+        let mid_start = damaged.len() / 2;
+        for b in &mut damaged[mid_start..] {
+            *b = 0xFF;
+        }
+        std::fs::write(&ctx_path, &damaged).unwrap();
+        let (_, recovered_json, _) = exec_mock_with_disk(
+            &json_ctx,
+            "s1",
+            &disk_state,
+            &disk_rev,
+            None,
+            Some(cache_dir.path()),
+        )
+        .unwrap();
+        assert_eq!(recovered_json, direct_json);
+        assert_eq!(disk_state.read_calls.load(Ordering::SeqCst), 3);
     }
 
     #[test]
