@@ -1,5 +1,6 @@
 use rusqlite::{Connection, OpenFlags, types::ValueRef};
 use serde_json::{Map, Value};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -190,8 +191,136 @@ const fn identity(_: &Path) -> Identity {
     Some((0, 0))
 }
 
+struct LegacyParentsCache {
+    fallback: bool,
+    parents: HashSet<String>,
+}
+
 #[derive(Default)]
-pub struct Readers(Mutex<Vec<(PathBuf, Identity, Connection)>>);
+pub struct ConnectionMeta {
+    schema_version: Option<i64>,
+    data_version: Option<i64>,
+    tables: HashMap<String, bool>,
+    columns: HashMap<(String, String), bool>,
+    leading_indexes: HashMap<(String, String), bool>,
+    legacy_parents: Option<LegacyParentsCache>,
+}
+
+impl ConnectionMeta {
+    fn sync(&mut self, connection: &Connection) -> crate::Result<()> {
+        // Both PRAGMAs acquire the read snapshot under BEGIN, so any WAL or
+        // schema commit from another connection immediately invalidates caches.
+        let schema_version: i64 =
+            connection.query_row("PRAGMA schema_version", [], |r| r.get(0))?;
+        let data_version: i64 =
+            connection.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+        if self.schema_version != Some(schema_version) {
+            self.schema_version = Some(schema_version);
+            self.tables.clear();
+            self.columns.clear();
+            self.leading_indexes.clear();
+            self.legacy_parents = None;
+        }
+        if self.data_version != Some(data_version) {
+            self.data_version = Some(data_version);
+            self.legacy_parents = None;
+        }
+        Ok(())
+    }
+
+    pub fn has_table(
+        &mut self,
+        connection: &Connection,
+        name: &str,
+    ) -> crate::Result<bool> {
+        if let Some(&cached) = self.tables.get(name) {
+            return Ok(cached);
+        }
+        let exists = has_table(connection, name)?;
+        self.tables.insert(name.to_owned(), exists);
+        Ok(exists)
+    }
+
+    pub fn has_column(
+        &mut self,
+        connection: &Connection,
+        table: &str,
+        name: &str,
+    ) -> crate::Result<bool> {
+        let key = (table.to_owned(), name.to_owned());
+        if let Some(&cached) = self.columns.get(&key) {
+            return Ok(cached);
+        }
+        let exists = has_column(connection, table, name)?;
+        self.columns.insert(key, exists);
+        Ok(exists)
+    }
+
+    pub fn has_leading_index(
+        &mut self,
+        connection: &Connection,
+        table: &str,
+        column: &str,
+    ) -> crate::Result<bool> {
+        let key = (table.to_owned(), column.to_owned());
+        if let Some(&cached) = self.leading_indexes.get(&key) {
+            return Ok(cached);
+        }
+        let exists = has_leading_index(connection, table, column)?;
+        self.leading_indexes.insert(key, exists);
+        Ok(exists)
+    }
+
+    pub fn legacy_session_has_children(
+        &mut self,
+        connection: &Connection,
+        session_id: &str,
+    ) -> crate::Result<bool> {
+        if self.legacy_parents.is_none() {
+            let cache =
+                if self.has_column(connection, "session", "parent_id")? {
+                    let mut stmt = connection.prepare(
+                        "SELECT DISTINCT parent_id FROM session \
+                     WHERE parent_id IS NOT NULL AND id <> parent_id",
+                    )?;
+                    let mut qrows = stmt.query([])?;
+                    let mut parents = HashSet::new();
+                    let mut fallback = false;
+                    while let Some(row) = qrows.next()? {
+                        match row.get_ref(0)? {
+                            ValueRef::Text(bytes) => {
+                                if let Ok(text) = std::str::from_utf8(bytes) {
+                                    parents.insert(text.to_owned());
+                                } else {
+                                    fallback = true;
+                                    break;
+                                }
+                            }
+                            ValueRef::Null => {}
+                            _ => {
+                                fallback = true;
+                                break;
+                            }
+                        }
+                    }
+                    LegacyParentsCache { fallback, parents }
+                } else {
+                    LegacyParentsCache {
+                        fallback: false,
+                        parents: HashSet::new(),
+                    }
+                };
+            self.legacy_parents = Some(cache);
+        }
+        let cache = self.legacy_parents.as_ref().unwrap();
+        Ok(cache.fallback || cache.parents.contains(session_id))
+    }
+}
+
+type PooledReader = (PathBuf, Identity, Connection, ConnectionMeta);
+
+#[derive(Default)]
+pub struct Readers(Mutex<Vec<PooledReader>>);
 
 impl Readers {
     pub fn read<T>(
@@ -199,28 +328,42 @@ impl Readers {
         path: &Path,
         read: impl FnOnce(&Connection) -> crate::Result<T>,
     ) -> crate::Result<T> {
+        self.read_with_meta(path, |connection, _| read(connection))
+    }
+
+    pub fn read_with_meta<T>(
+        &self,
+        path: &Path,
+        read: impl FnOnce(&Connection, &mut ConnectionMeta) -> crate::Result<T>,
+    ) -> crate::Result<T> {
         let current = identity(path);
         let idle = {
             let mut idle = self.0.lock().unwrap();
-            idle.retain(|(source, opened, _)| {
+            idle.retain(|(source, opened, _, _)| {
                 source != path || (current.is_some() && *opened == current)
             });
             idle.iter()
-                .position(|(source, _, _)| source == path)
-                .map(|index| idle.swap_remove(index).2)
+                .position(|(source, _, _, _)| source == path)
+                .map(|index| {
+                    let (_, _, conn, meta) = idle.swap_remove(index);
+                    (conn, meta)
+                })
         };
-        let connection = if let Some(connection) = idle {
+        let (connection, mut meta) = if let Some((connection, meta)) = idle {
             connection.execute_batch("BEGIN")?;
-            connection
+            (connection, meta)
         } else {
-            connect(path)?
+            (connect(path)?, ConnectionMeta::default())
         };
-        let result = read(&connection);
+        meta.sync(&connection)?;
+        let result = read(&connection, &mut meta);
         if connection.execute_batch("ROLLBACK").is_ok() {
-            self.0
-                .lock()
-                .unwrap()
-                .push((path.to_owned(), current, connection));
+            self.0.lock().unwrap().push((
+                path.to_owned(),
+                current,
+                connection,
+                meta,
+            ));
         }
         result
     }
@@ -242,6 +385,36 @@ pub fn has_column(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name = ?)",
     )?;
     Ok(stmt.query_row([table, name], |row| row.get(0))?)
+}
+
+pub fn has_leading_index(
+    connection: &Connection,
+    table: &str,
+    column: &str,
+) -> crate::Result<bool> {
+    let mut list_stmt = connection
+        .prepare("SELECT name FROM pragma_index_list(?) WHERE partial = 0")?;
+    let mut index_names = Vec::new();
+    let mut list_rows = list_stmt.query([table])?;
+    while let Some(row) = list_rows.next()? {
+        if let ValueRef::Text(bytes) = row.get_ref(0)? {
+            index_names.push(std::str::from_utf8(bytes)?.to_owned());
+        }
+    }
+    drop(list_rows);
+    drop(list_stmt);
+    let mut info_stmt = connection
+        .prepare("SELECT name FROM pragma_index_info(?) WHERE seqno = 0")?;
+    for index_name in index_names {
+        let mut info_rows = info_stmt.query([index_name.as_str()])?;
+        if let Some(row) = info_rows.next()?
+            && let ValueRef::Text(bytes) = row.get_ref(0)?
+            && std::str::from_utf8(bytes)?.eq_ignore_ascii_case(column)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub fn table_columns(
@@ -368,5 +541,52 @@ mod tests {
             std::fs::rename(&replacement, &path).unwrap();
             assert_eq!(read(), "replaced");
         }
+    }
+
+    #[test]
+    fn connection_meta_invalidates_on_uncheckpointed_wal_and_schema_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("wal.sqlite");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA wal_autocheckpoint = 0;
+                 CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT);
+                 INSERT INTO session VALUES ('root', NULL);",
+            )
+            .unwrap();
+        let readers = Readers::default();
+
+        let has_children = || {
+            readers
+                .read_with_meta(&path, |conn, meta| {
+                    meta.legacy_session_has_children(conn, "root")
+                })
+                .unwrap()
+        };
+        let has_idx = || {
+            readers
+                .read_with_meta(&path, |conn, meta| {
+                    meta.has_leading_index(conn, "session", "parent_id")
+                })
+                .unwrap()
+        };
+
+        assert!(!has_children());
+        assert!(!has_idx());
+
+        writer
+            .execute("INSERT INTO session VALUES ('child', 'root')", [])
+            .unwrap();
+        assert!(has_children());
+
+        writer
+            .execute(
+                "CREATE INDEX idx_session_parent ON session(parent_id)",
+                [],
+            )
+            .unwrap();
+        assert!(has_idx());
     }
 }

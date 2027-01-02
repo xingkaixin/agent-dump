@@ -5,7 +5,8 @@ use crate::providers::contract::{MessageUsageSample, build_session_usage};
 use crate::providers::serde_stream::{KeySeed, OptStrSeed, ignore_other};
 use crate::providers::sqlite::Facts;
 use crate::providers::sqlite::connection::{
-    ContentHash, Hasher64, has_column, table_columns,
+    ConnectionMeta, ContentHash, Hasher64, has_column, has_leading_index,
+    has_table, table_columns,
 };
 use crate::session::usage::{SessionUsage, UsageTotals};
 use crate::session::{
@@ -15,6 +16,45 @@ use rusqlite::{Connection, ToSql, types::ValueRef};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionPartLookup {
+    Missing,
+    BySessionId,
+    ByMessageId,
+    Scan,
+}
+
+impl SessionPartLookup {
+    pub fn detect(connection: &Connection) -> crate::Result<Self> {
+        if !has_table(connection, "session_part")? {
+            return Ok(Self::Missing);
+        }
+        if has_leading_index(connection, "session_part", "session_id")? {
+            return Ok(Self::BySessionId);
+        }
+        if has_leading_index(connection, "session_part", "message_id")? {
+            return Ok(Self::ByMessageId);
+        }
+        Ok(Self::Scan)
+    }
+
+    pub fn detect_cached(
+        connection: &Connection,
+        meta: &mut ConnectionMeta,
+    ) -> crate::Result<Self> {
+        if !meta.has_table(connection, "session_part")? {
+            return Ok(Self::Missing);
+        }
+        if meta.has_leading_index(connection, "session_part", "session_id")? {
+            return Ok(Self::BySessionId);
+        }
+        if meta.has_leading_index(connection, "session_part", "message_id")? {
+            return Ok(Self::ByMessageId);
+        }
+        Ok(Self::Scan)
+    }
+}
+
 struct SessionPartRow {
     kind: Option<String>,
     call_id: Option<String>,
@@ -22,16 +62,51 @@ struct SessionPartRow {
     data: Value,
 }
 
-fn load_session_parts(
+fn collect_session_part_row(
+    r: &rusqlite::Row<'_>,
+    parts: &mut HashMap<String, Vec<SessionPartRow>>,
+) -> crate::Result<()> {
+    let message_id = match r.get_ref(0)? {
+        ValueRef::Text(b) => std::str::from_utf8(b)?.to_owned(),
+        other => string(&value_from_ref(other)?),
+    };
+    let kind = match r.get_ref(1)? {
+        ValueRef::Text(b) => {
+            let s = std::str::from_utf8(b)?;
+            (!s.is_empty()).then(|| s.to_owned())
+        }
+        _ => None,
+    };
+    let call_id = match r.get_ref(2)? {
+        ValueRef::Text(b) => {
+            let s = std::str::from_utf8(b)?;
+            (!s.is_empty()).then(|| s.to_owned())
+        }
+        _ => None,
+    };
+    let time_created = match r.get_ref(3)? {
+        ValueRef::Null => None,
+        ValueRef::Integer(v) => Some(v),
+        other => Some(integer(&value_from_ref(other)?)),
+    };
+    let data = json_from_ref(r.get_ref(4)?).map_err(|error| {
+        crate::providers::error::ProviderError::invalid(format!(
+            "Invalid OpenCode V2 part {message_id}: {error}"
+        ))
+    })?;
+    parts.entry(message_id).or_default().push(SessionPartRow {
+        kind,
+        call_id,
+        time_created,
+        data,
+    });
+    Ok(())
+}
+
+fn load_session_parts_by_session(
     connection: &Connection,
     session_id: &str,
 ) -> crate::Result<HashMap<String, Vec<SessionPartRow>>> {
-    if !crate::providers::sqlite::connection::has_table(
-        connection,
-        "session_part",
-    )? {
-        return Ok(HashMap::new());
-    }
     let mut stmt = connection.prepare(
         "SELECT message_id, type, call_id, time_created, data \
          FROM session_part \
@@ -41,40 +116,41 @@ fn load_session_parts(
     let mut rows = stmt.query([session_id])?;
     let mut parts: HashMap<String, Vec<SessionPartRow>> = HashMap::new();
     while let Some(r) = rows.next()? {
-        let message_id = match r.get_ref(0)? {
-            ValueRef::Text(b) => std::str::from_utf8(b)?.to_owned(),
-            other => string(&value_from_ref(other)?),
-        };
-        let kind = match r.get_ref(1)? {
-            ValueRef::Text(b) => {
-                let s = std::str::from_utf8(b)?;
-                (!s.is_empty()).then(|| s.to_owned())
-            }
-            _ => None,
-        };
-        let call_id = match r.get_ref(2)? {
-            ValueRef::Text(b) => {
-                let s = std::str::from_utf8(b)?;
-                (!s.is_empty()).then(|| s.to_owned())
-            }
-            _ => None,
-        };
-        let time_created = match r.get_ref(3)? {
-            ValueRef::Null => None,
-            ValueRef::Integer(v) => Some(v),
-            other => Some(integer(&value_from_ref(other)?)),
-        };
-        let data = json_from_ref(r.get_ref(4)?).map_err(|error| {
-            crate::providers::error::ProviderError::invalid(format!(
-                "Invalid OpenCode V2 part {message_id}: {error}"
-            ))
-        })?;
-        parts.entry(message_id).or_default().push(SessionPartRow {
-            kind,
-            call_id,
-            time_created,
-            data,
-        });
+        collect_session_part_row(r, &mut parts)?;
+    }
+    Ok(parts)
+}
+
+fn load_session_parts_by_messages(
+    connection: &Connection,
+    session_id: &str,
+    message_ids: &[String],
+) -> crate::Result<HashMap<String, Vec<SessionPartRow>>> {
+    let mut parts: HashMap<String, Vec<SessionPartRow>> = HashMap::new();
+    if message_ids.is_empty() {
+        return Ok(parts);
+    }
+    let mut unique: Vec<&str> =
+        message_ids.iter().map(String::as_str).collect();
+    unique.sort_unstable();
+    unique.dedup();
+    // Heterogeneous OpenCode V2 DBs can index session_part only by
+    // (message_id, ordinal); chunked IN probes avoid an O(S*P) full scan.
+    for chunk in unique.chunks(500) {
+        let ph = vec!["?"; chunk.len()].join(", ");
+        let mut params: Vec<&dyn ToSql> =
+            chunk.iter().map(|id| id as &dyn ToSql).collect();
+        params.push(&session_id);
+        let mut stmt = connection.prepare(&format!(
+            "SELECT message_id, type, call_id, time_created, data \
+             FROM session_part \
+             WHERE message_id IN ({ph}) AND session_id = ? \
+             ORDER BY message_id ASC, ordinal ASC, rowid ASC"
+        ))?;
+        let mut rows = stmt.query(params.as_slice())?;
+        while let Some(r) = rows.next()? {
+            collect_session_part_row(r, &mut parts)?;
+        }
     }
     Ok(parts)
 }
@@ -1004,16 +1080,136 @@ pub fn read(
     session: &Session,
     row: &Value,
 ) -> crate::Result<SessionData> {
-    let mut parts_by_message = load_session_parts(connection, &session.id)?;
-    let mut stmt = connection.prepare(
-        "SELECT id, type, seq, time_created, data FROM session_message \
-         WHERE session_id = ? ORDER BY seq ASC",
-    )?;
-    let mut rows = stmt.query([&session.id])?;
+    let lookup = SessionPartLookup::detect(connection)?;
+    read_with_lookup(connection, session, row, lookup)
+}
+
+enum RawCellData {
+    Text(Vec<u8>),
+    Blob(Vec<u8>),
+    Other(Value),
+}
+
+impl RawCellData {
+    fn from_ref(value: ValueRef<'_>) -> crate::Result<Self> {
+        Ok(match value {
+            ValueRef::Text(bytes) => Self::Text(bytes.to_vec()),
+            ValueRef::Blob(bytes) => Self::Blob(bytes.to_vec()),
+            other => Self::Other(value_from_ref(other)?),
+        })
+    }
+
+    fn into_json(self) -> crate::Result<Value> {
+        match self {
+            Self::Text(bytes) => crate::compat::json::from_slice(&bytes),
+            Self::Blob(bytes) => crate::compat::json::from_bytes(&bytes),
+            Self::Other(val) => {
+                Err(crate::providers::error::ProviderError::Cause {
+                    kind: "TypeError",
+                    message: format!(
+                        "the JSON object must be str, bytes or bytearray, not {}",
+                        crate::compat::value::type_name(&val)
+                    ),
+                }
+                .into())
+            }
+        }
+    }
+}
+
+struct RawV2MessageRow {
+    id_str: String,
+    kind_val: Value,
+    seq_val: Value,
+    time_val: Value,
+    data: RawCellData,
+}
+
+pub fn read_with_lookup(
+    connection: &Connection,
+    session: &Session,
+    row: &Value,
+    lookup: SessionPartLookup,
+) -> crate::Result<SessionData> {
     let mut messages = Vec::new();
-    while let Some(r) = rows.next()? {
-        if let Some(msg) = decode_sqlite_row(r, &mut parts_by_message)? {
-            messages.push(msg);
+    match lookup {
+        SessionPartLookup::ByMessageId => {
+            let mut stmt = connection.prepare(
+                "SELECT id, type, seq, time_created, data \
+                 FROM session_message \
+                 WHERE session_id = ? ORDER BY seq ASC",
+            )?;
+            let mut rows = stmt.query([&session.id])?;
+            let mut raw_rows = Vec::new();
+            let mut message_ids = Vec::new();
+            while let Some(r) = rows.next()? {
+                let id_val = value_from_ref(r.get_ref(0)?)?;
+                let id_str = string(&id_val);
+                let kind_val = value_from_ref(r.get_ref(1)?)?;
+                let seq_val = value_from_ref(r.get_ref(2)?)?;
+                let time_val = value_from_ref(r.get_ref(3)?)?;
+                let data = RawCellData::from_ref(r.get_ref(4)?)?;
+                message_ids.push(id_str.clone());
+                raw_rows.push(RawV2MessageRow {
+                    id_str,
+                    kind_val,
+                    seq_val,
+                    time_val,
+                    data,
+                });
+            }
+            drop(rows);
+            drop(stmt);
+            let mut parts_by_message = load_session_parts_by_messages(
+                connection,
+                &session.id,
+                &message_ids,
+            )?;
+            for raw in raw_rows {
+                let id_err = raw.id_str.clone();
+                let data = raw.data.into_json().map_err(|error| {
+                    crate::providers::error::ProviderError::invalid(format!(
+                        "Invalid OpenCode V2 message {id_err}: {error}"
+                    ))
+                })?;
+                let session_parts = parts_by_message.remove(&raw.id_str);
+                if let Some(msg) = message_from_parts(
+                    raw.id_str,
+                    raw.kind_val,
+                    raw.seq_val,
+                    &raw.time_val,
+                    data,
+                    session_parts.as_deref().unwrap_or(&[]),
+                )
+                .map_err(|error| {
+                    crate::providers::error::ProviderError::invalid(format!(
+                        "Invalid OpenCode V2 message {id_err}: {error}"
+                    ))
+                })? {
+                    messages.push(msg);
+                }
+            }
+        }
+        SessionPartLookup::Missing
+        | SessionPartLookup::BySessionId
+        | SessionPartLookup::Scan => {
+            let mut parts_by_message = if lookup == SessionPartLookup::Missing {
+                HashMap::new()
+            } else {
+                load_session_parts_by_session(connection, &session.id)?
+            };
+            let mut stmt = connection.prepare(
+                "SELECT id, type, seq, time_created, data \
+                 FROM session_message \
+                 WHERE session_id = ? ORDER BY seq ASC",
+            )?;
+            let mut rows = stmt.query([&session.id])?;
+            while let Some(r) = rows.next()? {
+                if let Some(msg) = decode_sqlite_row(r, &mut parts_by_message)?
+                {
+                    messages.push(msg);
+                }
+            }
         }
     }
     let current = crate::providers::sqlite::build_session(
@@ -1793,13 +1989,37 @@ fn load_part_visibility(
     // Non-text/non-reasoning parts (such as tool calls) are always visible,
     // so skip transferring their large JSON data blobs across SQLite/FFI and
     // track only their header octet_length and timestamp for fingerprinting.
-    let sql = format!(
-        "SELECT session_id, message_id, type, {updated_col}, \
-         octet_length(data), \
-         CASE WHEN type IN ('text', 'reasoning') OR type IS NULL OR type = '' \
-         THEN data ELSE NULL END \
-         FROM session_part WHERE session_id IN ({sessions})"
-    );
+    let use_message_idx = !parameters.is_empty()
+        && SessionPartLookup::detect(connection)?
+            == SessionPartLookup::ByMessageId;
+    let prefixed_updated_col = if has_updated {
+        "p.time_updated"
+    } else {
+        "NULL"
+    };
+    let sql = if use_message_idx {
+        format!(
+            "WITH target_sessions(id) AS MATERIALIZED ({sessions}), \
+             target_msgs(id) AS MATERIALIZED (\
+                SELECT id FROM session_message \
+                WHERE session_id IN (SELECT id FROM target_sessions)\
+             ) \
+             SELECT p.session_id, p.message_id, p.type, {prefixed_updated_col}, \
+             octet_length(p.data), \
+             CASE WHEN p.type IN ('text', 'reasoning') OR p.type IS NULL OR p.type = '' \
+             THEN p.data ELSE NULL END \
+             FROM target_msgs m CROSS JOIN session_part p ON p.message_id = m.id \
+             WHERE p.session_id IN (SELECT id FROM target_sessions)"
+        )
+    } else {
+        format!(
+            "SELECT session_id, message_id, type, {updated_col}, \
+             octet_length(data), \
+             CASE WHEN type IN ('text', 'reasoning') OR type IS NULL OR type = '' \
+             THEN data ELSE NULL END \
+             FROM session_part WHERE session_id IN ({sessions})"
+        )
+    };
     let mut statement = connection.prepare(&sql)?;
     let mut rows = statement.query(parameters)?;
     let mut visibility: HashMap<String, bool> = HashMap::new();
@@ -3000,5 +3220,62 @@ mod tests {
             &data.messages[0].parts[..],
             [Part::Text(part)] if part.text == "legacy v2"
         ));
+    }
+
+    #[test]
+    fn v2_session_part_lookup_avoids_full_scan_without_session_id_index() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"CREATE TABLE session_v2 (id TEXT PRIMARY KEY);
+             CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT,
+                 type TEXT, seq INTEGER, time_created INTEGER, data TEXT);
+             CREATE INDEX idx_sm_sid ON session_message(session_id);
+             CREATE TABLE session_part (message_id TEXT NOT NULL,
+                 session_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
+                 type TEXT NOT NULL, call_id TEXT,
+                 time_created INTEGER NOT NULL,
+                 data TEXT NOT NULL, PRIMARY KEY (message_id, ordinal));
+             INSERT INTO session_v2 VALUES ('s1'), ('s2');
+             INSERT INTO session_message VALUES
+                 ('m1', 's1', 'assistant', 1, 1000, '{"content":[],"cost":0}'),
+                 ('m2', 's2', 'assistant', 1, 1000, '{"content":[],"cost":0}');
+             INSERT INTO session_part VALUES
+                 ('m1', 's1', 0, 'text', NULL, 1001, '{"type":"text","text":"part-a"}'),
+                 ('m1', 's1', 1, 'text', NULL, 1002, '{"type":"text","text":"part-b"}'),
+                 ('m2', 's2', 0, 'text', NULL, 1001, '{"type":"text","text":"other"}');"#
+        )
+        .unwrap();
+        assert_eq!(
+            SessionPartLookup::detect(&conn).unwrap(),
+            SessionPartLookup::ByMessageId
+        );
+        let row = v2_session_row("s1");
+        let session = crate::providers::sqlite::build_session(
+            &row,
+            std::path::Path::new("opencode.db"),
+            true,
+            None,
+        );
+        let by_msg = read(&conn, &session, &row).unwrap();
+        let scoped_facts = facts(
+            &conn,
+            "SELECT id FROM session_v2 WHERE id = ?",
+            &[&"s1"],
+            None,
+        )
+        .unwrap();
+        assert_eq!(scoped_facts["s1"].count, 1);
+
+        conn.execute("CREATE INDEX idx_sp_sid ON session_part(session_id)", [])
+            .unwrap();
+        assert_eq!(
+            SessionPartLookup::detect(&conn).unwrap(),
+            SessionPartLookup::BySessionId
+        );
+        let by_sid = read(&conn, &session, &row).unwrap();
+        assert_eq!(
+            serde_json::to_value(&by_msg).unwrap(),
+            serde_json::to_value(&by_sid).unwrap()
+        );
     }
 }
