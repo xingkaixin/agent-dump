@@ -153,6 +153,7 @@ struct View {
 struct Body {
     chunks: Vec<Chunk>,
     rows: Vec<Option<ChunkRows>>,
+    viewed_chunks: Vec<usize>,
     notice: String,
     provider: String,
     source_ptr: usize,
@@ -219,10 +220,15 @@ enum LazySegment {
     },
 }
 
+type ToolJsonKey = (usize, Option<usize>);
+
 struct LazyChunk {
     segments: Vec<LazySegment>,
-    tool_json_lru: Vec<(usize, Option<usize>)>,
+    tool_json_lru: Vec<ToolJsonKey>,
     tool_json_bytes: usize,
+    frame_active: bool,
+    current_frame_keys: Vec<ToolJsonKey>,
+    pinned_frame_keys: Vec<ToolJsonKey>,
     last_locate: Option<(Vec<String>, Option<usize>)>,
 }
 
@@ -1004,6 +1010,7 @@ impl State {
         }
         body.focused =
             focused_message.and_then(|message| body.chunk_of(message));
+        body.viewed_chunks.clear();
         body.rows = Vec::with_capacity(body.chunks.len());
         if same_source && let Some(data) = data {
             let mut old_i = 0usize;
@@ -1306,6 +1313,7 @@ impl Body {
     fn set_width(&mut self, width: usize) {
         if width != self.width {
             self.width = width;
+            self.viewed_chunks.clear();
             self.rows.iter_mut().for_each(|rows| *rows = None);
         }
     }
@@ -1544,6 +1552,13 @@ impl Body {
     ) -> View {
         let mut view = View::default();
         let Some(data) = data.filter(|_| self.notice.is_empty()) else {
+            for prev in self.viewed_chunks.drain(..) {
+                if let Some(Some(ChunkRows::Lazy(lazy))) =
+                    self.rows.get_mut(prev)
+                {
+                    lazy.clear_frame_pins();
+                }
+            }
             view.rows = wrap(&render::safe_body(&self.notice), self.width)
                 .into_iter()
                 .take(height)
@@ -1568,6 +1583,7 @@ impl Body {
         let focused = self.focused_chunk_index(data);
         let active = self.active;
         let target = hits.get(hit).copied();
+        let mut current_viewed = Vec::new();
         while view.rows.len() < height && chunk < self.chunks.len() {
             let span = self.chunks[chunk];
             let marker = if target.is_some_and(|m| span.contains(m)) {
@@ -1580,6 +1596,11 @@ impl Body {
             } else {
                 ""
             };
+            self.ensure_chunk(data, chunk);
+            if let Some(ChunkRows::Lazy(lazy)) = self.rows[chunk].as_mut() {
+                lazy.begin_frame();
+                current_viewed.push(chunk);
+            }
             let mut index = row;
             while view.rows.len() < height {
                 let Some(item) = self.row_at(data, chunk, index) else {
@@ -1593,10 +1614,22 @@ impl Body {
                 });
                 index += 1;
             }
+            if let Some(ChunkRows::Lazy(lazy)) = self.rows[chunk].as_mut() {
+                lazy.end_frame();
+            }
             view.last = span.last;
             chunk += 1;
             row = 0;
         }
+        for prev in self.viewed_chunks.drain(..) {
+            if !current_viewed.contains(&prev)
+                && let Some(Some(ChunkRows::Lazy(lazy))) =
+                    self.rows.get_mut(prev)
+            {
+                lazy.clear_frame_pins();
+            }
+        }
+        self.viewed_chunks = current_viewed;
         view
     }
 }
@@ -2063,15 +2096,60 @@ impl LazyChunk {
             segments,
             tool_json_lru: Vec::new(),
             tool_json_bytes: 0,
+            frame_active: false,
+            current_frame_keys: Vec::new(),
+            pinned_frame_keys: Vec::new(),
             last_locate: None,
+        }
+    }
+
+    fn begin_frame(&mut self) {
+        self.frame_active = true;
+        self.current_frame_keys.clear();
+    }
+
+    fn end_frame(&mut self) {
+        self.frame_active = false;
+        std::mem::swap(
+            &mut self.pinned_frame_keys,
+            &mut self.current_frame_keys,
+        );
+        self.current_frame_keys.clear();
+        self.evict_tool_json_keeping(None);
+    }
+
+    fn clear_frame_pins(&mut self) {
+        self.frame_active = false;
+        self.pinned_frame_keys.clear();
+        self.current_frame_keys.clear();
+        self.evict_tool_json_keeping(None);
+    }
+
+    fn is_tool_json_pinned(
+        &self,
+        key: ToolJsonKey,
+        keep: Option<ToolJsonKey>,
+    ) -> bool {
+        keep == Some(key)
+            || self.pinned_frame_keys.contains(&key)
+            || (self.frame_active && self.current_frame_keys.contains(&key))
+    }
+
+    fn record_or_evict_tool_json_hit(&mut self, key: ToolJsonKey) {
+        if self.frame_active {
+            if !self.current_frame_keys.contains(&key) {
+                self.current_frame_keys.push(key);
+            }
+        } else {
+            self.evict_tool_json_keeping(Some(key));
         }
     }
 
     fn ensure_tool_json_in(
         data: &SessionData,
-        lru: &mut Vec<(usize, Option<usize>)>,
+        lru: &mut Vec<ToolJsonKey>,
         bytes_used: &mut usize,
-        key: (usize, Option<usize>),
+        key: ToolJsonKey,
         seg: &mut LazySegment,
     ) {
         let LazySegment::ToolJson {
@@ -2084,24 +2162,38 @@ impl LazyChunk {
         else {
             return;
         };
-        if formatted.is_none() {
-            let rendered = match &data.messages[*msg_index].parts[*part_index] {
-                Part::Tool(tool) => serde_json::to_string_pretty(&tool.state)
-                    .unwrap_or_default(),
-                _ => String::new(),
-            };
-            *bytes_used += rendered.len();
-            *text = Some(LazyText::new(&rendered));
-            *formatted = Some(rendered);
-            lru.push(key);
+        if formatted.is_some() {
+            if lru.last() != Some(&key) {
+                if let Some(pos) = lru.iter().position(|&k| k == key) {
+                    lru.remove(pos);
+                }
+                lru.push(key);
+            }
+            return;
         }
+        let rendered = match &data.messages[*msg_index].parts[*part_index] {
+            Part::Tool(tool) => {
+                serde_json::to_string_pretty(&tool.state).unwrap_or_default()
+            }
+            _ => String::new(),
+        };
+        *bytes_used += rendered.len();
+        *text = Some(LazyText::new(&rendered));
+        *formatted = Some(rendered);
+        lru.push(key);
     }
 
-    fn evict_tool_json_if_needed(&mut self, keep: (usize, Option<usize>)) {
+    // Keep the viewport's visible ToolJson working set resident across frames
+    // so scrolling across adjacent large tools does not evict and re-pretty-print
+    // both segments on every redraw, while still evicting skipped or off-screen ones.
+    fn evict_tool_json_keeping(&mut self, keep: Option<ToolJsonKey>) {
         while self.tool_json_bytes > MAX_CACHED_TOOL_JSON_BYTES
             && self.tool_json_lru.len() > 1
         {
-            let Some(pos) = self.tool_json_lru.iter().position(|&k| k != keep)
+            let Some(pos) = self
+                .tool_json_lru
+                .iter()
+                .position(|&k| !self.is_tool_json_pinned(k, keep))
             else {
                 break;
             };
@@ -2232,10 +2324,11 @@ impl LazyChunk {
                     } else {
                         None
                     };
-                    self.evict_tool_json_if_needed(key);
                     if result.is_some() {
+                        self.record_or_evict_tool_json_hit(key);
                         return result;
                     }
+                    self.evict_tool_json_keeping(None);
                 }
                 LazySegment::FoldedMessage { known_rows, .. } => {
                     if let Some(known) = *known_rows
@@ -2262,6 +2355,7 @@ impl LazyChunk {
                     let mut all_counted = true;
                     for sub in 0..inner_len {
                         let key = (si, Some(sub));
+                        let mut touched_tool_json = false;
                         let step = match &mut self.segments[si] {
                             LazySegment::FoldedMessage {
                                 built: Some(inner),
@@ -2285,6 +2379,7 @@ impl LazyChunk {
                                         sub_total += known;
                                         None
                                     } else {
+                                        touched_tool_json = true;
                                         Self::ensure_tool_json_in(
                                             data,
                                             &mut self.tool_json_lru,
@@ -2321,7 +2416,13 @@ impl LazyChunk {
                             },
                             _ => None,
                         };
-                        self.evict_tool_json_if_needed(key);
+                        if touched_tool_json {
+                            if step.is_some() {
+                                self.record_or_evict_tool_json_hit(key);
+                            } else {
+                                self.evict_tool_json_keeping(None);
+                            }
+                        }
                         if step.is_some() {
                             return step;
                         }
@@ -2407,7 +2508,7 @@ impl LazyChunk {
                     } else {
                         false
                     };
-                    self.evict_tool_json_if_needed(key);
+                    self.evict_tool_json_keeping(found.then_some(key));
                     if found {
                         return true;
                     }
@@ -2438,6 +2539,7 @@ impl LazyChunk {
                     let mut found = false;
                     for sub in 0..inner_len {
                         let key = (si, Some(sub));
+                        let mut touched_tool_json = false;
                         if let LazySegment::FoldedMessage {
                             built: Some(inner),
                             ..
@@ -2463,6 +2565,7 @@ impl LazyChunk {
                                             sub_total += known;
                                         }
                                     } else {
+                                        touched_tool_json = true;
                                         Self::ensure_tool_json_in(
                                             data,
                                             &mut self.tool_json_lru,
@@ -2494,7 +2597,9 @@ impl LazyChunk {
                                 _ => {}
                             }
                         }
-                        self.evict_tool_json_if_needed(key);
+                        if touched_tool_json {
+                            self.evict_tool_json_keeping(found.then_some(key));
+                        }
                         if found {
                             return true;
                         }
@@ -2557,7 +2662,8 @@ impl LazyChunk {
                         *known_rows = Some(count);
                         total += count;
                     }
-                    self.evict_tool_json_if_needed(key);
+                    self.pinned_frame_keys.clear();
+                    self.evict_tool_json_keeping(Some(key));
                 }
                 LazySegment::FoldedMessage { known_rows, .. } => {
                     if let Some(known) = *known_rows {
@@ -2581,6 +2687,7 @@ impl LazyChunk {
                     let mut sub_total = 0usize;
                     for sub in 0..inner_len {
                         let key = (si, Some(sub));
+                        let mut touched_tool_json = false;
                         if let LazySegment::FoldedMessage {
                             built: Some(inner),
                             ..
@@ -2596,6 +2703,7 @@ impl LazyChunk {
                                     if let Some(known) = *known_rows {
                                         sub_total += known;
                                     } else {
+                                        touched_tool_json = true;
                                         Self::ensure_tool_json_in(
                                             data,
                                             &mut self.tool_json_lru,
@@ -2620,7 +2728,10 @@ impl LazyChunk {
                                 _ => {}
                             }
                         }
-                        self.evict_tool_json_if_needed(key);
+                        if touched_tool_json {
+                            self.pinned_frame_keys.clear();
+                            self.evict_tool_json_keeping(Some(key));
+                        }
                     }
                     if let LazySegment::FoldedMessage { known_rows, .. } =
                         &mut self.segments[si]
@@ -2705,14 +2816,16 @@ impl LazyChunk {
                             lazy.find_first_match(raw, width, finder)
                         {
                             found = Some(offset + local);
-                            self.evict_tool_json_if_needed(key);
+                            self.pinned_frame_keys.clear();
+                            self.evict_tool_json_keeping(Some(key));
                             break;
                         }
                         let total = lazy.total_rows(raw, width);
                         *known_rows = Some(total);
                         offset += total;
                     }
-                    self.evict_tool_json_if_needed(key);
+                    self.pinned_frame_keys.clear();
+                    self.evict_tool_json_keeping(None);
                 }
                 LazySegment::FoldedMessage { .. } => {
                     Self::ensure_folded_built(
@@ -2731,6 +2844,7 @@ impl LazyChunk {
                     };
                     for sub in 0..inner_len {
                         let key = (si, Some(sub));
+                        let mut touched_tool_json = false;
                         if let LazySegment::FoldedMessage {
                             built: Some(inner),
                             ..
@@ -2754,6 +2868,7 @@ impl LazyChunk {
                                     offset += rows.len();
                                 }
                                 LazySegment::ToolJson { .. } => {
+                                    touched_tool_json = true;
                                     Self::ensure_tool_json_in(
                                         data,
                                         &mut self.tool_json_lru,
@@ -2774,7 +2889,10 @@ impl LazyChunk {
                                             )
                                         {
                                             found = Some(offset + local);
-                                            self.evict_tool_json_if_needed(key);
+                                            self.pinned_frame_keys.clear();
+                                            self.evict_tool_json_keeping(Some(
+                                                key,
+                                            ));
                                             break 'outer;
                                         }
                                         let total = lazy.total_rows(raw, width);
@@ -2785,7 +2903,10 @@ impl LazyChunk {
                                 _ => {}
                             }
                         }
-                        self.evict_tool_json_if_needed(key);
+                        if touched_tool_json {
+                            self.pinned_frame_keys.clear();
+                            self.evict_tool_json_keeping(None);
+                        }
                     }
                 }
             }
@@ -5723,6 +5844,144 @@ mod tests {
         } else {
             panic!("expected expanded folded tool chunk to be lazy");
         }
+    }
+
+    #[test]
+    fn lazy_chunk_pins_visible_tool_json_working_set_across_boundary() {
+        let payload = "a".repeat(2_200_000);
+        let msg = Message::new(
+            "m1".into(),
+            "assistant",
+            0,
+            vec![
+                Part::text("intro".into(), 0),
+                Part::tool(
+                    "Read",
+                    "c1",
+                    serde_json::json!({"status": "completed", "output": payload}),
+                    0,
+                ),
+                Part::tool(
+                    "Read",
+                    "c2",
+                    serde_json::json!({"status": "completed", "output": payload}),
+                    0,
+                ),
+            ],
+        );
+        let data = session(vec![msg]);
+        let mut state = State {
+            expanded: true,
+            ..State::default()
+        };
+        state.rebuild(Some(&data), None, false);
+        state.body.set_width(100);
+
+        // Find the exact row where Tool 1 ends and Tool 2 begins.
+        let tool1_rows = {
+            state.body.ensure_chunk(&data, 0);
+            let Some(ChunkRows::Lazy(lazy)) = state.body.rows[0].as_mut()
+            else {
+                panic!("expected lazy chunk");
+            };
+            // Segments: [Fixed(role), OwnedText/MessagePart("intro"), Fixed(tool1 header), ToolJson(1), Fixed(tool2 header), ToolJson(2), Fixed(blank)]
+            let mut before_tool2 = 0usize;
+            for seg in &mut lazy.segments[..4] {
+                match seg {
+                    LazySegment::Fixed(r) => before_tool2 += r.len(),
+                    LazySegment::MessagePart {
+                        msg_index,
+                        part_index,
+                        text,
+                    } => {
+                        let raw =
+                            part_trimmed_str(&data, *msg_index, *part_index);
+                        before_tool2 += text.total_rows(raw, 100);
+                    }
+                    LazySegment::ToolJson {
+                        msg_index,
+                        part_index,
+                        ..
+                    } => {
+                        let rendered = match &data.messages[*msg_index].parts
+                            [*part_index]
+                        {
+                            Part::Tool(tool) => {
+                                serde_json::to_string_pretty(&tool.state)
+                                    .unwrap()
+                            }
+                            _ => unreachable!(),
+                        };
+                        let mut lt = LazyText::new(&rendered);
+                        before_tool2 += lt.total_rows(&rendered, 100);
+                    }
+                    _ => {}
+                }
+            }
+            before_tool2
+        };
+
+        // Straddle the boundary between Tool 1 and Tool 2.
+        state.body.top = (0, tool1_rows - 10);
+        let boundary_view =
+            state.body.view(Some(&data), 20, &state.hits, state.hit);
+        assert_eq!(boundary_view.rows.len(), 20);
+        let (ptr1, ptr2) = {
+            let Some(ChunkRows::Lazy(lazy)) = state.body.rows[0].as_ref()
+            else {
+                panic!("expected lazy chunk");
+            };
+            assert!(lazy.tool_json_bytes > MAX_CACHED_TOOL_JSON_BYTES);
+            assert_eq!(lazy.tool_json_lru.len(), 2);
+            let p1 = match &lazy.segments[3] {
+                LazySegment::ToolJson {
+                    formatted: Some(s), ..
+                } => s.as_ptr() as usize,
+                _ => panic!("tool 1 should remain cached across boundary"),
+            };
+            let p2 = match &lazy.segments[5] {
+                LazySegment::ToolJson {
+                    formatted: Some(s), ..
+                } => s.as_ptr() as usize,
+                _ => panic!("tool 2 should remain cached across boundary"),
+            };
+            (p1, p2)
+        };
+
+        // Scrolling down and back up across the boundary reuses both allocations.
+        state.body.down(Some(&data), 1);
+        let _ = state.body.view(Some(&data), 20, &state.hits, state.hit);
+        state.body.up(Some(&data), 1);
+        let _ = state.body.view(Some(&data), 20, &state.hits, state.hit);
+        {
+            let Some(ChunkRows::Lazy(lazy)) = state.body.rows[0].as_ref()
+            else {
+                panic!("expected lazy chunk");
+            };
+            let p1_after = match &lazy.segments[3] {
+                LazySegment::ToolJson {
+                    formatted: Some(s), ..
+                } => s.as_ptr() as usize,
+                _ => panic!("tool 1 evicted during boundary scroll"),
+            };
+            let p2_after = match &lazy.segments[5] {
+                LazySegment::ToolJson {
+                    formatted: Some(s), ..
+                } => s.as_ptr() as usize,
+                _ => panic!("tool 2 evicted during boundary scroll"),
+            };
+            assert_eq!(p1_after, ptr1);
+            assert_eq!(p2_after, ptr2);
+        }
+
+        // Scrolling strictly into Tool 2 evicts Tool 1 once it leaves the viewport.
+        state.body.top = (0, tool1_rows + 5);
+        let _ = state.body.view(Some(&data), 20, &state.hits, state.hit);
+        let Some(ChunkRows::Lazy(lazy)) = state.body.rows[0].as_ref() else {
+            panic!("expected lazy chunk");
+        };
+        assert_eq!(lazy.tool_json_lru.len(), 1);
+        assert!(lazy.tool_json_bytes <= MAX_CACHED_TOOL_JSON_BYTES);
     }
 
     #[test]
