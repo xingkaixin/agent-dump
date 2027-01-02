@@ -194,8 +194,8 @@ importers:
         specifier: ^5.3.1
         version: 5.3.1
       '@fontsource/ibm-plex-mono':
-        specifier: ^5.3.2
-        version: 5.3.2
+        specifier: ^6.0.1
+        version: 6.0.1
       '@tailwindcss/vite':
         specifier: ^4.3.5
         version: 4.3.5(vite@8.4.3(@types/node@26.4.1)(jiti@2.7.0)(yaml@2.9.1))
@@ -481,8 +481,8 @@ packages:
   '@fontsource-variable/montserrat@5.3.1':
     resolution: {integrity: sha512-KlgXE1upHkZ4oVuzjI1RgIvHweICnltgti0Z5UA+Yq9bUuHb/1KL9NSeQlqNWLFNmvyfoeffak00DBmW1XfQRg==}
 
-  '@fontsource/ibm-plex-mono@5.3.2':
-    resolution: {integrity: sha512-FTiS2Eikv25AeMo5qslJhEAV4VWzREQE37VzgXCd3ekccNCGaegEhJdj+rPTvAIxNbshImF1GzOcLFQR9d6T/w==}
+  '@fontsource/ibm-plex-mono@6.0.1':
+    resolution: {integrity: sha512-toZqdB27XPNgxVFgI9Tb+plJW+bYpppIKFObbFZCG31Vf5RC3e5xvRK1n7vxTTVGf3Z7qfHvFmTZ/GaawWpY5w==}
 
   '@img/colour@1.1.0':
     resolution: {integrity: sha512-Td76q7j57o/tLVdgS746cYARfSyxk8iEfRxewL9h4OMzYhbW4TAcppl0mT4eyqXddh6L/jwoM75mo7ixa/pCeQ==}
@@ -2381,7 +2381,7 @@ snapshots:
 
   '@fontsource-variable/montserrat@5.3.1': {}
 
-  '@fontsource/ibm-plex-mono@5.3.2': {}
+  '@fontsource/ibm-plex-mono@6.0.1': {}
 
   '@img/colour@1.1.0': {}
 
